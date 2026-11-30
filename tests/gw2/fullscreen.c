@@ -137,6 +137,15 @@ static int go_windowed( HWND hwnd, const RECT *windowed, const char *when )
     return 0;
 }
 
+/* sets the window's extended style; SetWindowLongPtr's 0 for an old style of 0 can come with a
+   stale last error, so the style is read back */
+static int set_ex_style( HWND hwnd, LONG_PTR ex_style )
+{
+    SetWindowLongPtrW( hwnd, GWL_EXSTYLE, ex_style );
+    if ((GetWindowLongPtrW( hwnd, GWL_EXSTYLE ) & WS_EX_LAYERED) == (ex_style & WS_EX_LAYERED)) return 0;
+    return fail( "SetWindowLongPtr" );
+}
+
 /* makes the window layered and draws it with per-pixel alpha, 80% everywhere */
 static int draw_layered( HWND hwnd, const RECT *r )
 {
@@ -152,8 +161,7 @@ static int draw_layered( HWND hwnd, const RECT *r )
     LONG i;
     BOOL ok;
 
-    SetLastError( 0 );
-    if (!SetWindowLongPtrW( hwnd, GWL_EXSTYLE, WS_EX_LAYERED ) && GetLastError()) return fail( "SetWindowLongPtr" );
+    if (set_ex_style( hwnd, WS_EX_LAYERED )) return 1;
     if (!hdc || !(dib = CreateDIBSection( hdc, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0 )))
         return fail( "CreateDIBSection" );
     for (i = 0; i < size.cx * size.cy; i++) bits[i] = 0xcc333333; /* premultiplied grey, alpha 204 */
@@ -291,8 +299,7 @@ int main( void )
 
     printf( "gw2 test fullscreen: step 5, windowed again: restored, not layered, then the title bar and the rect\n" );
     ShowWindow( hwnd, SW_RESTORE );
-    SetLastError( 0 );
-    if (!SetWindowLongPtrW( hwnd, GWL_EXSTYLE, 0 ) && GetLastError()) return fail( "SetWindowLongPtr" );
+    if (set_ex_style( hwnd, 0 )) return 1;
     if (go_windowed( hwnd, &windowed, "windowed again" )) return 1;
 
     printf( "gw2 test fullscreen: step 6, destroyed\n" );
