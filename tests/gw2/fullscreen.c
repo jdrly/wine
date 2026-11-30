@@ -18,18 +18,19 @@
  * 3. GW2's DX11 Fullscreen as I take it (jdrly/gw2-on-mac#435): the style made WS_POPUP, then
  *    the window maximized, which puts a window without a title bar at the monitor's rect, for 6 s:
  *    the driver enters, and the window has to stay maximized
- * 4. the same window made layered at 80% opacity, for 4 s: see-through, it no longer qualifies and
- *    the driver leaves (reason other), and Wine has to keep it maximized at the monitor's rect
- * 5. windowed again, as GW2 leaves fullscreen: restored, then the title bar and the windowed rect,
- *    for 4 s
+ * 4. the same window made layered and drawn with UpdateLayeredWindow, per-pixel alpha, for 4 s:
+ *    see-through, it no longer qualifies and the driver leaves (reason other), and Wine has to keep
+ *    it maximized at the rect it had in the Space, the monitor's on a screen without a notch
+ * 5. windowed again, as GW2 leaves fullscreen: restored, not layered, then the title bar and the
+ *    windowed rect, for 4 s
  * 6. destroyed
  * 7. three windows that must not qualify, 2 s each and destroyed: a maximized window with a title
  *    bar, a maximized borderless window on no screen, and a maximized layered window at 80%
  *    opacity, as a launcher's
  * It prints each window's handle, whether the window was the foreground window in step 1, and its
  * rect at the end of steps 1 to 5. At the end of steps 2 and 5 that has to be the rect it asked
- * for, and at the end of step 4 the monitor's, maximized, with the option set and unset: leaving
- * the Space puts the window where Windows asked. The workflow reads the NATIVEFS lines from the
+ * for, and at the end of step 4 step 3's, maximized, with the option set and unset: leaving the
+ * Space puts the window where Windows asked. The workflow reads the NATIVEFS lines from the
  * log (warn+nativefs): their facts lines say which windows qualified, and why the others didn't.
  *
  * Without GW2_TEST_NATIVEFS, or without the Mac driver, it says so and passes: the matrix runs
@@ -136,6 +137,33 @@ static int go_windowed( HWND hwnd, const RECT *windowed, const char *when )
     return 0;
 }
 
+/* makes the window layered and draws it with per-pixel alpha, 80% everywhere */
+static int draw_layered( HWND hwnd, const RECT *r )
+{
+    BITMAPINFO info = { .bmiHeader = { .biSize = sizeof(info.bmiHeader), .biWidth = r->right - r->left,
+                                       .biHeight = -(r->bottom - r->top), .biPlanes = 1, .biBitCount = 32,
+                                       .biCompression = BI_RGB } };
+    BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    SIZE size = { r->right - r->left, r->bottom - r->top };
+    POINT origin = { 0, 0 };
+    HDC hdc = CreateCompatibleDC( NULL );
+    UINT32 *bits;
+    HBITMAP dib;
+    LONG i;
+    BOOL ok;
+
+    SetLastError( 0 );
+    if (!SetWindowLongPtrW( hwnd, GWL_EXSTYLE, WS_EX_LAYERED ) && GetLastError()) return fail( "SetWindowLongPtr" );
+    if (!hdc || !(dib = CreateDIBSection( hdc, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0 )))
+        return fail( "CreateDIBSection" );
+    for (i = 0; i < size.cx * size.cy; i++) bits[i] = 0xcc333333; /* premultiplied grey, alpha 204 */
+    SelectObject( hdc, dib );
+    ok = UpdateLayeredWindow( hwnd, NULL, NULL, &size, hdc, &origin, 0, &blend, ULW_ALPHA );
+    DeleteDC( hdc );
+    DeleteObject( dib );
+    return ok ? 0 : fail( "UpdateLayeredWindow" );
+}
+
 /* a window that must not qualify, maximized and shown for 2 s, then destroyed; <style> may carry
    WS_MAXIMIZE already, for a window that has to stay where it was created */
 static int must_not_qualify( const char *step, const char *what, DWORD ex_style, DWORD style, const RECT *r )
@@ -172,7 +200,7 @@ int main( void )
     WNDCLASSW cls = { .lpfnWndProc = DefWindowProcW, .lpszClassName = L"gw2 test fullscreen" };
     MONITORINFO mi = { .cbSize = sizeof(mi) };
     const RECT windowed = { 100, 100, 740, 580 };
-    RECT rect;
+    RECT rect, in_space;
     const char *mode = getenv( "GW2_TEST_NATIVEFS" );
     char *activate = getenv( "GW2_TEST_ACTIVATE" );
     HKEY key;
@@ -244,27 +272,27 @@ int main( void )
     ShowWindow( hwnd, SW_MAXIMIZE );
     pump( 6000 );
     /* in the Space the rect may be the Space's content, below a notch */
-    if (!print_rect( hwnd, "in fullscreen", &rect )) return fail( "GetWindowRect" );
+    if (!print_rect( hwnd, "in fullscreen", &in_space )) return fail( "GetWindowRect" );
     if (!IsZoomed( hwnd ))
     {
         printf( "gw2 test fullscreen: the window isn't maximized any more\n" );
         return 1;
     }
 
-    printf( "gw2 test fullscreen: step 4, made layered at 80%% opacity\n" );
-    SetLastError( 0 );
-    if (!SetWindowLongPtrW( hwnd, GWL_EXSTYLE, WS_EX_LAYERED ) && GetLastError()) return fail( "SetWindowLongPtr" );
-    if (!SetLayeredWindowAttributes( hwnd, 0, 204, LWA_ALPHA )) return fail( "SetLayeredWindowAttributes" );
+    printf( "gw2 test fullscreen: step 4, made layered with per-pixel alpha\n" );
+    if (draw_layered( hwnd, &in_space )) return 1;
     pump( 4000 );
     if (!print_rect( hwnd, "maximized", &rect )) return fail( "GetWindowRect" );
-    if (!EqualRect( &rect, &mi.rcMonitor ) || !IsZoomed( hwnd ))
+    if (!EqualRect( &rect, &in_space ) || !IsZoomed( hwnd ))
     {
-        printf( "gw2 test fullscreen: the window isn't maximized at the monitor's rect\n" );
+        printf( "gw2 test fullscreen: the window isn't maximized at step 3's rect\n" );
         return 1;
     }
 
-    printf( "gw2 test fullscreen: step 5, windowed again: restored, then the title bar and the rect\n" );
+    printf( "gw2 test fullscreen: step 5, windowed again: restored, not layered, then the title bar and the rect\n" );
     ShowWindow( hwnd, SW_RESTORE );
+    SetLastError( 0 );
+    if (!SetWindowLongPtrW( hwnd, GWL_EXSTYLE, 0 ) && GetLastError()) return fail( "SetWindowLongPtr" );
     if (go_windowed( hwnd, &windowed, "windowed again" )) return 1;
 
     printf( "gw2 test fullscreen: step 6, destroyed\n" );

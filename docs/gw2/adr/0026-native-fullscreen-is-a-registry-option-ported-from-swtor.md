@@ -68,11 +68,12 @@ is today.
 
 - **Windowed Fullscreen.** The game's own borderless window covers the monitor, and no mode is
   set. It qualifies.
-- **Fullscreen.** The game sets up its own window, and DXMT's `SetFullscreenState` path doesn't
-  run (jdrly/gw2-on-mac#435). Every GW2 session log I have with `screenMode=fullscreen` (dev.4 on
-  2026-11-27, the M5 validation on 2026-11-30) lacks the `Setting display mode` line that DXMT's
-  `setMonitorDisplayMode` prints first (`src/util/wsi_window_win32.cpp`), and the game tells DXGI
-  `MakeWindowAssociation` flags 2 or 3. ArenaNet says the DX11 client has no exclusive full screen
+- **Fullscreen.** DXMT sets no display mode for it (jdrly/gw2-on-mac#435): every GW2 session log
+  I have with `screenMode=fullscreen` (dev.4 on 2026-11-27, the M5 validation on 2026-11-30)
+  lacks the `Setting display mode` line that DXMT's `setMonitorDisplayMode` prints first
+  (`src/util/wsi_window_win32.cpp`). That shows only that DXMT's fullscreen entry didn't get that
+  far: `SetFullscreenState` returns earlier on some paths, and its window changes come after the
+  mode set. The game tells DXGI `MakeWindowAssociation` flags 2 or 3. ArenaNet says the DX11 client has no exclusive full screen
   and makes a maximized window borderless fullscreen, so I take GW2's Fullscreen window to be
   borderless and maximized. No trace of its style shows that yet: the facts line below is how the
   next session confirms it or names the fact that fails. win32u puts a maximized window without a
@@ -86,8 +87,10 @@ is today.
   opacity can come after the frame and style. The
   driver's own `validateMenuItem:` and `toggleFullScreen:` refuse a maximized window the Space, so
   both get a hook that lets the game's window in and out by hand. A maximized window leaving the
-  Space gets Wine's request back, the monitor's rect, and Wine keeps it maximized: no restore is
-  sent while the driver's transition runs. If the display it was on went away, the window keeps
+  Space gets Wine's latest request back and Wine keeps it maximized: no restore is sent while the
+  driver's transition runs. The request is the monitor's rect, unless Wine was told the Space's
+  shorter content below a notch and set the window again since, as a style change does; then it
+  is that rect. If the display it was on went away, the window keeps
   the request's size on the screen AppKit moved it to, as any window does, and Wine is told that
   rect. With `EmulateModeset`=`Y` win32u answers mode sets
   without the driver, so nothing is captured. My app writes `N`. DXMT's `dxgi.handleAltTab` is off

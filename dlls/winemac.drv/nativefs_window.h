@@ -89,6 +89,7 @@ static NSString* nativefs_wine_rect(NSRect rect)
     unsigned int nfsTransitionSerial;
     NSTimeInterval nfsTransitionStart;
     BOOL nfsRequestBorderless;     /* Wine's last style request has no title bar */
+    BOOL nfsRequestNoActivate;     /* ... and has WS_EX_NOACTIVATE (jdrly/gw2-on-mac#435) */
     NSRect nfsRequestWine;         /* Wine's last frame request (content, Wine's top-down space) */
     BOOL nfsPendingFeaturesValid;  /* a style request recorded while AppKit owned the window */
     struct macdrv_window_features nfsPendingFeatures;

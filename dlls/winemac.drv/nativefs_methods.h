@@ -26,6 +26,7 @@
     - (void) nfsStartWithFeatures:(const struct macdrv_window_features*)wf contentRect:(NSRect)rect
     {
         nfsRequestBorderless = !wf->title_bar;
+        nfsRequestNoActivate = wf->prevents_app_activation;
         [[WineApplicationController sharedController] flipRect:&rect];
         nfsRequestWine = rect;
     }
@@ -35,6 +36,7 @@
     - (BOOL) nfsHoldFeatures:(const struct macdrv_window_features*)wf
     {
         nfsRequestBorderless = !wf->title_bar;
+        nfsRequestNoActivate = wf->prevents_app_activation;
         nfsPendingFeaturesValid = FALSE;
         if (![self nfsOwnsFrame]) return NO;
         nfsPendingFeatures = *wf;
@@ -145,7 +147,7 @@
         f.no_foreground = self.noForeground;
         f.maximized = maximized;
         f.see_through = [self nfsSeeThrough];
-        f.no_activate = self.preventsAppActivation;
+        f.no_activate = nfsRequestNoActivate;
         f.borderless = nfsRequestBorderless;
         f.screen = NSIsEmptyRect(request) ? 0 : nativefs_screen_for_rect(request);
         f.in_space = nfsInSpace;

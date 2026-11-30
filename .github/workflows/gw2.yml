@@ -1106,21 +1106,22 @@ jobs:
           done
       # jdrly/gw2-on-mac#422: fullscreen.exe's popup covering the monitor (GW2's Windowed
       # Fullscreen) and, since #435, the same window borderless and maximized (GW2's Fullscreen as
-      # I take it), then made see-through, then three maximized windows that must not qualify,
-      # under the engine with my winemac.so and the nativefs channel on, with NativeFullscreen set
-      # for it and unset. Set, the log has to have the driver's "on" line, a facts line with
-      # qualifies=1 for the window in each of GW2's two modes, and for each of the other three one
-      # with qualifies=0 while it is shown and maximized that names its reason, and none with
-      # qualifies=1; unset, no NATIVEFS line. fullscreen.exe itself checks the rects: windowed where
-      # it asked, and maximized at the monitor's once the see-through window has left the Space.
-      # The step checks that both runs end at the same rects. The Mac driver and the Dock, which
-      # owns Spaces, have to run, as they do on this runner since #160's test. The driver enters
-      # only while fullscreen.exe is the active application, which nothing makes a Wine process
-      # here, so tests/gw2/native/activate sends it the activate Apple event first. When that
-      # brings it to the front, the set run's log has to have two "enter", two "entered", one
-      # "exit reason=windowed", one "exit reason=other" and two "exited" lines too. When it
-      # doesn't, the step warns, and those lines are a check on my Mac. Halfway through step 1 the
-      # frontmost application is printed.
+      # I take it), then made see-through with UpdateLayeredWindow, then three maximized windows
+      # that must not qualify, under the engine with my winemac.so and the nativefs channel on,
+      # with NativeFullscreen set for it and unset. Set, the log has to have the driver's "on"
+      # line, a facts line with qualifies=1 for the window in each of GW2's two modes and one with
+      # qualifies=0 once it is see-through, and for each of the other three one with qualifies=0
+      # while it is shown and maximized that names its reason, and none with qualifies=1; unset, no
+      # NATIVEFS line. fullscreen.exe itself checks the rects: windowed where it asked, and
+      # maximized where it was in the Space once the see-through window has left it. The step
+      # checks that both runs end at the same rects. The Mac driver and the Dock, which owns
+      # Spaces, have to run, as they do on this runner since #160's test. The driver enters only
+      # while fullscreen.exe is the active application, which nothing makes a Wine process here,
+      # so tests/gw2/native/activate sends it the activate Apple event first. When that brings it
+      # to the front, the set run's log has to have two "enter", two "entered", one "exit
+      # reason=windowed", one "exit reason=other" and two "exited" lines too. When it doesn't, the
+      # step warns, and those lines are a check on my Mac. Halfway through step 1 the frontmost
+      # application is printed.
       - name: Native fullscreen
         if: matrix.lane == 'window' && env.RUN_WINEMAC == '1'
         run: |
@@ -1190,6 +1191,8 @@ jobs:
               { echo "::error::GW2's Windowed Fullscreen, a popup covering the monitor: no facts line with qualifies=1"; status=1; }
             grep -qE "NATIVEFS: facts hwnd=$w qualifies=1 .* maximized=1 " "$log" ||
               { echo "::error::GW2's Fullscreen, the borderless window maximized: no facts line with qualifies=1"; status=1; }
+            grep -qE "NATIVEFS: facts hwnd=$w qualifies=0 .* shown=1 .* maximized=1 seethrough=1 " "$log" ||
+              { echo "::error::step 4, the maximized window made see-through: no facts line with qualifies=0"; status=1; }
           fi
           # each must-not window shown and maximized, with its reason: a title bar, no screen,
           # see-through
