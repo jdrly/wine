@@ -15,11 +15,13 @@
 #include <stdio.h>
 #include <unistd.h>
 
-/* whether <pid> is the frontmost application, after a moment of this thread's run loop, which
-   brings NSWorkspace's notice of a change */
+/* whether <pid> is the frontmost application, after 10 ms in which this thread's run loop can
+   take NSWorkspace's notice of a change (without a source it returns at once, so the sleep paces
+   the checks) */
 static BOOL frontmost( pid_t pid )
 {
     [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    usleep( 10000 );
     return [[NSWorkspace sharedWorkspace] frontmostApplication].processIdentifier == pid;
 }
 
@@ -31,7 +33,7 @@ int main( void )
         AEAddressDesc target;
         AppleEvent event, reply = { typeNull, NULL };
         OSStatus status;
-        int i;
+        NSTimeInterval deadline;
 
         setvbuf( stdout, NULL, _IONBF, 0 );
         if (frontmost( pid ))
@@ -56,7 +58,7 @@ int main( void )
         /* a timeout leaves the event queued, and an application may answer it as not handled and
            still be activated: what counts is whether it comes to the front */
         if (status && status != errAETimeout && status != errAEEventNotHandled) goto failed;
-        for (i = 0; i < 300; i++)
+        for (deadline = [[NSProcessInfo processInfo] systemUptime] + 3; [[NSProcessInfo processInfo] systemUptime] < deadline;)
         {
             if (frontmost( pid ))
             {

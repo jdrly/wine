@@ -1154,14 +1154,19 @@ jobs:
             } | tee -a "$GITHUB_STEP_SUMMARY"
           done
           (( status == 0 )) || { echo "::error::fullscreen.exe failed"; exit 1; }
+          # the whole sequence once the process came to the front or the driver entered at all; the
+          # warning only for the runner keeping it in the background or refusing the Apple event
+          log=$RUNNER_TEMP/fullscreen-on.log
           lines=('NATIVEFS: on (')
-          if grep -qF 'gw2 test fullscreen: activate: frontmost' "$RUNNER_TEMP/fullscreen-on.log"; then
+          if grep -qF 'gw2 test fullscreen: activate: frontmost' "$log" || grep -qF 'NATIVEFS: enter screen=' "$log"; then
             lines+=('NATIVEFS: enter screen=' 'NATIVEFS: entered content=' 'NATIVEFS: exit reason=windowed'
               'NATIVEFS: exited frame=')
-          else
-            why=$(grep -F 'gw2 test fullscreen: activate' "$RUNNER_TEMP/fullscreen-on.log" | head -n 1 || true)
-            echo "::warning::fullscreen.exe didn't come to the front on this runner (${why:-no line from activate}), so its enter and exit are a check on my Mac" |
+          elif why=$(grep -E 'gw2 test fullscreen: activate: (still in the background|the system refused)' "$log"); then
+            echo "::warning::fullscreen.exe didn't come to the front on this runner (${why#gw2 test fullscreen: activate: }), so its enter and exit are a check on my Mac" |
               tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::activate didn't run or failed: $(grep -F 'gw2 test fullscreen: activate' "$log" | tr '\n' ' ')"
+            status=1
           fi
           for line in "${lines[@]}"; do
             grep -qF "$line" "$RUNNER_TEMP/fullscreen-on.log" ||
