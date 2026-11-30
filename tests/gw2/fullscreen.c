@@ -7,7 +7,11 @@
  * which reads the option once, when it starts. With off it writes nothing, so the option is unset.
  * Then, where the Mac driver starts:
  * 1. a WS_POPUP window covering the primary monitor, shown and made the foreground window, for
- *    6 s: the driver enters after 300 ms of qualifying, and AppKit's animation takes about 1 s
+ *    6 s: the driver enters after 300 ms of qualifying, and AppKit's animation takes about 1 s.
+ *    The driver enters only while the application is the active one, which nothing makes a Wine
+ *    process on GitHub's runner. With GW2_TEST_ACTIVATE, the path of tests/gw2/native/activate
+ *    (built natively), it first runs that, which sends this process the activate Apple event and
+ *    says whether it came to the front; the 6 s start after it
  * 2. windowed: the style first, then the rect, 5 ms apart, as DXMT's LeaveFullscreenMode does, for
  *    4 s: the driver leaves 150 ms after the last change
  * 3. destroyed
@@ -22,6 +26,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+
+static LONG (WINAPI *p__wine_unix_spawnvp)( char * const argv[], int wait );
+static char *activate_argv[2];
+static LONG activate_status;
 
 static int fail( const char *what )
 {
@@ -46,6 +54,36 @@ static void pump( DWORD ms )
     }
 }
 
+static DWORD WINAPI activate_thread( void *arg )
+{
+    activate_status = p__wine_unix_spawnvp( activate_argv, 1 );
+    return 0;
+}
+
+/* runs activate on a thread of its own and takes the window's messages until it exits: the
+   activation reaches the window as messages. Returns its exit status, or -1 if it didn't run. */
+static LONG run_activate( char *path )
+{
+    HANDLE thread;
+    MSG msg;
+
+    if (!(p__wine_unix_spawnvp = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "__wine_unix_spawnvp" )))
+        return -1;
+    activate_argv[0] = path;
+    activate_argv[1] = NULL;
+    if (!(thread = CreateThread( NULL, 0, activate_thread, NULL, 0, NULL ))) return -1;
+    while (MsgWaitForMultipleObjects( 1, &thread, FALSE, INFINITE, QS_ALLINPUT ) != WAIT_OBJECT_0)
+    {
+        while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE ))
+        {
+            TranslateMessage( &msg );
+            DispatchMessageW( &msg );
+        }
+    }
+    CloseHandle( thread );
+    return activate_status;
+}
+
 /* prints the window's rect; FALSE when it can't be read */
 static BOOL print_rect( HWND hwnd, const char *when, RECT *r )
 {
@@ -61,6 +99,7 @@ int main( void )
     const RECT windowed = { 100, 100, 740, 580 };
     RECT rect;
     const char *mode = getenv( "GW2_TEST_NATIVEFS" );
+    char *activate = getenv( "GW2_TEST_ACTIVATE" );
     HKEY key;
     LONG err;
     HWND hwnd;
@@ -112,6 +151,8 @@ int main( void )
     ShowWindow( hwnd, SW_SHOW );
     SetForegroundWindow( hwnd );
     if (!UpdateWindow( hwnd )) return fail( "UpdateWindow" );
+    if (activate)
+        printf( "gw2 test fullscreen: activate exited with %ld\n", run_activate( activate ) );
     pump( 6000 );
     printf( "gw2 test fullscreen: the window %s the foreground window\n", GetForegroundWindow() == hwnd ? "is" : "isn't" );
     if (!print_rect( hwnd, "fullscreen", &rect )) return fail( "GetWindowRect" );

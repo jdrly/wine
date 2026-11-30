@@ -35,7 +35,11 @@ program.
   option from the fork commit it pins.
 - `tests/gw2/native/nativefs.zsh` runs SWTOR's decision test on the runner, with the two broken
   stubs that have to fail it. `tests/gw2/fullscreen.c` is the window test: a popup covering the
-  monitor, with the option set and unset, under the engine with my winemac.so.
+  monitor, with the option set and unset, under the engine with my winemac.so. On GitHub's runner
+  no Wine process becomes the active application by itself (the first run, 2026-11-30, had Finder
+  in front and no `enter` line), so `tests/gw2/native/activate.m` sends it the activate Apple
+  event first. If the runner refuses that, the step warns, and the `enter` to `exited` lines are a
+  check on my Mac.
 - What differs from SWTOR's patch, because Wine 11.21's Mac driver differs from CrossOver 26.3's:
   - No hunks for raw mouse-look. SWTOR's came from its own mouse patches, which stop on a window
     off the active Space. athei's GameController mouse sends to the target window wherever it is.
