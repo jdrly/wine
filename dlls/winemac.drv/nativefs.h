@@ -66,6 +66,7 @@ struct nfs_facts
     int no_foreground;
     int maximized;
     int see_through;        /* shaped, per-pixel alpha or an opacity below 1 (a layered window) */
+    int no_activate;        /* WS_EX_NOACTIVATE: an overlay's, never the game's */
     int borderless;         /* Wine's last style request has no title bar */
     unsigned int screen;    /* the screen whose frame Wine's last request covers (within 1 pt), 0: none */
     int request_is_content; /* in a Space: the request equals the window's content there (within 1 pt) */
@@ -134,14 +135,14 @@ static inline const char *nfs_reason_name(enum nfs_reason reason)
 }
 
 /* The window is a fullscreen game window that could have a Space of its own: everything but
-   the player's choice and the displays.  A maximized window counts too when it is opaque
-   (jdrly/gw2-on-mac#435): GW2's DX11 Fullscreen, as I read it, is its borderless window
-   maximized, which win32u puts at the monitor's rect.  A maximized window with a title bar is
-   windowed, and a see-through one is a launcher's or an overlay's, not a game's. */
+   the player's choice and the displays.  A maximized window counts too when it is opaque and can
+   activate the app (jdrly/gw2-on-mac#435): I take GW2's DX11 Fullscreen to be its borderless
+   window maximized, which win32u puts at the monitor's rect.  A maximized window with a title bar
+   is windowed, and a see-through or no-activate one is a launcher's or an overlay's. */
 static inline int nfs_is_game_fullscreen(const struct nfs_facts *f)
 {
     return f->option && f->top_level && f->ordered_in && !f->minimized && !f->disabled &&
-           !f->no_foreground && (!f->maximized || !f->see_through) && f->borderless &&
+           !f->no_foreground && (!f->maximized || (!f->see_through && !f->no_activate)) && f->borderless &&
            (f->screen || (f->in_space && f->request_is_content));
 }
 
@@ -172,6 +173,7 @@ static inline int nfs_facts_equal(const struct nfs_facts *a, const struct nfs_fa
     return a->option == b->option && a->top_level == b->top_level && a->ordered_in == b->ordered_in &&
            a->minimized == b->minimized && a->disabled == b->disabled && a->no_foreground == b->no_foreground &&
            a->maximized == b->maximized && a->see_through == b->see_through &&
+           a->no_activate == b->no_activate &&
            a->borderless == b->borderless && a->screen == b->screen &&
            a->request_is_content == b->request_is_content && a->request_off_screens == b->request_off_screens &&
            a->displays_captured == b->displays_captured &&

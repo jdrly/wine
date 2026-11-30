@@ -144,7 +144,8 @@
         f.disabled = self.disabled;
         f.no_foreground = self.noForeground;
         f.maximized = maximized;
-        f.see_through = [self needsTransparency] || [self alphaValue] < 1;
+        f.see_through = [self nfsSeeThrough];
+        f.no_activate = self.preventsAppActivation;
         f.borderless = nfsRequestBorderless;
         f.screen = NSIsEmptyRect(request) ? 0 : nativefs_screen_for_rect(request);
         f.in_space = nfsInSpace;
@@ -173,6 +174,21 @@
         return nfs_is_game_fullscreen(&f);
     }
 
+    - (BOOL) nfsSeeThrough
+    {
+        return [self needsTransparency] || [self alphaValue] < 1;
+    }
+
+    /* checkTransparency and macdrv_set_window_alpha (jdrly/gw2-on-mac#435): a shape, per-pixel
+       alpha or an opacity arrive after the frame and style, often with a flush, and no other event
+       asks the decision again.  It is asked when the window became see-through or stopped being
+       so since it last was. */
+    - (void) nfsTransparencyChanged
+    {
+        if (!nfs.have_last || nfs.last.see_through != [self nfsSeeThrough])
+            [self nfsReconcile];
+    }
+
     /* validateMenuItem: and toggleFullScreen: refuse a maximized window the Space.  The game's
        maximized fullscreen window (jdrly/gw2-on-mac#435) enters and leaves by hand all the same:
        the Window menu and its shortcut work for it. */
@@ -194,7 +210,8 @@
         if (!macdrv_nativefs_warn_on || closing) return;
         f = [self nfsFacts];
         if (!f.top_level || NSIsEmptyRect(request)) return;
-        if (nfsFactsLoggedValid && nfs_facts_equal(&f, &nfsFactsLogged)) return;
+        if (nfsFactsLoggedValid && nfs_facts_equal(&f, &nfsFactsLogged) && nfsFactsLoggedDeclined == nfs.declined)
+            return;
         now = [[NSProcessInfo processInfo] systemUptime];
         if (now < nfsFactsNextLog)
         {
@@ -208,19 +225,22 @@
             return;
         }
         nfsFactsLogged = f;
+        nfsFactsLoggedDeclined = nfs.declined;
         nfsFactsLoggedValid = TRUE;
         nfsFactsNextLog = now + 1.0;
         screen = [self screen];
         if (!screen) screen = [[NSScreen screens] firstObject];
-        nativefs_log("reconcile", @"facts hwnd=%#lx qualifies=%d top=%d shown=%d minimized=%d disabled=%d "
-                     "nofg=%d maximized=%d seethrough=%d borderless=%d screen=%u captured=%d separate=%d "
-                     "screens=%d active=%d activespace=%d transition=%d space=%d otherspace=%d "
+        nativefs_log("reconcile", @"facts hwnd=%#lx qualifies=%d declined=%d top=%d shown=%d minimized=%d "
+                     "disabled=%d nofg=%d noactivate=%d maximized=%d seethrough=%d borderless=%d screen=%u "
+                     "requestiscontent=%d offscreens=%d captured=%d separate=%d screens=%d active=%d "
+                     "activespace=%d transition=%d space=%d spacescreen=%u otherspace=%d "
                      "request=%@pt %@px windowscreen=%u frame=%@pt visible=%@pt level=%ld style=%#lx "
                      "presentation=%#lx",
-                     (unsigned long)(uintptr_t)self.hwnd, nfs_qualifies(&f, &nfs), f.top_level, f.ordered_in,
-                     f.minimized, f.disabled, f.no_foreground, f.maximized, f.see_through, f.borderless,
-                     f.screen, f.displays_captured, f.separate_spaces, f.screens, f.app_active,
-                     f.on_active_space, f.in_transition, f.in_space, f.in_other_space, nativefs_rect(request),
+                     (unsigned long)(uintptr_t)self.hwnd, nfs_qualifies(&f, &nfs), nfs.declined, f.top_level,
+                     f.ordered_in, f.minimized, f.disabled, f.no_foreground, f.no_activate, f.maximized,
+                     f.see_through, f.borderless, f.screen, f.request_is_content, f.request_off_screens,
+                     f.displays_captured, f.separate_spaces, f.screens, f.app_active, f.on_active_space,
+                     f.in_transition, f.in_space, f.space_screen, f.in_other_space, nativefs_rect(request),
                      nativefs_rect(NSRectFromCGRect(cgrect_win_from_mac(NSRectToCGRect(request)))),
                      screen ? nativefs_screen_id(screen) : 0, nativefs_wine_rect([screen frame]),
                      nativefs_wine_rect([screen visibleFrame]), (long)[self level],

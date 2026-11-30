@@ -33,9 +33,11 @@ program.
 - `.github/gw2/SWITCHES.md` names the option apart from its table. Lint reads `getenv` calls, and a
   build's `switches:` line in `VERSION` names variables, so neither knows it. My app knows the
   option from the fork commit it pins.
-- `tests/gw2/native/nativefs.zsh` runs SWTOR's decision test on the runner, with the two broken
-  stubs that have to fail it. `tests/gw2/fullscreen.c` is the window test: a popup covering the
-  monitor, with the option set and unset, under the engine with my winemac.so. On GitHub's runner
+- `tests/gw2/native/nativefs.zsh` runs SWTOR's decision test on the runner, with the three broken
+  stubs that have to fail it (#435 added #422's own rule as the third). `tests/gw2/fullscreen.c`
+  is the window test: a popup covering the monitor, the same window maximized (#435), and three
+  maximized windows that must not qualify, with the option set and unset, under the engine with
+  my winemac.so. On GitHub's runner
   no Wine process becomes the active application by itself (the first run, 2026-11-30, had Finder
   in front and no `enter` line), so `tests/gw2/native/activate.m` sends it the activate Apple
   event first. If the runner refuses that, the step warns, and the `enter` to `exited` lines are a
@@ -77,13 +79,17 @@ is today.
   title bar at the monitor's rect (`get_maximized_rect`, `dlls/win32u/window.c`), so it is
   borderless and covers the screen. SWTOR's decision refused every maximized window without a
   word, which fits 0.2.2.1's draft logging `NATIVEFS: on` and nothing else. Since #435 a maximized
-  window qualifies when it is opaque: one
-  with a title bar isn't borderless, one off every screen covers none, and a see-through one
-  (shaped, per-pixel alpha or an opacity below 1, as a layered launcher's is) is no game's. The
+  window qualifies when it is opaque and can activate the app: one with a title bar isn't
+  borderless, one off every screen covers none, and a see-through one (shaped, per-pixel alpha or
+  an opacity below 1, as a layered launcher's is) or a `WS_EX_NOACTIVATE` one is no game's. A
+  change of the see-through state asks the decision again, since a shape, per-pixel alpha or an
+  opacity can come after the frame and style. The
   driver's own `validateMenuItem:` and `toggleFullScreen:` refuse a maximized window the Space, so
   both get a hook that lets the game's window in and out by hand. A maximized window leaving the
   Space gets Wine's request back, the monitor's rect, and Wine keeps it maximized: no restore is
-  sent while the driver's transition runs. With `EmulateModeset`=`Y` win32u answers mode sets
+  sent while the driver's transition runs. If the display it was on went away, the window keeps
+  the request's size on the screen AppKit moved it to, as any window does, and Wine is told that
+  rect. With `EmulateModeset`=`Y` win32u answers mode sets
   without the driver, so nothing is captured. My app writes `N`. DXMT's `dxgi.handleAltTab` is off
   unless set, so Cmd-Tab doesn't make DXMT leave a fullscreen state.
 

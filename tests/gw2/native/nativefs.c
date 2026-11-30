@@ -98,9 +98,9 @@ int main(void)
         static const char *names[] = { "parent", "hidden", "minimized", "disabled", "no foreground",
                                        "maximized and see-through", "titled", "covers no screen", "captured",
                                        "shared Spaces, 2 screens", "maximized and titled",
-                                       "maximized, covering no screen" };
+                                       "maximized, covering no screen", "maximized and no-activate" };
         int i;
-        for (i = 0; i < 12; i++)
+        for (i = 0; i < 13; i++)
         {
             memset(&s, 0, sizeof(s));
             f = game();
@@ -118,20 +118,25 @@ int main(void)
             case 9: f.separate_spaces = 0; f.screens = 2; break;
             case 10: f.maximized = 1; f.borderless = 0; break;
             case 11: f.maximized = 1; f.screen = 0; break;
+            case 12: f.maximized = 1; f.no_activate = 1; break;
             }
             act(&s, f, 0);
             CHECK(act(&s, f, 5) != NFS_ENTER, names[i]);
         }
     }
-    /* GW2's DX11 Fullscreen, its borderless window maximized to the monitor (#435): enters, and
-       stays when it is in the Space; a see-through window alone (not maximized) still enters, as
-       in SWTOR's decision */
+    /* GW2's DX11 Fullscreen as I take it, its borderless window maximized to the monitor (#435):
+       enters, and stays when it is in the Space; a see-through window alone (not maximized) still
+       enters, as in SWTOR's decision.  Maximized and turning see-through in the Space: leaves */
     memset(&s, 0, sizeof(s));
     f = game(); f.maximized = 1;
     act(&s, f, 0);
     CHECK(act(&s, f, 0.3) == NFS_ENTER, "maximized, borderless, covering a screen: enter");
     settle_in_space(&s, f);
     CHECK(act(&s, in_space(f), 9) == NFS_NOTHING, "maximized in the Space: stay");
+    g = in_space(f); g.see_through = 1;
+    act(&s, g, 10);
+    d = step(&s, &g, 10.15);
+    CHECK(d.action == NFS_EXIT && d.reason == NFS_REASON_OTHER, "maximized, turning see-through in the Space: exit");
     memset(&s, 0, sizeof(s));
     f = game(); f.see_through = 1;
     act(&s, f, 0);

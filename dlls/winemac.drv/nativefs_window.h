@@ -97,6 +97,7 @@ static NSString* nativefs_wine_rect(NSRect rect)
     NSTimeInterval nfsKeepFrameUntil; /* just out of the Space: AppKit's own late frames don't count */
     const char* nfsSkipped;
     struct nfs_facts nfsFactsLogged; /* the facts the last facts line had (jdrly/gw2-on-mac#435) */
+    int nfsFactsLoggedDeclined;
     BOOL nfsFactsLoggedValid;
     BOOL nfsFactsLogPending;
     NSTimeInterval nfsFactsNextLog;

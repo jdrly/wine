@@ -2324,6 +2324,8 @@ static inline BOOL stage_manager_enabled(void)
             [self setBackgroundColor:[NSColor clearColor]];
             [self setOpaque:NO];
         }
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#435) */
+            [self nfsTransparencyChanged];
     }
 
     - (void) setShape:(CGPathRef)newShape
@@ -4007,6 +4009,8 @@ void macdrv_set_window_alpha(WineWindow *window, CGFloat alpha)
 {
     OnMainThread(^{
         [window setAlphaValue:alpha];
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#435) */
+            [window nfsTransparencyChanged];
     });
 }
 }

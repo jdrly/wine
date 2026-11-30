@@ -1,7 +1,7 @@
 /* gw2 (jdrly/gw2-on-mac#422, #435): native fullscreen, the Mac driver's NativeFullscreen option.
  * A borderless window that covers the primary monitor, as GW2's Windowed Fullscreen makes it, or
- * is maximized there, as its DX11 Fullscreen does, goes into a fullscreen Space of its own, and
- * comes out when it is windowed.
+ * is maximized there, as I take its DX11 Fullscreen to do, goes into a fullscreen Space of its own,
+ * and comes out when it is windowed.
  *
  * With GW2_TEST_NATIVEFS=on it first writes NativeFullscreen=y under
  * HKCU\Software\Wine\AppDefaults\fullscreen.exe\Mac Driver, before anything loads the driver,
@@ -15,19 +15,22 @@
  *    says whether it came to the front; the 6 s start after it
  * 2. windowed: the style first, then the rect, 5 ms apart, as DXMT's LeaveFullscreenMode does, for
  *    4 s: the driver leaves 150 ms after the last change
- * 3. GW2's DX11 Fullscreen (jdrly/gw2-on-mac#435): the style made WS_POPUP, then the window
- *    maximized, which puts a window without a title bar at the monitor's rect, for 6 s: the driver
- *    enters, and the window has to stay maximized at the monitor's rect
- * 4. windowed again, as GW2 leaves it: restored, then the title bar and the windowed rect, for 4 s
- * 5. destroyed
- * 6. three windows that must not qualify, 2 s each and destroyed: a maximized window with a title
+ * 3. GW2's DX11 Fullscreen as I take it (jdrly/gw2-on-mac#435): the style made WS_POPUP, then
+ *    the window maximized, which puts a window without a title bar at the monitor's rect, for 6 s:
+ *    the driver enters, and the window has to stay maximized
+ * 4. the same window made layered at 80% opacity, for 4 s: see-through, it no longer qualifies and
+ *    the driver leaves (reason other), and Wine has to keep it maximized at the monitor's rect
+ * 5. windowed again, as GW2 leaves fullscreen: restored, then the title bar and the windowed rect,
+ *    for 4 s
+ * 6. destroyed
+ * 7. three windows that must not qualify, 2 s each and destroyed: a maximized window with a title
  *    bar, a maximized borderless window on no screen, and a maximized layered window at 80%
  *    opacity, as a launcher's
  * It prints each window's handle, whether the window was the foreground window in step 1, and its
- * rect at the end of steps 1 to 4. At the end of steps 2 and 4 that has to be the rect it asked
- * for, and at the end of step 3 the monitor's, maximized, with the option set and unset: the Space
- * leaves the window where Windows asked. The workflow reads the NATIVEFS lines from the log
- * (warn+nativefs): their facts lines say which windows qualified.
+ * rect at the end of steps 1 to 5. At the end of steps 2 and 5 that has to be the rect it asked
+ * for, and at the end of step 4 the monitor's, maximized, with the option set and unset: leaving
+ * the Space puts the window where Windows asked. The workflow reads the NATIVEFS lines from the
+ * log (warn+nativefs): their facts lines say which windows qualified, and why the others didn't.
  *
  * Without GW2_TEST_NATIVEFS, or without the Mac driver, it says so and passes: the matrix runs
  * every program. Prints "gw2 test fullscreen: passed", or names what failed and exits 1. */
@@ -232,7 +235,7 @@ int main( void )
     printf( "gw2 test fullscreen: step 2, windowed: the style, then the rect\n" );
     if (go_windowed( hwnd, &windowed, "windowed" )) return 1;
 
-    printf( "gw2 test fullscreen: step 3, Fullscreen as GW2 makes it: borderless, then maximized\n" );
+    printf( "gw2 test fullscreen: step 3, Fullscreen as I take GW2 to make it: borderless, then maximized\n" );
     SetLastError( 0 );
     if (!SetWindowLongPtrW( hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE ) && GetLastError())
         return fail( "SetWindowLongPtr" );
@@ -240,6 +243,19 @@ int main( void )
         return fail( "SetWindowPos" );
     ShowWindow( hwnd, SW_MAXIMIZE );
     pump( 6000 );
+    /* in the Space the rect may be the Space's content, below a notch */
+    if (!print_rect( hwnd, "in fullscreen", &rect )) return fail( "GetWindowRect" );
+    if (!IsZoomed( hwnd ))
+    {
+        printf( "gw2 test fullscreen: the window isn't maximized any more\n" );
+        return 1;
+    }
+
+    printf( "gw2 test fullscreen: step 4, made layered at 80%% opacity\n" );
+    SetLastError( 0 );
+    if (!SetWindowLongPtrW( hwnd, GWL_EXSTYLE, WS_EX_LAYERED ) && GetLastError()) return fail( "SetWindowLongPtr" );
+    if (!SetLayeredWindowAttributes( hwnd, 0, 204, LWA_ALPHA )) return fail( "SetLayeredWindowAttributes" );
+    pump( 4000 );
     if (!print_rect( hwnd, "maximized", &rect )) return fail( "GetWindowRect" );
     if (!EqualRect( &rect, &mi.rcMonitor ) || !IsZoomed( hwnd ))
     {
@@ -247,18 +263,18 @@ int main( void )
         return 1;
     }
 
-    printf( "gw2 test fullscreen: step 4, windowed again: restored, then the title bar and the rect\n" );
+    printf( "gw2 test fullscreen: step 5, windowed again: restored, then the title bar and the rect\n" );
     ShowWindow( hwnd, SW_RESTORE );
     if (go_windowed( hwnd, &windowed, "windowed again" )) return 1;
 
-    printf( "gw2 test fullscreen: step 5, destroyed\n" );
+    printf( "gw2 test fullscreen: step 6, destroyed\n" );
     if (!DestroyWindow( hwnd )) return fail( "DestroyWindow" );
     pump( 250 );
 
-    if (must_not_qualify( "step 6a", "a maximized window with a title bar", 0, WS_OVERLAPPEDWINDOW, &windowed ) ||
-        must_not_qualify( "step 6b", "a maximized borderless window on no screen", 0, WS_POPUP | WS_MAXIMIZE,
+    if (must_not_qualify( "step 7a", "a maximized window with a title bar", 0, WS_OVERLAPPEDWINDOW, &windowed ) ||
+        must_not_qualify( "step 7b", "a maximized borderless window on no screen", 0, WS_POPUP | WS_MAXIMIZE,
                           &(RECT){ -20000, -20000, -19360, -19520 } ) ||
-        must_not_qualify( "step 6c", "a maximized layered window at 80% opacity", WS_EX_LAYERED, WS_POPUP, &windowed ))
+        must_not_qualify( "step 7c", "a maximized layered window at 80% opacity", WS_EX_LAYERED, WS_POPUP, &windowed ))
         return 1;
     printf( "gw2 test fullscreen: passed\n" );
     return 0;
