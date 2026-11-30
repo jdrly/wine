@@ -54,25 +54,28 @@ program.
 ## GW2's two fullscreen modes against the decision
 
 The decision doesn't know the game's mode. It asks two things of the window: does Wine's last
-request make it borderless and cover exactly one screen, and are the displays captured, which the
-Mac driver does only to set a display mode (`setMode:forDisplay:` in `cocoa_app.m`). A captured
-display logs `skipped (displays captured)` and leaves the window as it is today.
+request make it borderless and cover exactly one screen, and are the displays captured. The Mac
+driver captures them to set a real display mode (`setMode:forDisplay:` in `cocoa_app.m`), and for
+any window covering a screen when its own option `CaptureDisplaysForFullscreen` is set, which is
+off unless set. A captured display logs `skipped (displays captured)` and leaves the window as it
+is today.
 
 - **Windowed Fullscreen.** The game's own borderless window covers the monitor, and no mode is
   set. It qualifies.
-- **Fullscreen.** Through my DXMT fork, the game calls DXGI's `SetFullscreenState`, and
-  `EnterFullscreenMode` (`src/d3d11/d3d11_swapchain.cpp`) has `ChangeDisplayMode` pick the
-  output's closest supported mode: to the swap chain's size with
-  `DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH`, else to the desktop's.
-  `wsi::setMonitorDisplayMode` sets nothing when that is the current mode. Then
-  `wsi::enterFullscreenMode` takes `WS_OVERLAPPEDWINDOW` out of the style and makes the window
-  topmost over the monitor's rect, so it is borderless and covers the screen. It qualifies when
-  the mode picked is the display's own, as in the dev.4 session my triage of 2026-11-27 quotes (`DXGI: For mode
-  3840x2160@60 found closest mode 3840x2160@60`, with `EmulateModeset`=`N`). At any other mode
-  the displays are captured and it doesn't. DXMT's `dxgi.handleAltTab` is off unless set, so
-  Cmd-Tab doesn't make DXMT leave its fullscreen state, and the window keeps its Space. If a
-  session shows GW2 presenting fullscreen without `SetFullscreenState`, the same two questions
-  decide.
+- **Fullscreen.** It qualifies when the window ends borderless over one screen and no real mode
+  was set. Which path gets it there, the logs I have don't show. If the game goes through DXGI's
+  `SetFullscreenState`, my DXMT fork's `EnterFullscreenMode` (`src/d3d11/d3d11_swapchain.cpp`)
+  has `ChangeDisplayMode` pick the output's closest supported mode, to the swap chain's size with
+  `DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH`, else to the desktop's, and `wsi::setMonitorDisplayMode`
+  sets nothing when that is the current mode. `wsi::enterFullscreenMode` then takes
+  `WS_OVERLAPPEDWINDOW` out of the style and makes the window topmost over the monitor's rect, so
+  at the display's own mode it qualifies, and at any other the displays are captured and it
+  doesn't. But the dev.4 session's closest-mode lines come before GW2's DXGI initialization, and
+  its log has no `Setting display mode` line, which DXMT prints even for a mode it then skips: so
+  GW2 may size its window itself, and the same two questions decide. With `EmulateModeset`=`Y`
+  win32u answers mode sets without the driver, so nothing is captured, and whether the window
+  then covers a screen exactly is for a session to show. My app writes `N`. DXMT's
+  `dxgi.handleAltTab` is off unless set, so Cmd-Tab doesn't make DXMT leave a fullscreen state.
 
 ## Alternatives I rejected
 
@@ -89,5 +92,6 @@ display logs `skipped (displays captured)` and leaves the window as it is today.
 - My DXMT fork's `gw2-on-mac` at `3c6a5a9`: `src/d3d11/d3d11_swapchain.cpp` (`SetFullscreenState`,
   `EnterFullscreenMode`, `ChangeDisplayMode`, `handle_alt_tab_`) and `src/util/wsi_window_win32.cpp`
   (`setMonitorDisplayMode`, `enterFullscreenMode`).
-- GW2 on Mac workspace: `docs/research/upstream-watch-triage-2026-11-27.md` (the dev.4 session's
-  mode line).
+- GW2 on Mac workspace: the dev.4 session's logs, `work/player-logs/2026-11-27/dev4-1542/`
+  (`wine.log`'s closest-mode lines, before DXGI's initialization), and
+  `docs/research/arm64-direct-flip-macdrv-2026-11-12.md` (the dev.8 trace).

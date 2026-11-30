@@ -278,11 +278,15 @@
        fullscreen window that is the driver's Space from now on, else the stock path's. */
     - (void) nfsPlayerEntering
     {
-        struct nfs_facts f = [self nfsFacts];
-        NSScreen* screen = [self screen];
-        NSRect frame = [screen frame];
+        struct nfs_facts f;
+        NSScreen* screen;
+        NSRect frame;
 
-        if (nfsTransition || !nfs_is_game_fullscreen(&f)) return;
+        if (nfsTransition) return;
+        f = [self nfsFacts];
+        if (!nfs_is_game_fullscreen(&f)) return;
+        screen = [self screen];
+        frame = [screen frame];
         nfs_taken_over(&nfs);
         nfsTransition = TRUE;
         nfsExitRequested = FALSE;
@@ -296,10 +300,12 @@
     /* windowDidEnterFullScreen: the driver's entry, or the player's it took over, ended */
     - (void) nfsDidEnter
     {
-        NSRect content = [self contentRectForFrameRect:[self frame]];
-        CGFloat scale = [self backingScaleFactor];
+        NSRect content;
+        CGFloat scale;
 
         if (!nfsTransition || nfsExitRequested) return;
+        content = [self contentRectForFrameRect:[self frame]];
+        scale = [self backingScaleFactor];
         nfsTransition = FALSE;
         nfsInSpace = TRUE;
         nativefs_log("windowDidEnterFullScreen", @"entered content=%.0fx%.0fpt (%.0fx%.0fpx) in %.0f ms",
