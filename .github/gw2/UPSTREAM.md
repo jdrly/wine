@@ -5,7 +5,7 @@ newer engine, so a rebase starts here, and so does `MOVING.md`. A change that ad
 line of mine in an upstream file changes its row in this file.
 
 My own files (`dlls/ntdll/unix/heat*`, `dlls/winemac.drv/gcmouse_scale.h`, `surface_frame.h`,
-`dlls/mmdevapi/sessionnotify.h`) aren't listed. Issue numbers are in jdrly/gw2-on-mac. To list the hunks:
+`nativefs*.h`, `dlls/mmdevapi/sessionnotify.h`) aren't listed. Issue numbers are in jdrly/gw2-on-mac. To list the hunks:
 
 ```zsh
 git diff 501796b0ed1 HEAD -U0 -- dlls server include | grep -E '^(diff --git|@@)'
@@ -47,6 +47,15 @@ without its `WINE_HEAT_` or `WINE_MACDRV_` prefix.
 | `dlls/ntdll/unix/thread.c` | `set_native_thread_name` | Gives the counters the thread's name | `COUNT` | #99 |
 | `dlls/ntdll/unix/thread.c` | `NtSetInformationThread` | Records the base priority a thread sets for itself, for the spin's scope | `SPIN` | #45 |
 | `dlls/winemac.drv/macdrv_main.c` | includes, globals, `setup_options` | Reads every `WINE_MACDRV_*` | all `WINE_MACDRV_*` | #57, #59 |
+| `dlls/winemac.drv/macdrv_main.c` | includes, the `nativefs` channel, globals, `setup_options`, `macdrv_init` | Reads the registry option `NativeFullscreen`, takes `warn+nativefs` for the Cocoa side and says "on" there (ADR 0026) | `NativeFullscreen`, a registry value | #422 |
+| `dlls/winemac.drv/cocoa_window.m` | includes: `nativefs_window.h` after the `WineContentView` interface, `nativefs_methods.h` inside `@implementation WineWindow` | Native fullscreen's decision, the window's fields for it and its methods | `NativeFullscreen` | #422 |
+| `dlls/winemac.drv/cocoa_window.m` | `createWindowWithFeatures:`, `setWindowFeatures:`, `setFrameFromWine:` | Record Wine's style and frame requests. While AppKit holds the window in its Space they apply neither, and the way out does | `NativeFullscreen` | #422 |
+| `dlls/winemac.drv/cocoa_window.m` | `setWindowFeatures:`, `setMacDrvState:`, `orderBelow:orAbove:activate:`, `doOrderOut`, `setFrameFromWine:`, `setMacDrvParentWindow:` | Ask the decision again at their end | `NativeFullscreen` | #422 |
+| `dlls/winemac.drv/cocoa_window.m` | `adjustFullScreenBehavior:`, `minimumLevelForActive:`, `window:willUseFullScreenPresentationOptions:` | FullScreenPrimary for a window that qualifies, the normal level in the Space, and the Space hides the Dock and menu bar | `NativeFullscreen` | #422 |
+| `dlls/winemac.drv/cocoa_window.m` | `sendResizeStartQuery`, `window:willUseFullScreenContentSize:`, `windowDidEndLiveResize:`, `windowWillResize:toSize:`, `windowWillStartLiveResize:`, `windowWillUseStandardFrame:defaultFrame:`, `windowDidResize:skipSizeMove:` | No query to the window's thread and no frame to Wine while the driver's transition runs or the window is in its Space | `NativeFullscreen` | #422 |
+| `dlls/winemac.drv/cocoa_window.m` | `doOrderOut`, `windowWillEnterFullScreen:`, `windowDidEnterFullScreen:`, `windowWillExitFullScreen:`, `windowDidExitFullScreen:`, `windowDidFailToEnterFullScreen:`, `windowDidFailToExitFullScreen:` | Start and end the driver's transitions, and take over the player's own | `NativeFullscreen` | #422 |
+| `dlls/winemac.drv/cocoa_app.m` | includes, `activeSpaceDidChange`, `cgDisplay:wasReconfiguredWithFlags:`, `applicationDidBecomeActive:`, `applicationDidResignActive:` | Every window asks the decision again, and after a display change waits a second first | `NativeFullscreen` | #422 |
+| `dlls/winemac.drv/cocoa_app.m`, `cocoa_app.h` | `windowDidChangeNativeFullscreen:` (new) | After a transition: the next mouse move absolute, the cursor clip, the levels and the cursor location assistance bit set again | `NativeFullscreen` | #422 |
 | `dlls/winemac.drv/cocoa_gcmouse.m` | `gcmouse_post_movement`, `gcmouse_moved` | Scales the counts through `gcmouse_scale.h` and carries the fractions | `MOUSE_SCALE` | #59 |
 | `dlls/winemac.drv/surface.c` | `struct macdrv_window_surface`, `macdrv_surface_flush`, `macdrv_surface_destroy` | Hands Cocoa a copy of the frame, skips an equal one, and counts flushes on the `macsurface` channel | `SURFACE` | #57 |
 | `dlls/mmdevapi/audiosessionmanager.c` | includes, `struct session_mgr`, `ASM_Release`, `ASM_RegisterSessionNotification`, `ASM_UnregisterSessionNotification`, `AudioSessionManager_Create` | Keeps the manager's session notifications through `sessionnotify.h`, a fix without a switch (the second table) | none | #387 |

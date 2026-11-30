@@ -28,11 +28,13 @@
 #include "macdrv.h"
 #include "surface_frame.h"
 #include "gcmouse_scale.h"
+#include "nativefs.h"
 
 #include <Security/AuthSession.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 
 WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
+WINE_DECLARE_DEBUG_CHANNEL(nativefs);
 
 #define IS_OPTION_TRUE(ch) \
     ((ch) == 'y' || (ch) == 'Y' || (ch) == 't' || (ch) == 'T' || (ch) == '1')
@@ -56,6 +58,7 @@ bool use_gcmouse = false;  /* from compatdb, see setup_options */
 bool surface_copy = false;  /* WINE_MACDRV_SURFACE, see setup_options */
 bool surface_skip = false;
 double gcmouse_scale = 1;  /* WINE_MACDRV_MOUSE_SCALE, see setup_options */
+bool native_fullscreen = false;  /* NativeFullscreen, see setup_options */
 /* Where the input method window goes, in client coordinates of the focus
    window, for a program that never places it; unset by default. */
 bool ime_fallback_position_set = false;
@@ -379,6 +382,11 @@ static void setup_options(void)
     if ((mouse_scale = getenv("WINE_MACDRV_MOUSE_SCALE")) && !gcmouse_parse_scale(mouse_scale, &gcmouse_scale))
         ERR("WINE_MACDRV_MOUSE_SCALE=%s is not a number above 0 and up to 100, using 1\n", debugstr_a(mouse_scale));
 
+    /* GW2 on Mac (jdrly/gw2-on-mac#422): the game's borderless window covering a screen goes into
+       a fullscreen Space of its own (nativefs.h). My app writes it for Gw2-64.exe. */
+    if (!get_config_key(hkey, appkey, "NativeFullscreen", buffer, sizeof(buffer)))
+        native_fullscreen = IS_OPTION_TRUE(buffer[0]);
+
     /* "x,y" */
     if (!get_config_key(hkey, appkey, "IMEFallbackPosition", buffer, sizeof(buffer)))
     {
@@ -485,11 +493,14 @@ static NTSTATUS macdrv_init(void *arg)
     setup_options();
     load_strings(params->strings);
 
+    macdrv_nativefs_warn_on = WARN_ON(nativefs);
     if (macdrv_start_cocoa_app(NtGetTickCount()))
     {
         ERR("Failed to start Cocoa app main loop\n");
         return STATUS_UNSUCCESSFUL;
     }
+    if (native_fullscreen)
+        macdrv_nativefs_start();
 
     init_user_driver();
     return STATUS_SUCCESS;

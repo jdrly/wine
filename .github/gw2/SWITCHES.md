@@ -14,6 +14,13 @@ switch its file doesn't have. Issue numbers are in jdrly/gw2-on-mac.
 Lint holds this table to the sources: a `getenv` of a `WINE_HEAT_*` or `WINE_MACDRV_*` name
 without a row fails it, and so does a row whose name nothing reads.
 
+One option of mine is a registry value and no variable: `NativeFullscreen` under
+`HKCU\Software\Wine\AppDefaults\<exe>\Mac Driver` or `HKCU\Software\Wine\Mac Driver`, `y`, `t` or
+`1` for on, off unless set. The Mac driver reads it once in `setup_options()`, and with it on moves
+the game's borderless window that covers a screen into a fullscreen Space of its own
+(`nativefs.h`, #422). My app writes it for `Gw2-64.exe`, as SWTOR on Mac's writes it for
+`swtor.exe`. Lint and the `switches:` line know variables only, so neither names it (ADR 0026).
+
 `WINE_MACDRV_VIEW`, `WINE_MACDRV_CLIP`, `WINE_MACDRV_CALL`, `WINE_MACDRV_DRAIN` (#62),
 `WINE_WIN32U_SETCURSOR` and `WINE_WIN32U_PEEK_YIELD` (#61) are gone since 2026-11-27, with my
 `win32u.so` (#374, `docs/gw2/adr/0024`).
