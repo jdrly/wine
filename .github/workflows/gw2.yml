@@ -72,7 +72,8 @@
 #   natively, with two broken stubs that have to fail it, and fullscreen.exe under the engine with
 #   my winemac.so has the driver take a popup covering the monitor into a Space of its own and out
 #   again with NativeFullscreen set, once tests/gw2/native/activate has brought it to the front,
-#   and print nothing of it unset (jdrly/gw2-on-mac#422).
+#   and print nothing of it unset (jdrly/gw2-on-mac#422), and the same with the window maximized
+#   as GW2's Fullscreen makes it, while three other maximized windows don't qualify (#435).
 #   leftover.exe leaves a process behind, and tests/gw2/run.zsh has to fail its run, name the
 #   process and end it (jdrly/gw2-on-mac#128). rundll.exe has rundll32 call the entry point of a
 #   stand-in for arcdps's d3d11.dll: it has to fail with Wine's default order and pass with the app's
@@ -1103,17 +1104,21 @@ jobs:
             echo "WINE_MACDRV_SURFACE=$mode: ${line:-no macsurface line at the 600th flush}" | tee -a "$GITHUB_STEP_SUMMARY"
             [[ $line == *"$want"* ]] || { echo "::error::WINE_MACDRV_SURFACE=$mode: expected \"$want\""; exit 1; }
           done
-      # jdrly/gw2-on-mac#422: fullscreen.exe's popup covering the monitor, under the engine with my
-      # winemac.so and the nativefs channel on, with NativeFullscreen set for it and unset. Set, the
-      # log has to have the driver's "on" line; unset, no NATIVEFS line. fullscreen.exe itself checks
-      # that both runs end at the windowed rect it asked for, and the step that both end at the same
-      # one. The Mac driver and the Dock, which owns Spaces, have to run, as they do on this runner
-      # since #160's test. The driver enters only while fullscreen.exe is the active application,
-      # which nothing makes a Wine process here, so tests/gw2/native/activate sends it the activate
-      # Apple event first. When that brings it to the front, the set run's log has to have the
-      # "enter", "entered", "exit reason=windowed" and "exited" lines too. When it doesn't, the step
-      # warns, and those lines are a check on my Mac. Halfway through step 1 the frontmost
-      # application is printed.
+      # jdrly/gw2-on-mac#422: fullscreen.exe's popup covering the monitor (GW2's Windowed
+      # Fullscreen) and, since #435, the same window borderless and maximized (GW2's Fullscreen),
+      # then three maximized windows that must not qualify, under the engine with my winemac.so and
+      # the nativefs channel on, with NativeFullscreen set for it and unset. Set, the log has to
+      # have the driver's "on" line, a facts line with qualifies=1 for the window in each of GW2's
+      # two modes, and none with qualifies=1 for the other three; unset, no NATIVEFS line.
+      # fullscreen.exe itself checks the rects: windowed where it asked, maximized at the monitor's.
+      # The step checks that both runs end at the same windowed rects. The Mac driver and the Dock,
+      # which owns Spaces, have to run, as they do on this runner since #160's test. The driver
+      # enters only while fullscreen.exe is the active application, which nothing makes a Wine
+      # process here, so tests/gw2/native/activate sends it the activate Apple event first. When
+      # that brings it to the front, the set run's log has to have two each of the "enter",
+      # "entered", "exit reason=windowed" and "exited" lines too. When it doesn't, the step warns,
+      # and those lines are a check on my Mac. Halfway through step 1 the frontmost application is
+      # printed.
       - name: Native fullscreen
         if: matrix.lane == 'window' && env.RUN_WINEMAC == '1'
         run: |
@@ -1157,10 +1162,13 @@ jobs:
           # the whole sequence once the process came to the front or the driver entered at all; the
           # warning only for the runner keeping it in the background or refusing the Apple event
           log=$RUNNER_TEMP/fullscreen-on.log
-          lines=('NATIVEFS: on (')
+          grep -qF 'NATIVEFS: on (' "$log" || { echo "::error::NativeFullscreen set: no \"NATIVEFS: on (\" line"; status=1; }
           if grep -qF 'gw2 test fullscreen: activate: frontmost' "$log" || grep -qF 'NATIVEFS: enter screen=' "$log"; then
-            lines+=('NATIVEFS: enter screen=' 'NATIVEFS: entered content=' 'NATIVEFS: exit reason=windowed'
-              'NATIVEFS: exited frame=')
+            for line in 'NATIVEFS: enter screen=' 'NATIVEFS: entered content=' 'NATIVEFS: exit reason=windowed' \
+              'NATIVEFS: exited frame='; do
+              n=$(grep -cF "$line" "$log" || true)
+              (( n == 2 )) || { echo "::error::NativeFullscreen set: $n \"$line\" lines, not 2"; status=1; }
+            done
           elif why=$(grep -E 'gw2 test fullscreen: activate: (still in the background|the system refused)' "$log"); then
             echo "::warning::fullscreen.exe didn't come to the front on this runner (${why#gw2 test fullscreen: activate: }), so its enter and exit are a check on my Mac" |
               tee -a "$GITHUB_STEP_SUMMARY"
@@ -1168,18 +1176,36 @@ jobs:
             echo "::error::activate didn't run or failed: $(grep -F 'gw2 test fullscreen: activate' "$log" | tr '\n' ' ')"
             status=1
           fi
-          for line in "${lines[@]}"; do
-            grep -qF "$line" "$RUNNER_TEMP/fullscreen-on.log" ||
-              { echo "::error::NativeFullscreen set: no \"$line\" line"; status=1; }
+          # #435: which windows qualified, from the facts lines, whether or not the runner let the
+          # process come to the front
+          hwnd() { sed -n "s/^gw2 test fullscreen: $1,.*, hwnd \(0x[0-9a-f]*\)\$/\1/p" "$log" | head -1; }
+          w=$(hwnd 'step 1')
+          if [[ -z $w ]]; then
+            echo "::error::no handle for step 1's window"; status=1
+          else
+            grep -qE "NATIVEFS: facts hwnd=$w qualifies=1 .* maximized=0 " "$log" ||
+              { echo "::error::GW2's Windowed Fullscreen, a popup covering the monitor: no facts line with qualifies=1"; status=1; }
+            grep -qE "NATIVEFS: facts hwnd=$w qualifies=1 .* maximized=1 " "$log" ||
+              { echo "::error::GW2's Fullscreen, the borderless window maximized: no facts line with qualifies=1"; status=1; }
+          fi
+          for case in 'step 6a' 'step 6b' 'step 6c'; do
+            n=$(hwnd "$case")
+            if [[ -z $n ]]; then
+              echo "::error::no handle for $case's window"; status=1
+            elif grep -qE "NATIVEFS: facts hwnd=$n qualifies=1 " "$log"; then
+              echo "::error::$case's window qualified: $(grep -F "$case," "$log")"; status=1
+            elif ! grep -qE "NATIVEFS: facts hwnd=$n qualifies=0 " "$log"; then
+              echo "::error::$case's window has no facts line"; status=1
+            fi
           done
           if grep -F 'NATIVEFS:' "$RUNNER_TEMP/fullscreen-off.log"; then
             echo "::error::NativeFullscreen unset: the driver printed NATIVEFS lines"
             status=1
           fi
-          on=$(grep -F 'gw2 test fullscreen: windowed rect' "$RUNNER_TEMP/fullscreen-on.log" || true)
-          off=$(grep -F 'gw2 test fullscreen: windowed rect' "$RUNNER_TEMP/fullscreen-off.log" || true)
+          on=$(grep -E 'gw2 test fullscreen: (windowed|windowed again|maximized) rect' "$RUNNER_TEMP/fullscreen-on.log" || true)
+          off=$(grep -E 'gw2 test fullscreen: (windowed|windowed again|maximized) rect' "$RUNNER_TEMP/fullscreen-off.log" || true)
           if [[ -z $on || $on != "$off" ]]; then
-            echo "::error::the windowed rect differs: set \"${on:-none}\", unset \"${off:-none}\""
+            echo "::error::the rects differ: set \"${on:-none}\", unset \"${off:-none}\""
             status=1
           fi
           exit "$status"

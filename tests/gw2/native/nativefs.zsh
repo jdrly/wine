@@ -6,9 +6,10 @@
 #   nativefs.zsh <work dir>
 #
 # Builds tests/gw2/native/nativefs.c with $CC (clang unless set) and runs it, then builds it
-# against two broken stubs, one that never enters and one that forgets the player's exit, each of
-# which has to fail it. A stub that passes shows that the test can't see that bug. Needs only a C
-# compiler, so it runs on any machine.
+# against three broken stubs, one that never enters, one that forgets the player's exit and #422's,
+# which never takes a maximized window (jdrly/gw2-on-mac#435), each of which has to fail it. A stub
+# that passes shows that the test can't see that bug. Needs only a C compiler, so it runs on any
+# machine.
 # Exits 0 when all passed, 1 when a check failed or a stub passed, 70 when a build failed.
 emulate -L zsh
 setopt no_unset pipe_fail
@@ -45,5 +46,6 @@ run() {
 run decide pass
 run never-enter fail -DSTUB_NEVER_ENTER
 run ignore-declined fail -DSTUB_IGNORE_DECLINED
+run no-maximized fail -DSTUB_NO_MAXIMIZED
 (( rc == 0 )) && print "gw2 test nativefs: passed"
 exit $rc

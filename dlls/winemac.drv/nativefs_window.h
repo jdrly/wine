@@ -67,11 +67,17 @@ static unsigned int nativefs_screen_for_rect(NSRect rect)
     return 0;
 }
 
+/* A rect as "(left,top)-(right,bottom)". */
+static NSString* nativefs_rect(NSRect rect)
+{
+    return [NSString stringWithFormat:@"(%.0f,%.0f)-(%.0f,%.0f)", NSMinX(rect), NSMinY(rect), NSMaxX(rect), NSMaxY(rect)];
+}
+
 /* A Cocoa content rect as Wine's rect, "(left,top)-(right,bottom)". */
 static NSString* nativefs_wine_rect(NSRect rect)
 {
     [[WineApplicationController sharedController] flipRect:&rect];
-    return [NSString stringWithFormat:@"(%.0f,%.0f)-(%.0f,%.0f)", NSMinX(rect), NSMinY(rect), NSMaxX(rect), NSMaxY(rect)];
+    return nativefs_rect(rect);
 }
 
 @interface WineWindow ()
@@ -90,6 +96,10 @@ static NSString* nativefs_wine_rect(NSRect rect)
     NSTimeInterval nfsTimerAt;
     NSTimeInterval nfsKeepFrameUntil; /* just out of the Space: AppKit's own late frames don't count */
     const char* nfsSkipped;
+    struct nfs_facts nfsFactsLogged; /* the facts the last facts line had (jdrly/gw2-on-mac#435) */
+    BOOL nfsFactsLoggedValid;
+    BOOL nfsFactsLogPending;
+    NSTimeInterval nfsFactsNextLog;
 }
 
     - (void) nfsReconcile;

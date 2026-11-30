@@ -1,9 +1,10 @@
 /* gw2 (jdrly/gw2-on-mac#422): the Mac driver's native fullscreen decision
  * (dlls/winemac.drv/nativefs.h), built natively and run without AppKit or Wine. SWTOR on Mac's
  * scripts/nativefs-decide-test.c, with the same cases. tests/gw2/native/nativefs.zsh builds it,
- * runs it, and builds it again against two broken stubs (-DSTUB_NEVER_ENTER, a decision that
- * never enters, and -DSTUB_IGNORE_DECLINED, one that forgets the player's exit), which have to
- * fail it.
+ * runs it, and builds it again against three broken stubs (-DSTUB_NEVER_ENTER, a decision that
+ * never enters, -DSTUB_IGNORE_DECLINED, one that forgets the player's exit, and
+ * -DSTUB_NO_MAXIMIZED, #422's, which never takes a maximized window, jdrly/gw2-on-mac#435), which
+ * have to fail it.
  *
  * Prints one line per failed check, then "<n> checks, <m> failed", and exits 1 if any failed. */
 #include <stdio.h>
@@ -22,6 +23,13 @@ static struct nfs_decision step(struct nfs_state *s, const struct nfs_facts *f, 
 {
     s->declined = 0;
     return nfs_step(s, f, now);
+}
+#elif defined(STUB_NO_MAXIMIZED)
+static struct nfs_decision step(struct nfs_state *s, const struct nfs_facts *f, double now)
+{
+    struct nfs_facts g = *f;
+    if (g.maximized) g.borderless = 0;
+    return nfs_step(s, &g, now);
 }
 #else
 #define step nfs_step
@@ -88,10 +96,11 @@ int main(void)
     /* Q1-Q8, one at a time: none enters */
     {
         static const char *names[] = { "parent", "hidden", "minimized", "disabled", "no foreground",
-                                       "maximized", "titled", "covers no screen", "captured",
-                                       "shared Spaces, 2 screens" };
+                                       "maximized and see-through", "titled", "covers no screen", "captured",
+                                       "shared Spaces, 2 screens", "maximized and titled",
+                                       "maximized, covering no screen" };
         int i;
-        for (i = 0; i < 10; i++)
+        for (i = 0; i < 12; i++)
         {
             memset(&s, 0, sizeof(s));
             f = game();
@@ -102,16 +111,32 @@ int main(void)
             case 2: f.minimized = 1; break;
             case 3: f.disabled = 1; break;
             case 4: f.no_foreground = 1; break;
-            case 5: f.maximized = 1; break;
+            case 5: f.maximized = 1; f.see_through = 1; break;
             case 6: f.borderless = 0; break;
             case 7: f.screen = 0; break;
             case 8: f.displays_captured = 1; break;
             case 9: f.separate_spaces = 0; f.screens = 2; break;
+            case 10: f.maximized = 1; f.borderless = 0; break;
+            case 11: f.maximized = 1; f.screen = 0; break;
             }
             act(&s, f, 0);
             CHECK(act(&s, f, 5) != NFS_ENTER, names[i]);
         }
     }
+    /* GW2's DX11 Fullscreen, its borderless window maximized to the monitor (#435): enters, and
+       stays when it is in the Space; a see-through window alone (not maximized) still enters, as
+       in SWTOR's decision */
+    memset(&s, 0, sizeof(s));
+    f = game(); f.maximized = 1;
+    act(&s, f, 0);
+    CHECK(act(&s, f, 0.3) == NFS_ENTER, "maximized, borderless, covering a screen: enter");
+    settle_in_space(&s, f);
+    CHECK(act(&s, in_space(f), 9) == NFS_NOTHING, "maximized in the Space: stay");
+    memset(&s, 0, sizeof(s));
+    f = game(); f.see_through = 1;
+    act(&s, f, 0);
+    CHECK(act(&s, f, 0.3) == NFS_ENTER, "see-through, not maximized: enter");
+
     memset(&s, 0, sizeof(s));
     f = game(); f.displays_captured = 1;
     d = step(&s, &f, 0);
