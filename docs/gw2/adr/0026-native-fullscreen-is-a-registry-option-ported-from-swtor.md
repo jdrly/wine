@@ -23,8 +23,13 @@ program.
   `nativefs_window.h`, which `cocoa_window.m` includes at file scope, and `nativefs_methods.h`,
   which it includes inside `@implementation WineWindow`. The hooks in `cocoa_window.m`,
   `cocoa_app.m`, `cocoa_app.h` and `macdrv_main.c` are listed in `.github/gw2/UPSTREAM.md`. Each
-  tests `native_fullscreen` first, so with the option unset no new path runs, and winemac.so's
-  objects differ from the fork point's only in the functions that carry a hook.
+  is a call into those files, or in `cocoa_app.m` one short method, after a test of
+  `native_fullscreen`, so with the option unset no
+  new path runs. `compare.py patched` holds every object without a changed input to the base
+  build's. Touched are `cocoa_window.o`, `cocoa_app.o`, `macdrv_main.o` and the objects that
+  include `cocoa_app.h`, which gains one declaration and no code. Which functions changed is the
+  fork report's listing, which the pull request names: the hooked ones and the new ones. The
+  names aren't a gate.
 - `.github/gw2/SWITCHES.md` names the option apart from its table. Lint reads `getenv` calls, and a
   build's `switches:` line in `VERSION` names variables, so neither knows it. My app knows the
   option from the fork commit it pins.
@@ -48,20 +53,26 @@ program.
 
 ## GW2's two fullscreen modes against the decision
 
-A window qualifies when it is top-level, shown, not minimized, disabled or maximized, borderless as
-Wine last asked, covers exactly one screen, and the displays aren't captured.
+The decision doesn't know the game's mode. It asks two things of the window: does Wine's last
+request make it borderless and cover exactly one screen, and are the displays captured, which the
+Mac driver does only to set a display mode (`setMode:forDisplay:` in `cocoa_app.m`). A captured
+display logs `skipped (displays captured)` and leaves the window as it is today.
 
-- **Windowed Fullscreen.** The game makes its own borderless window covering the monitor at the
-  desktop's mode and sets no mode. It qualifies.
-- **Fullscreen.** The game calls DXGI's `SetFullscreenState`, and my DXMT fork's
-  `EnterFullscreenMode` (`src/d3d11/d3d11_swapchain.cpp`) first asks for a display mode of the
-  swap chain's size. `wsi::setMonitorDisplayMode` skips the request when that is the current mode.
-  Then `wsi::enterFullscreenMode` takes `WS_OVERLAPPEDWINDOW` out of the style and sets the window
-  topmost over the monitor's rect. At the desktop's own size it qualifies like Windowed
-  Fullscreen. At any other size the Mac driver captures the displays to set the mode
-  (`setMode:forDisplay:` in `cocoa_app.m`), and the decision logs `skipped (displays captured)` and
-  leaves the window as it is today. DXMT's `dxgi.handleAltTab` is off unless set, so Cmd-Tab
-  doesn't make DXMT leave its fullscreen state, and the window keeps its Space.
+- **Windowed Fullscreen.** The game's own borderless window covers the monitor, and no mode is
+  set. It qualifies.
+- **Fullscreen.** Through my DXMT fork, the game calls DXGI's `SetFullscreenState`, and
+  `EnterFullscreenMode` (`src/d3d11/d3d11_swapchain.cpp`) has `ChangeDisplayMode` pick the
+  output's closest supported mode: to the swap chain's size with
+  `DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH`, else to the desktop's.
+  `wsi::setMonitorDisplayMode` sets nothing when that is the current mode. Then
+  `wsi::enterFullscreenMode` takes `WS_OVERLAPPEDWINDOW` out of the style and makes the window
+  topmost over the monitor's rect, so it is borderless and covers the screen. It qualifies when
+  the mode picked is the display's own, as in the dev.4 session my triage of 2026-11-27 quotes (`DXGI: For mode
+  3840x2160@60 found closest mode 3840x2160@60`, with `EmulateModeset`=`N`). At any other mode
+  the displays are captured and it doesn't. DXMT's `dxgi.handleAltTab` is off unless set, so
+  Cmd-Tab doesn't make DXMT leave its fullscreen state, and the window keeps its Space. If a
+  session shows GW2 presenting fullscreen without `SetFullscreenState`, the same two questions
+  decide.
 
 ## Alternatives I rejected
 
@@ -76,5 +87,7 @@ Wine last asked, covers exactly one screen, and the displays aren't captured.
 - jdrly/gw2-on-mac#422. jdrly/swtor-on-mac#127 (`ba7ff73e`) and its design,
   `research/nf-2026-11-14/DESIGN.md` in my swtor-mac-proper workspace.
 - My DXMT fork's `gw2-on-mac` at `3c6a5a9`: `src/d3d11/d3d11_swapchain.cpp` (`SetFullscreenState`,
-  `EnterFullscreenMode`, `handle_alt_tab_`) and `src/util/wsi_window_win32.cpp`
+  `EnterFullscreenMode`, `ChangeDisplayMode`, `handle_alt_tab_`) and `src/util/wsi_window_win32.cpp`
   (`setMonitorDisplayMode`, `enterFullscreenMode`).
+- GW2 on Mac workspace: `docs/research/upstream-watch-triage-2026-11-27.md` (the dev.4 session's
+  mode line).

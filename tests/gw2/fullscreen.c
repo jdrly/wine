@@ -11,10 +11,10 @@
  * 2. windowed: the style first, then the rect, 5 ms apart, as DXMT's LeaveFullscreenMode does, for
  *    4 s: the driver leaves 150 ms after the last change
  * 3. destroyed
- * It prints whether the window was the foreground window in step 1, which the driver needs (the
- * application active), and the window's rect at the end of steps 1 and 2. The workflow reads the
- * NATIVEFS lines from the log (warn+nativefs) and compares the rects of the two runs: leaving the
- * Space has to put the window where Windows asked, as without the option.
+ * It prints whether the window was the foreground window in step 1, and the window's rect at the
+ * end of steps 1 and 2. At the end of step 2 that has to be the rect it asked for, with the option
+ * set and unset: leaving the Space puts the window where Windows asked. The workflow reads the
+ * NATIVEFS lines from the log (warn+nativefs).
  *
  * Without GW2_TEST_NATIVEFS, or without the Mac driver, it says so and passes: the matrix runs
  * every program. Prints "gw2 test fullscreen: passed", or names what failed and exits 1. */
@@ -46,18 +46,20 @@ static void pump( DWORD ms )
     }
 }
 
-static void print_rect( HWND hwnd, const char *when )
+/* prints the window's rect; FALSE when it can't be read */
+static BOOL print_rect( HWND hwnd, const char *when, RECT *r )
 {
-    RECT r;
-
-    GetWindowRect( hwnd, &r );
-    printf( "gw2 test fullscreen: %s rect (%ld,%ld)-(%ld,%ld)\n", when, r.left, r.top, r.right, r.bottom );
+    if (!GetWindowRect( hwnd, r )) return FALSE;
+    printf( "gw2 test fullscreen: %s rect (%ld,%ld)-(%ld,%ld)\n", when, r->left, r->top, r->right, r->bottom );
+    return TRUE;
 }
 
 int main( void )
 {
     WNDCLASSW cls = { .lpfnWndProc = DefWindowProcW, .lpszClassName = L"gw2 test fullscreen" };
     MONITORINFO mi = { .cbSize = sizeof(mi) };
+    const RECT windowed = { 100, 100, 740, 580 };
+    RECT rect;
     const char *mode = getenv( "GW2_TEST_NATIVEFS" );
     HKEY key;
     LONG err;
@@ -112,14 +114,25 @@ int main( void )
     if (!UpdateWindow( hwnd )) return fail( "UpdateWindow" );
     pump( 6000 );
     printf( "gw2 test fullscreen: the window %s the foreground window\n", GetForegroundWindow() == hwnd ? "is" : "isn't" );
-    print_rect( hwnd, "fullscreen" );
+    if (!print_rect( hwnd, "fullscreen", &rect )) return fail( "GetWindowRect" );
 
     printf( "gw2 test fullscreen: step 2, windowed: the style, then the rect\n" );
-    SetWindowLongPtrW( hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE );
+    SetLastError( 0 );
+    if (!SetWindowLongPtrW( hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE ) && GetLastError())
+        return fail( "SetWindowLongPtr" );
     Sleep( 5 );
-    SetWindowPos( hwnd, NULL, 100, 100, 640, 480, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED );
+    if (!SetWindowPos( hwnd, NULL, windowed.left, windowed.top, windowed.right - windowed.left,
+                       windowed.bottom - windowed.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED ))
+        return fail( "SetWindowPos" );
     pump( 4000 );
-    print_rect( hwnd, "windowed" );
+    /* 4 s of messages: a frame Cocoa changed has come back as WM_WINDOWPOSCHANGED by now */
+    if (!print_rect( hwnd, "windowed", &rect )) return fail( "GetWindowRect" );
+    if (!EqualRect( &rect, &windowed ))
+    {
+        printf( "gw2 test fullscreen: the windowed rect isn't the one asked for, (%ld,%ld)-(%ld,%ld)\n",
+                windowed.left, windowed.top, windowed.right, windowed.bottom );
+        return 1;
+    }
 
     printf( "gw2 test fullscreen: step 3, destroyed\n" );
     if (!DestroyWindow( hwnd )) return fail( "DestroyWindow" );

@@ -21,6 +21,76 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+    /* createWindowWithFeatures: the first style and frame Wine asked for (the content rect in
+       Cocoa's coordinates, flipped back to Wine's top-down ones) */
+    - (void) nfsStartWithFeatures:(const struct macdrv_window_features*)wf contentRect:(NSRect)rect
+    {
+        nfsRequestBorderless = !wf->title_bar;
+        [[WineApplicationController sharedController] flipRect:&rect];
+        nfsRequestWine = rect;
+    }
+
+    /* setWindowFeatures: records Wine's style request.  Never changes the style of a window
+       AppKit holds in a Space: returns YES, and the way out applies it. */
+    - (BOOL) nfsHoldFeatures:(const struct macdrv_window_features*)wf
+    {
+        nfsRequestBorderless = !wf->title_bar;
+        nfsPendingFeaturesValid = FALSE;
+        if (![self nfsOwnsFrame]) return NO;
+        nfsPendingFeatures = *wf;
+        nfsPendingFeaturesValid = TRUE;
+        [self nfsReconcile];
+        return YES;
+    }
+
+    /* setFrameFromWine: records Wine's frame request (content, Wine's top-down space).  Never
+       sets the frame of a window AppKit holds in a Space: returns YES, and the way out applies
+       it. */
+    - (BOOL) nfsHoldFrame:(NSRect)contentRect
+    {
+        nfsRequestWine = contentRect;
+        if (![self nfsOwnsFrame]) return NO;
+        [self nfsReconcile];
+        return YES;
+    }
+
+    /* doOrderOut: hidden in the driver's Space, the window is closed (an order-out would leave
+       its Space empty), which takes it out of the Space as the driver's own exit; the end of
+       that transition applies Wine's latest requests. */
+    - (void) nfsWillOrderOut
+    {
+        if (!nfsInSpace || nfsTransition) return;
+        nativefs_log("doOrderOut", @"exit reason=hidden");
+        nfsTransition = TRUE;
+        nfsExitRequested = TRUE;
+        nfsTransitionStart = [[NSProcessInfo processInfo] systemUptime];
+        [self nfsWatchTransition];
+    }
+
+    /* windowDidResize:skipSizeMove: with the window's frame as Windows has it.  Returns YES when
+       Wine hears nothing of this resize: in a quiet transition (Wine hears the result once, at
+       the end), in the Space (AppKit moved the window there, after a display change: the
+       decision says whether it stays, and Wine is told the real frame, or leaves), and for
+       AppKit's own frame just after the window left (leaving a Space that isn't the active one
+       ends that way), where the window keeps Wine's request. */
+    - (BOOL) nfsTakesResize:(NSRect)frame
+    {
+        if (nfsTransition) return YES;
+        if (nfsInSpace)
+        {
+            [self nfsReconcile];
+            return YES;
+        }
+        if ([[NSProcessInfo processInfo] systemUptime] < nfsKeepFrameUntil && ![self inLiveResize] &&
+            !NSIsEmptyRect(nfsRequestWine) &&
+            !nativefs_rects_close([self contentRectForFrameRect:frame], [self nfsRequest]))
+        {
+            [self setFrameAndWineFrame:[self frameRectForContentRect:[self nfsRequest]]];
+            return YES;
+        }
+        return NO;
+    }
+
     - (BOOL) nfsOwnsFrame
     {
         return native_fullscreen && (nfsInSpace || nfsTransition);
@@ -212,7 +282,7 @@
         NSScreen* screen = [self screen];
         NSRect frame = [screen frame];
 
-        if (!nfs_is_game_fullscreen(&f)) return;
+        if (nfsTransition || !nfs_is_game_fullscreen(&f)) return;
         nfs_taken_over(&nfs);
         nfsTransition = TRUE;
         nfsExitRequested = FALSE;
@@ -223,11 +293,13 @@
                      [screen safeAreaInsets].top, nativefs_wine_rect([self nfsRequest]));
     }
 
+    /* windowDidEnterFullScreen: the driver's entry, or the player's it took over, ended */
     - (void) nfsDidEnter
     {
         NSRect content = [self contentRectForFrameRect:[self frame]];
         CGFloat scale = [self backingScaleFactor];
 
+        if (!nfsTransition || nfsExitRequested) return;
         nfsTransition = FALSE;
         nfsInSpace = TRUE;
         nativefs_log("windowDidEnterFullScreen", @"entered content=%.0fx%.0fpt (%.0fx%.0fpx) in %.0f ms",
@@ -237,12 +309,14 @@
         [self nfsReconcile];
     }
 
-    /* The window leaves: for the driver's reasons, or the player's. Its frame afterwards is
-       Wine's latest request, never the one saved at entry, and Wine isn't told any other. */
-    - (void) nfsWillExit
+    /* windowWillExitFullScreen: the window leaves the driver's Space, for the driver's reasons or
+       the player's (else NO: the stock path's Space).  Its frame afterwards is Wine's latest
+       request, never the one saved at entry, and Wine isn't told any other. */
+    - (BOOL) nfsWillExit
     {
         NSUInteger style;
 
+        if (!nfsTransition && !nfsInSpace) return NO;
         if (!nfsTransition || !nfsExitRequested)
         {
             nfs_declined(&nfs);
@@ -260,10 +334,14 @@
                                         : ([self styleMask] & ~NSWindowStyleMaskFullScreen);
         if (!NSIsEmptyRect(nfsRequestWine))
             nonFullscreenFrame = [NSWindow frameRectForContentRect:[self nfsRequest] styleMask:style];
+        return YES;
     }
 
-    - (void) nfsDidExit
+    /* windowDidExitFullScreen: the window is out of the driver's Space (else NO: the stock path's
+       Space) */
+    - (BOOL) nfsDidExit
     {
+        if (!nfsTransition && !nfsInSpace) return NO;
         nfsTransition = FALSE;
         nfsInSpace = FALSE;
         nfsKeepFrameUntil = [[NSProcessInfo processInfo] systemUptime] + 1.0;
@@ -273,6 +351,37 @@
                      ([[NSProcessInfo processInfo] systemUptime] - nfsTransitionStart) * 1000);
         [[WineApplicationController sharedController] windowDidChangeNativeFullscreen:self];
         [self nfsReconcile];
+        if (pendingOrderOut)
+            [self doOrderOut];
+        return YES;
+    }
+
+    /* windowDidFailToEnterFullScreen: AppKit refused the driver's entry */
+    - (void) nfsDidFailToEnter
+    {
+        if (!nfsTransition || nfsExitRequested) return;
+        nfsTransition = FALSE;
+        nativefs_log("windowDidFailToEnterFullScreen", @"enter failed (try %d/%d)",
+                     nfs_enter_failed(&nfs, [[NSProcessInfo processInfo] systemUptime]), NFS_ENTER_TRIES);
+        [self nfsApplyRequests];
+        [[WineApplicationController sharedController] windowDidChangeNativeFullscreen:self];
+    }
+
+    /* windowDidFailToExitFullScreen: the window stays in the driver's Space for now (else NO).
+       Leaving a Space that isn't the active one reports this, and the window comes out a moment
+       later anyway: windowDidExitFullScreen: then ends it.  "exit failed, retry" is said when the
+       retry starts, in nfsExit:retry:, so such an exit leaves no failure in the log. */
+    - (BOOL) nfsDidFailToExit
+    {
+        if (!nfsTransition && !nfsInSpace) return NO;
+        nfsTransition = FALSE;
+        nfsInSpace = TRUE;
+        if (nfs_exit_failed(&nfs, [[NSProcessInfo processInfo] systemUptime]) == 2)
+            nativefs_log("windowDidFailToExitFullScreen", @"stuck");
+        if (pendingOrderOut)
+            [self doOrderOut];
+        [self nfsReconcile];
+        return YES;
     }
 
     /* Out of the Space: the pending style first, then the frame of Wine's latest request. */

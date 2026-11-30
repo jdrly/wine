@@ -1158,7 +1158,6 @@ static inline BOOL stage_manager_enabled(void)
         WineContentView* contentView;
         NSTrackingArea* trackingArea;
         NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
-        NSRect wine_content_rect = window_frame;
 
         [[WineApplicationController sharedController] flipRect:&window_frame];
 
@@ -1190,11 +1189,9 @@ static inline BOOL stage_manager_enabled(void)
         window->savedContentMinSize = NSZeroSize;
         window->savedContentMaxSize = NSMakeSize(FLT_MAX, FLT_MAX);
         window->resizable = wf->resizable;
+        /* GW2 on Mac (jdrly/gw2-on-mac#422): native fullscreen */
         if (native_fullscreen)
-        {
-            window->nfsRequestBorderless = !wf->title_bar;
-            window->nfsRequestWine = wine_content_rect;
-        }
+            [window nfsStartWithFeatures:wf contentRect:window_frame];
 
         [window registerForDraggedTypes:@[@"public.data" /* UTTypeData */, @"public.content" /* UTTypeContent */]];
 
@@ -1302,7 +1299,7 @@ static inline BOOL stage_manager_enabled(void)
         if ((behavior & NSWindowCollectionBehaviorParticipatesInCycle &&
              style & NSWindowStyleMaskResizable && !(style & NSWindowStyleMaskUtilityWindow) && !maximized &&
              !(self.parentWindow || self.latentParentWindow)) ||
-            [self nfsWantsPrimary])
+            (native_fullscreen && [self nfsWantsPrimary])) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
         {
             behavior |= NSWindowCollectionBehaviorFullScreenPrimary;
             behavior &= ~NSWindowCollectionBehaviorFullScreenAuxiliary;
@@ -1330,20 +1327,9 @@ static inline BOOL stage_manager_enabled(void)
         NSUInteger currentStyle = [self styleMask];
         NSUInteger newStyle = style_mask_for_features(wf) | (currentStyle & ~usedStyles);
 
-        if (native_fullscreen)
-        {
-            nfsRequestBorderless = !wf->title_bar;
-            nfsPendingFeaturesValid = FALSE;
-            if ([self nfsOwnsFrame])
-            {
-                /* Never change the style of a window AppKit holds in a Space: applied on the
-                   way out. */
-                nfsPendingFeatures = *wf;
-                nfsPendingFeaturesValid = TRUE;
-                [self nfsReconcile];
-                return;
-            }
-        }
+        /* GW2 on Mac (jdrly/gw2-on-mac#422): a style held for the way out */
+        if (native_fullscreen && [self nfsHoldFeatures:wf])
+            return;
 
         self.preventsAppActivation = wf->prevents_app_activation;
 
@@ -1388,7 +1374,7 @@ static inline BOOL stage_manager_enabled(void)
         resizable = wf->resizable;
         [self adjustFeaturesForState];
         [self setHasShadow:wf->shadow];
-        if (native_fullscreen)
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
             [self nfsReconcile];
     }
 
@@ -1413,7 +1399,8 @@ static inline BOOL stage_manager_enabled(void)
         else
             level = NSNormalWindowLevel;
 
-        if (native_fullscreen && (nfsInSpace || nfsTransition))
+        /* GW2 on Mac (jdrly/gw2-on-mac#422): the normal level in the Space */
+        if (native_fullscreen && [self nfsOwnsFrame])
             return NSNormalWindowLevel;
 
         /* A window covering a screen keeps its level: raised above the menu
@@ -1447,7 +1434,7 @@ static inline BOOL stage_manager_enabled(void)
     {
         macdrv_query* query;
 
-        if ([self nfsNoQueries])
+        if (native_fullscreen && [self nfsNoQueries]) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
             return;
         query = macdrv_create_query();
         query->type = QUERY_RESIZE_START;
@@ -1580,7 +1567,7 @@ static inline BOOL stage_manager_enabled(void)
                 [NSApp addWindowsItem:self title:[self title] filename:NO];
         }
         [self adjustFullScreenBehavior:behavior];
-        if (native_fullscreen)
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
             [self nfsReconcile];
     }
 
@@ -2019,7 +2006,7 @@ static inline BOOL stage_manager_enabled(void)
             if (![self isExcludedFromWindowsMenu])
                 [NSApp addWindowsItem:self title:[self title] filename:NO];
         }
-        if (native_fullscreen)
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
             [self nfsReconcile];
     }
 
@@ -2054,17 +2041,9 @@ static inline BOOL stage_manager_enabled(void)
            next deminiaturize count as one Windows asked for. */
         ignore_windowDeminiaturize = FALSE;
 
-        /* Hidden in the driver's Space: the window is closed below (an order-out would leave
-           its Space empty), which takes it out of the Space as the driver's own exit; the end
-           of that transition applies Wine's latest requests. */
-        if (native_fullscreen && nfsInSpace && !nfsTransition)
-        {
-            nativefs_log("doOrderOut", @"exit reason=hidden");
-            nfsTransition = TRUE;
-            nfsExitRequested = TRUE;
-            nfsTransitionStart = [[NSProcessInfo processInfo] systemUptime];
-            [self nfsWatchTransition];
-        }
+        /* GW2 on Mac (jdrly/gw2-on-mac#422): hidden, the driver's Space ends */
+        if (native_fullscreen)
+            [self nfsWillOrderOut];
 
         if ([self isMiniaturized])
             pendingMinimize = TRUE;
@@ -2098,7 +2077,7 @@ static inline BOOL stage_manager_enabled(void)
                                          event_mask_for_type(WINDOW_MINIMIZE_REQUESTED) |
                                          event_mask_for_type(WINDOW_RESTORE_REQUESTED)
                                forWindow:self];
-        if (native_fullscreen)
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
             [self nfsReconcile];
     }
 
@@ -2186,17 +2165,9 @@ static inline BOOL stage_manager_enabled(void)
 
     - (void) setFrameFromWine:(NSRect)contentRect
     {
-        if (native_fullscreen)
-        {
-            nfsRequestWine = contentRect;
-            if ([self nfsOwnsFrame])
-            {
-                /* Never set the frame of a window AppKit holds in a Space: recorded, and
-                   applied on the way out. */
-                [self nfsReconcile];
-                return;
-            }
-        }
+        /* GW2 on Mac (jdrly/gw2-on-mac#422): a frame held for the way out */
+        if (native_fullscreen && [self nfsHoldFrame:contentRect])
+            return;
 
         /* Origin is (left, top) in a top-down space.  Need to convert it to
            (left, bottom) in a bottom-up space. */
@@ -2270,7 +2241,7 @@ static inline BOOL stage_manager_enabled(void)
                 }
             }
         }
-        if (native_fullscreen)
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
             [self nfsReconcile];
     }
 
@@ -2316,7 +2287,7 @@ static inline BOOL stage_manager_enabled(void)
             if ([parent addChildWineWindow:self])
                 [[WineApplicationController sharedController] adjustWindowLevels];
             [self adjustFullScreenBehavior:[self collectionBehavior]];
-            if (native_fullscreen)
+            if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
                 [self nfsReconcile];
         }
     }
@@ -3150,7 +3121,6 @@ static inline BOOL stage_manager_enabled(void)
     /* GW2 on Mac (jdrly/gw2-on-mac#422): native fullscreen */
 #include "nativefs_methods.h"
 
-
     /*
      * ---------- NSWindowDelegate methods ----------
      */
@@ -3159,9 +3129,8 @@ static inline BOOL stage_manager_enabled(void)
         macdrv_query* query;
         NSSize size;
 
-        /* A quiet transition, or the window in the driver's Space (AppKit asks again after the
-           transition): no min/max query (the main thread never waits for the game). */
-        if ([self nfsNoQueries])
+        /* GW2 on Mac (jdrly/gw2-on-mac#422): no min/max query */
+        if (native_fullscreen && [self nfsNoQueries])
             return proposedSize;
 
         query = macdrv_create_query();
@@ -3248,7 +3217,7 @@ static inline BOOL stage_manager_enabled(void)
             return;
         }
 
-        if ([self nfsNoQueries])
+        if (native_fullscreen && [self nfsNoQueries]) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
             return;
         if (!maximized)
         {
@@ -3262,7 +3231,7 @@ static inline BOOL stage_manager_enabled(void)
     {
         enteringFullScreen = FALSE;
         enteredFullScreenTime = [[NSProcessInfo processInfo] systemUptime];
-        if (native_fullscreen && nfsTransition && !nfsExitRequested)
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
             [self nfsDidEnter];
         if (pendingOrderOut)
             [self doOrderOut];
@@ -3271,13 +3240,8 @@ static inline BOOL stage_manager_enabled(void)
     - (void) windowDidExitFullScreen:(NSNotification*)notification
     {
         exitingFullScreen = FALSE;
-        if (native_fullscreen && (nfsTransition || nfsInSpace))
-        {
-            [self nfsDidExit];
-            if (pendingOrderOut)
-                [self doOrderOut];
+        if (native_fullscreen && [self nfsDidExit]) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
             return;
-        }
         [self setFrameAndWineFrame:nonFullscreenFrame];
         [self windowDidResize:nil];
         /* AppKit dropped the full-screen presentation options, bit included. */
@@ -3290,38 +3254,19 @@ static inline BOOL stage_manager_enabled(void)
     {
         enteringFullScreen = FALSE;
         enteredFullScreenTime = 0;
-        if (native_fullscreen && nfsTransition && !nfsExitRequested)
-        {
-            nfsTransition = FALSE;
-            nativefs_log("windowDidFailToEnterFullScreen", @"enter failed (try %d/%d)",
-                         nfs_enter_failed(&nfs, [[NSProcessInfo processInfo] systemUptime]), NFS_ENTER_TRIES);
-            [self nfsApplyRequests];
-            [[WineApplicationController sharedController] windowDidChangeNativeFullscreen:self];
-        }
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
+            [self nfsDidFailToEnter];
         if (pendingOrderOut)
             [self doOrderOut];
-        if (native_fullscreen)
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
             [self nfsReconcile];
     }
 
     - (void) windowDidFailToExitFullScreen:(NSWindow*)window
     {
         exitingFullScreen = FALSE;
-        if (native_fullscreen && (nfsTransition || nfsInSpace))
-        {
-            /* (Leaving a Space that isn't the active one reports this, and the window comes
-               out a moment later anyway: windowDidExitFullScreen: then ends it.) */
-            nfsTransition = FALSE;
-            nfsInSpace = TRUE;
-            /* "exit failed, retry" is said when the retry starts (below, in nfsExit), so an exit
-               that ends a moment later anyway leaves no failure in the log */
-            if (nfs_exit_failed(&nfs, [[NSProcessInfo processInfo] systemUptime]) == 2)
-                nativefs_log("windowDidFailToExitFullScreen", @"stuck");
-            if (pendingOrderOut)
-                [self doOrderOut];
-            [self nfsReconcile];
+        if (native_fullscreen && [self nfsDidFailToExit]) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
             return;
-        }
         [self windowDidResize:nil];
         if (pendingOrderOut)
             [self doOrderOut];
@@ -3398,25 +3343,8 @@ static inline BOOL stage_manager_enabled(void)
         }
 
         if (ignore_windowResize || exitingFullScreen) return;
-        /* A quiet transition: AppKit's frames on the way are not the game's business; Wine
-           hears the result once, at the end. */
-        if ([self nfsQuiet]) return;
-        if (native_fullscreen && nfsInSpace)
-        {
-            /* AppKit moved the window in its Space (a display change): the decision says
-               whether it stays (and Wine is told the real frame) or leaves. */
-            [self nfsReconcile];
-            return;
-        }
-        if (native_fullscreen && [[NSProcessInfo processInfo] systemUptime] < nfsKeepFrameUntil &&
-            ![self inLiveResize] && !NSIsEmptyRect(nfsRequestWine) &&
-            !nativefs_rects_close([self contentRectForFrameRect:frame], [self nfsRequest]))
-        {
-            /* AppKit's own frame after the window left (leaving a Space that isn't the active
-               one ends that way): the window keeps Wine's request. */
-            [self setFrameAndWineFrame:[self frameRectForContentRect:[self nfsRequest]]];
-            return;
-        }
+        /* GW2 on Mac (jdrly/gw2-on-mac#422): AppKit's frames by the Space */
+        if (native_fullscreen && [self nfsTakesResize:frame]) return;
 
         if ([self preventResizing])
         {
@@ -3492,7 +3420,7 @@ static inline BOOL stage_manager_enabled(void)
                  willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)proposedOptions
     {
         /* GW2 on Mac (jdrly/gw2-on-mac#422): the driver's Space hides the Dock and menu bar */
-        if ([self nfsOwnsFrame])
+        if (native_fullscreen && [self nfsOwnsFrame])
             proposedOptions = NSApplicationPresentationFullScreen | NSApplicationPresentationHideDock |
                               NSApplicationPresentationHideMenuBar;
         return proposedOptions | NSApplicationPresentationDisableCursorLocationAssistance;
@@ -3502,18 +3430,15 @@ static inline BOOL stage_manager_enabled(void)
     {
         enteringFullScreen = TRUE;
         nonFullscreenFrame = self.wine_fractionalFrame;
-        if (native_fullscreen && !nfsTransition)
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
             [self nfsPlayerEntering];
     }
 
     - (void) windowWillExitFullScreen:(NSNotification*)notification
     {
         exitingFullScreen = TRUE;
-        if (native_fullscreen && (nfsTransition || nfsInSpace))
-        {
-            [self nfsWillExit];
+        if (native_fullscreen && [self nfsWillExit]) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
             return;
-        }
         [self postWindowFrameChanged:nonFullscreenFrame fullscreen:FALSE resizing:FALSE skipSizeMove:FALSE];
     }
 
@@ -3525,8 +3450,8 @@ static inline BOOL stage_manager_enabled(void)
 
     - (NSSize) windowWillResize:(NSWindow*)sender toSize:(NSSize)frameSize
     {
-        /* A quiet transition is a live resize to AppKit: no size query to the game. */
-        if ([self nfsNoQueries])
+        /* GW2 on Mac (jdrly/gw2-on-mac#422): no size query */
+        if (native_fullscreen && [self nfsNoQueries])
             return frameSize;
         if ([self inLiveResize] && !liveResizeForScreen)
         {
@@ -3592,10 +3517,9 @@ static inline BOOL stage_manager_enabled(void)
 
         [self endWindowDragging];
 
-        /* A quiet transition: no resize-start query (the main thread never waits for the
-           game, and the game gets no WM_ENTERSIZEMOVE). */
-        if ([self nfsNoQueries])
+        if (native_fullscreen && [self nfsNoQueries])
         {
+            /* GW2 on Mac (jdrly/gw2-on-mac#422): no resize start */
         }
         else if (maximized)
         {
@@ -3623,9 +3547,8 @@ static inline BOOL stage_manager_enabled(void)
         NSRect currentContentRect, proposedContentRect, newContentRect, screenRect;
         NSSize maxSize;
 
-        /* A quiet transition, or the window in the driver's Space, asks this too (AppKit's zoom
-           frame): no min/max query. */
-        if ([self nfsNoQueries])
+        /* GW2 on Mac (jdrly/gw2-on-mac#422): no min/max query */
+        if (native_fullscreen && [self nfsNoQueries])
             return proposedFrame;
 
         query = macdrv_create_query();

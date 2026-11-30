@@ -28,13 +28,13 @@
 #include "macdrv.h"
 #include "surface_frame.h"
 #include "gcmouse_scale.h"
-#include "nativefs.h"
+#include "nativefs.h"  /* GW2 on Mac (jdrly/gw2-on-mac#422) */
 
 #include <Security/AuthSession.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 
 WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
-WINE_DECLARE_DEBUG_CHANNEL(nativefs);
+WINE_DECLARE_DEBUG_CHANNEL(nativefs);  /* GW2 on Mac (jdrly/gw2-on-mac#422) */
 
 #define IS_OPTION_TRUE(ch) \
     ((ch) == 'y' || (ch) == 'Y' || (ch) == 't' || (ch) == 'T' || (ch) == '1')
@@ -493,13 +493,13 @@ static NTSTATUS macdrv_init(void *arg)
     setup_options();
     load_strings(params->strings);
 
-    macdrv_nativefs_warn_on = WARN_ON(nativefs);
+    macdrv_nativefs_warn_on = WARN_ON(nativefs);  /* GW2 on Mac (jdrly/gw2-on-mac#422) */
     if (macdrv_start_cocoa_app(NtGetTickCount()))
     {
         ERR("Failed to start Cocoa app main loop\n");
         return STATUS_UNSUCCESSFUL;
     }
-    if (native_fullscreen)
+    if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
         macdrv_nativefs_start();
 
     init_user_driver();

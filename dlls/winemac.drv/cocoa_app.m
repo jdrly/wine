@@ -25,7 +25,7 @@
 #import "cocoa_cursorclipping.h"
 #import "cocoa_event.h"
 #import "cocoa_window.h"
-#import "nativefs.h"
+#import "nativefs.h"  /* GW2 on Mac (jdrly/gw2-on-mac#422) */
 
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
@@ -851,7 +851,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
     {
         [self updateFullscreenWindows];
         [self adjustWindowLevels];
-        if (native_fullscreen)
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
             macdrv_nativefs_reconcile_all();
     }
 
@@ -2554,7 +2554,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
         primaryScreenHeightValid = FALSE;
         [self sendDisplaysChanged:FALSE];
         [self adjustWindowLevels];
-        if (native_fullscreen)
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
             macdrv_nativefs_displays_changed();
 
         /* When the display configuration changes, the cursor position may jump.
@@ -2652,7 +2652,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
         [self updateCursor:lastTargetWindow != nil];
         [self updateCursorLocationAssistance];
 
-        if (native_fullscreen)
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
             macdrv_nativefs_reconcile_all();
     }
 
@@ -2680,7 +2680,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
         [self releaseMouseCapture];
 
-        if (native_fullscreen)
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
             macdrv_nativefs_reconcile_all();
     }
 

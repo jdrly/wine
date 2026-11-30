@@ -1105,21 +1105,21 @@ jobs:
       # jdrly/gw2-on-mac#422: fullscreen.exe's popup covering the monitor, under the engine with my
       # winemac.so and the nativefs channel on, with NativeFullscreen set for it and unset. Set, the
       # log has to have the driver's "on", "enter", "entered", "exit reason=windowed" and "exited"
-      # lines; unset, no NATIVEFS line. Both runs have to end with the same windowed rect: leaving
-      # the Space puts the window where Windows asked. Only where the Mac driver starts and the
-      # Dock, which owns Spaces, runs. Halfway through step 1 the frontmost application is printed,
-      # since the driver enters only while fullscreen.exe is the active one.
+      # lines; unset, no NATIVEFS line. fullscreen.exe itself checks that both runs end at the
+      # windowed rect it asked for, and the step that both end at the same one. The Mac driver and
+      # the Dock, which owns Spaces, have to run, as they do on this runner since #160's test.
+      # Halfway through step 1 the frontmost application is printed, since the driver enters only
+      # while fullscreen.exe is the active one.
       - name: Native fullscreen
         if: matrix.lane == 'window' && env.RUN_WINEMAC == '1'
         run: |
           if ! grep -qF 'gw2 test window: the Mac driver started' "$RUNNER_TEMP/window.txt"; then
-            echo "::warning::the Mac driver doesn't start on this runner, so fullscreen.exe needs the Mac run" |
-              tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
+            echo "::error::the Mac driver doesn't start on this runner, and fullscreen.exe needs it"
+            exit 1
           fi
           if ! pgrep -x Dock >/dev/null; then
-            echo "::warning::no Dock runs on this runner, so fullscreen.exe needs the Mac run" | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
+            echo "::error::no Dock runs on this runner, and the Spaces fullscreen.exe needs are the Dock's"
+            exit 1
           fi
           status=0
           for mode in on off; do
@@ -1131,6 +1131,7 @@ jobs:
             # 3 s into step 1, which lasts 6 s, which application is frontmost
             for _ in {1..600}; do
               grep -qF 'step 1,' "$prefix/fullscreen.log" 2>/dev/null && break
+              kill -0 "$run" 2>/dev/null || break
               sleep 0.1
             done
             sleep 3
