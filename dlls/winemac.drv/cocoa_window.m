@@ -2324,6 +2324,8 @@ static inline BOOL stage_manager_enabled(void)
             [self setBackgroundColor:[NSColor clearColor]];
             [self setOpaque:NO];
         }
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#435) */
+            [self nfsTransparencyChanged];
     }
 
     - (void) setShape:(CGPathRef)newShape
@@ -2711,7 +2713,8 @@ static inline BOOL stage_manager_enabled(void)
 
         if ([menuItem action] == @selector(makeKeyAndOrderFront:))
             ret = [self isKeyWindow] || (!self.disabled && !self.noForeground);
-        if ([menuItem action] == @selector(toggleFullScreen:) && (self.disabled || maximized))
+        if ([menuItem action] == @selector(toggleFullScreen:) && (self.disabled || maximized) &&
+            !(native_fullscreen && [self nfsTakesToggle])) /* GW2 on Mac (jdrly/gw2-on-mac#435) */
             ret = NO;
 
         return ret;
@@ -2867,7 +2870,8 @@ static inline BOOL stage_manager_enabled(void)
 
     - (void) toggleFullScreen:(id)sender
     {
-        if (!self.disabled && !maximized)
+        if ((!self.disabled && !maximized) ||
+            (native_fullscreen && [self nfsTakesToggle])) /* GW2 on Mac (jdrly/gw2-on-mac#435) */
             [super toggleFullScreen:sender];
     }
 
@@ -4005,6 +4009,8 @@ void macdrv_set_window_alpha(WineWindow *window, CGFloat alpha)
 {
     OnMainThread(^{
         [window setAlphaValue:alpha];
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#435) */
+            [window nfsTransparencyChanged];
     });
 }
 }
