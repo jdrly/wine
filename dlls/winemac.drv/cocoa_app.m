@@ -25,6 +25,7 @@
 #import "cocoa_cursorclipping.h"
 #import "cocoa_event.h"
 #import "cocoa_window.h"
+#import "nativefs.h"  /* GW2 on Mac (jdrly/gw2-on-mac#422) */
 
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
@@ -850,6 +851,25 @@ static NSString* WineLocalizedString(unsigned int stringID)
     {
         [self updateFullscreenWindows];
         [self adjustWindowLevels];
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
+            macdrv_nativefs_reconcile_all();
+    }
+
+    /* GW2 on Mac (jdrly/gw2-on-mac#422): a window went into its native fullscreen Space or came
+       out.  Its frame changed under the mouse: the next move is absolute, and a cursor clip
+       (tied to the window's frame) is set again.  AppKit dropped or set the presentation
+       options, so the levels and the cursor location assistance bit are set again too. */
+    - (void) windowDidChangeNativeFullscreen:(WineWindow*)window
+    {
+        forceNextMouseMoveAbsolute = TRUE;
+        if (self.clippingCursor)
+        {
+            CGRect rect = clipCursorHandler.cursorClipRect;
+            [self stopClippingCursor];
+            [self startClippingCursor:rect];
+        }
+        [self adjustWindowLevels];
+        [self updateCursorLocationAssistance];
     }
 
     - (void) sendDisplaysChanged:(BOOL)activating
@@ -2534,6 +2554,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
         primaryScreenHeightValid = FALSE;
         [self sendDisplaysChanged:FALSE];
         [self adjustWindowLevels];
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
+            macdrv_nativefs_displays_changed();
 
         /* When the display configuration changes, the cursor position may jump.
            Accumulated mouse movement deltas are invalidated.  Make sure the
@@ -2629,6 +2651,9 @@ static NSString* WineLocalizedString(unsigned int stringID)
         lastTargetWindow = [self wineWindowUnderPoint:[NSEvent mouseLocation]];
         [self updateCursor:lastTargetWindow != nil];
         [self updateCursorLocationAssistance];
+
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
+            macdrv_nativefs_reconcile_all();
     }
 
     - (void) postAppDeactivated
@@ -2654,6 +2679,9 @@ static NSString* WineLocalizedString(unsigned int stringID)
             [self postAppDeactivated];
 
         [self releaseMouseCapture];
+
+        if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
+            macdrv_nativefs_reconcile_all();
     }
 
     - (void) applicationDidUnhide:(NSNotification*)aNotification

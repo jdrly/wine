@@ -137,6 +137,7 @@ enum {
 
     - (void) window:(WineWindow*)window isBeingDragged:(BOOL)dragged;
     - (void) windowWillOrderOut:(WineWindow*)window;
+    - (void) windowDidChangeNativeFullscreen:(WineWindow*)window;  /* GW2 on Mac (jdrly/gw2-on-mac#422) */
 
     - (void) flipRect:(NSRect*)rect;
     - (NSPoint) flippedMouseLocation:(NSPoint)point;

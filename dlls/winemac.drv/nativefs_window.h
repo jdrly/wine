@@ -1,0 +1,138 @@
+/*
+ * Mac driver: native fullscreen, the window's side
+ *
+ * GW2 on Mac (jdrly/gw2-on-mac#422), ported from SWTOR on Mac's winemac-native-fullscreen.patch.
+ * cocoa_window.m includes this once, before its own WineWindow extension, and
+ * nativefs_methods.h inside @implementation WineWindow. The decision is nativefs.h.
+ *
+ * While a window is entering, in or leaving the driver's Space, AppKit owns its frame: Wine's
+ * frame and style requests are recorded, not applied, and read by the decision as "stay" or
+ * "leave". With NativeFullscreen off none of this runs: every hook in cocoa_window.m and
+ * cocoa_app.m tests native_fullscreen first.
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#ifndef __WINE_MACDRV_NATIVEFS_WINDOW_H
+#define __WINE_MACDRV_NATIVEFS_WINDOW_H
+
+#include "nativefs.h"
+
+bool macdrv_nativefs_warn_on;
+
+/* A NATIVEFS line on the nativefs channel, with warn+nativefs. */
+
+static void nativefs_log(const char* func, NSString* format, ...)
+{
+    va_list args;
+    NSString* message;
+
+    if (!macdrv_nativefs_warn_on) return;
+    va_start(args, format);
+    message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    fprintf(stderr, "warn:nativefs:%s NATIVEFS: %s\n", func, [message UTF8String]);
+    [message release];
+}
+
+/* Within a point on every edge (Wine's rects are whole pixels, AppKit's points may not be). */
+static BOOL nativefs_rects_close(NSRect a, NSRect b)
+{
+    return fabs(NSMinX(a) - NSMinX(b)) <= 1 && fabs(NSMinY(a) - NSMinY(b)) <= 1 &&
+           fabs(NSMaxX(a) - NSMaxX(b)) <= 1 && fabs(NSMaxY(a) - NSMaxY(b)) <= 1;
+}
+
+static unsigned int nativefs_screen_id(NSScreen* screen)
+{
+    return [[[screen deviceDescription] objectForKey:@"NSScreenNumber"] unsignedIntValue];
+}
+
+/* The screen whose frame the content rect (Cocoa coordinates) covers exactly, or 0. */
+static unsigned int nativefs_screen_for_rect(NSRect rect)
+{
+    for (NSScreen* screen in [NSScreen screens])
+        if (nativefs_rects_close(rect, [screen frame])) return nativefs_screen_id(screen);
+    return 0;
+}
+
+/* A Cocoa content rect as Wine's rect, "(left,top)-(right,bottom)". */
+static NSString* nativefs_wine_rect(NSRect rect)
+{
+    [[WineApplicationController sharedController] flipRect:&rect];
+    return [NSString stringWithFormat:@"(%.0f,%.0f)-(%.0f,%.0f)", NSMinX(rect), NSMinY(rect), NSMaxX(rect), NSMaxY(rect)];
+}
+
+@interface WineWindow ()
+{
+    struct nfs_state nfs;
+    BOOL nfsInSpace;               /* in the driver's Space */
+    BOOL nfsTransition;            /* a transition the driver started, or took over from the player */
+    BOOL nfsExitRequested;         /* the current transition is the driver's exit */
+    unsigned int nfsTransitionSerial;
+    NSTimeInterval nfsTransitionStart;
+    BOOL nfsRequestBorderless;     /* Wine's last style request has no title bar */
+    NSRect nfsRequestWine;         /* Wine's last frame request (content, Wine's top-down space) */
+    BOOL nfsPendingFeaturesValid;  /* a style request recorded while AppKit owned the window */
+    struct macdrv_window_features nfsPendingFeatures;
+    NSRect nfsToldFor;             /* the request Wine was last told the Space's real frame for */
+    NSTimeInterval nfsTimerAt;
+    NSTimeInterval nfsKeepFrameUntil; /* just out of the Space: AppKit's own late frames don't count */
+    const char* nfsSkipped;
+}
+
+    - (void) nfsReconcile;
+    - (void) nfsDisplaysChanged;
+
+@end
+
+
+/***********************************************************************
+ *              macdrv_nativefs_start
+ *
+ * NativeFullscreen is on: say so on the nativefs channel (the proof that this driver read it).
+ */
+void macdrv_nativefs_start(void)
+{
+    dispatch_async(dispatch_get_main_queue(), ^{
+        nativefs_log("macdrv_nativefs_start", @"on (variant=A separateSpaces=%d screens=%lu)",
+                     [NSScreen screensHaveSeparateSpaces], (unsigned long)[[NSScreen screens] count]);
+    });
+}
+
+/***********************************************************************
+ *              macdrv_nativefs_reconcile_all
+ *
+ * Activation, deactivation, a Space change: every window asks the decision again.
+ */
+void macdrv_nativefs_reconcile_all(void)
+{
+    for (WineWindow* window in [NSApp windows])
+        if ([window isKindOfClass:[WineWindow class]])
+            [window nfsReconcile];
+}
+
+/***********************************************************************
+ *              macdrv_nativefs_displays_changed
+ *
+ * A display was reconfigured: every window starts nothing for a second, then decides.
+ */
+void macdrv_nativefs_displays_changed(void)
+{
+    for (WineWindow* window in [NSApp windows])
+        if ([window isKindOfClass:[WineWindow class]])
+            [window nfsDisplaysChanged];
+}
+
+#endif /* __WINE_MACDRV_NATIVEFS_WINDOW_H */

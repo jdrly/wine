@@ -32,8 +32,8 @@ for the run's leftovers, and on a shared machine that can be another session's.
 ## Where my code goes
 
 My code lives in files of my own: `dlls/ntdll/unix/heat*.{c,h}`,
-`dlls/winemac.drv/gcmouse_scale.h`, `surface_frame.h`, `dlls/mmdevapi/sessionnotify.h`,
-`tests/gw2/`, `.github/gw2/`, `docs/gw2/` and the workflow.
+`dlls/winemac.drv/gcmouse_scale.h`, `surface_frame.h`, `nativefs*.h`,
+`dlls/mmdevapi/sessionnotify.h`, `tests/gw2/`, `.github/gw2/`, `docs/gw2/` and the workflow.
 An upstream file gets a narrow hook, a call into a function of mine, with a comment that names the
 issue.
 Every line of mine in an upstream file is a possible conflict at the next rebase.
@@ -41,6 +41,8 @@ Every line of mine in an upstream file is a possible conflict at the next rebase
 
 Every change in behaviour sits behind a switch, an environment variable that is off unless set and
 read once. `.github/gw2/SWITCHES.md` lists them, and Lint fails when it misses one the sources read.
+The one exception is the Mac driver's native fullscreen, behind the registry value
+`NativeFullscreen`, which SWTOR on Mac's driver reads too (`docs/gw2/adr/0026`).
 A fix to athei's or Wine's code without a switch goes into `UPSTREAM.md`'s second table.
 
 ## Read on

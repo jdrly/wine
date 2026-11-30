@@ -68,6 +68,11 @@
 #   restore.exe minimizes its window and has tests/gw2/native/reopen bring it back with the reopen
 #   Apple event, as a click on the Dock icon does, under the engine with my winemac.so and under
 #   the engine's own, and checks which WM_NCACTIVATE each sends (jdrly/gw2-on-mac#160).
+#   tests/gw2/native/nativefs.zsh tests the native fullscreen decision, dlls/winemac.drv/nativefs.h,
+#   natively, with two broken stubs that have to fail it, and fullscreen.exe under the engine with
+#   my winemac.so has the driver take a popup covering the monitor into a Space of its own and out
+#   again with NativeFullscreen set, once tests/gw2/native/activate has brought it to the front,
+#   and print nothing of it unset (jdrly/gw2-on-mac#422).
 #   leftover.exe leaves a process behind, and tests/gw2/run.zsh has to fail its run, name the
 #   process and end it (jdrly/gw2-on-mac#128). rundll.exe has rundll32 call the entry point of a
 #   stand-in for arcdps's d3d11.dll: it has to fail with Wine's default order and pass with the app's
@@ -1043,6 +1048,11 @@ jobs:
         run: |
           clang -std=gnu23 -O2 -Wall -Werror -o "$RUNNER_TEMP/mouse_scale" tests/gw2/native/mouse_scale.c
           "$RUNNER_TEMP/mouse_scale"
+      # jdrly/gw2-on-mac#422: the native fullscreen decision, dlls/winemac.drv/nativefs.h, built
+      # natively and run without Wine, and built again against two broken stubs that have to fail it
+      - name: The native fullscreen decision, natively
+        if: matrix.lane == 'window' && env.RUN_WINEMAC == '1'
+        run: tests/gw2/native/nativefs.zsh "$RUNNER_TEMP/nativefs"
       # jdrly/gw2-on-mac#111: the requests log's fex line, built natively from
       # dlls/ntdll/unix/heatfex.h and run on stats objects of FEX's versions 2 and 3; and
       # jdrly/gw2-on-mac#156: the rate of FEX's counter on this runner, which it prints, and a
@@ -1093,6 +1103,86 @@ jobs:
             echo "WINE_MACDRV_SURFACE=$mode: ${line:-no macsurface line at the 600th flush}" | tee -a "$GITHUB_STEP_SUMMARY"
             [[ $line == *"$want"* ]] || { echo "::error::WINE_MACDRV_SURFACE=$mode: expected \"$want\""; exit 1; }
           done
+      # jdrly/gw2-on-mac#422: fullscreen.exe's popup covering the monitor, under the engine with my
+      # winemac.so and the nativefs channel on, with NativeFullscreen set for it and unset. Set, the
+      # log has to have the driver's "on" line; unset, no NATIVEFS line. fullscreen.exe itself checks
+      # that both runs end at the windowed rect it asked for, and the step that both end at the same
+      # one. The Mac driver and the Dock, which owns Spaces, have to run, as they do on this runner
+      # since #160's test. The driver enters only while fullscreen.exe is the active application,
+      # which nothing makes a Wine process here, so tests/gw2/native/activate sends it the activate
+      # Apple event first. When that brings it to the front, the set run's log has to have the
+      # "enter", "entered", "exit reason=windowed" and "exited" lines too. When it doesn't, the step
+      # warns, and those lines are a check on my Mac. Halfway through step 1 the frontmost
+      # application is printed.
+      - name: Native fullscreen
+        if: matrix.lane == 'window' && env.RUN_WINEMAC == '1'
+        run: |
+          if ! grep -qF 'gw2 test window: the Mac driver started' "$RUNNER_TEMP/window.txt"; then
+            echo "::error::the Mac driver doesn't start on this runner, and fullscreen.exe needs it"
+            exit 1
+          fi
+          if ! pgrep -x Dock >/dev/null; then
+            echo "::error::no Dock runs on this runner, and the Spaces fullscreen.exe needs are the Dock's"
+            exit 1
+          fi
+          clang -O2 -Wall -Werror -Wno-error=deprecated-declarations -o "$RUNNER_TEMP/activate" tests/gw2/native/activate.m \
+            -framework AppKit -framework CoreServices
+          status=0
+          for mode in on off; do
+            prefix=$RUNNER_TEMP/fullscreen-$mode
+            GW2_TEST_NATIVEFS=$mode GW2_TEST_ACTIVATE=$RUNNER_TEMP/activate GW2_TEST_WINEDEBUG=-all,warn+nativefs \
+              tests/gw2/run.zsh "$RUNNER_TEMP/macdrv/wine" "$prefix" "$RUNNER_TEMP/tests/fullscreen.exe" \
+              >"$RUNNER_TEMP/fullscreen-$mode.txt" 2>&1 &
+            run=$!
+            # 3 s into step 1, which lasts 6 s, which application is frontmost
+            for _ in {1..600}; do
+              grep -qF 'step 1,' "$prefix/fullscreen.log" 2>/dev/null && break
+              kill -0 "$run" 2>/dev/null || break
+              sleep 0.1
+            done
+            sleep 3
+            front=$(lsappinfo info -only name "$(lsappinfo front 2>/dev/null)" 2>/dev/null || true)
+            wait "$run" || status=1
+            tr -d '\r' <"$prefix/fullscreen.log" >"$RUNNER_TEMP/fullscreen-$mode.log" || true
+            {
+              echo "### fullscreen.exe, NativeFullscreen $mode"
+              echo '```'
+              cat "$RUNNER_TEMP/fullscreen-$mode.txt"
+              echo "frontmost 3 s into step 1: ${front:-unknown}"
+              grep -E 'gw2 test fullscreen:|NATIVEFS:' "$RUNNER_TEMP/fullscreen-$mode.log" || true
+              echo '```'
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          (( status == 0 )) || { echo "::error::fullscreen.exe failed"; exit 1; }
+          # the whole sequence once the process came to the front or the driver entered at all; the
+          # warning only for the runner keeping it in the background or refusing the Apple event
+          log=$RUNNER_TEMP/fullscreen-on.log
+          lines=('NATIVEFS: on (')
+          if grep -qF 'gw2 test fullscreen: activate: frontmost' "$log" || grep -qF 'NATIVEFS: enter screen=' "$log"; then
+            lines+=('NATIVEFS: enter screen=' 'NATIVEFS: entered content=' 'NATIVEFS: exit reason=windowed'
+              'NATIVEFS: exited frame=')
+          elif why=$(grep -E 'gw2 test fullscreen: activate: (still in the background|the system refused)' "$log"); then
+            echo "::warning::fullscreen.exe didn't come to the front on this runner (${why#gw2 test fullscreen: activate: }), so its enter and exit are a check on my Mac" |
+              tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::activate didn't run or failed: $(grep -F 'gw2 test fullscreen: activate' "$log" | tr '\n' ' ')"
+            status=1
+          fi
+          for line in "${lines[@]}"; do
+            grep -qF "$line" "$RUNNER_TEMP/fullscreen-on.log" ||
+              { echo "::error::NativeFullscreen set: no \"$line\" line"; status=1; }
+          done
+          if grep -F 'NATIVEFS:' "$RUNNER_TEMP/fullscreen-off.log"; then
+            echo "::error::NativeFullscreen unset: the driver printed NATIVEFS lines"
+            status=1
+          fi
+          on=$(grep -F 'gw2 test fullscreen: windowed rect' "$RUNNER_TEMP/fullscreen-on.log" || true)
+          off=$(grep -F 'gw2 test fullscreen: windowed rect' "$RUNNER_TEMP/fullscreen-off.log" || true)
+          if [[ -z $on || $on != "$off" ]]; then
+            echo "::error::the windowed rect differs: set \"${on:-none}\", unset \"${off:-none}\""
+            status=1
+          fi
+          exit "$status"
       # jdrly/gw2-on-mac#160: restore.exe minimizes its window, makes the desktop the foreground
       # window and runs tests/gw2/native/reopen, which sends the process the reopen Apple event, as a
       # click on the Dock icon does. Under the engine with my winemac.so the window has to be the
