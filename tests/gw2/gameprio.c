@@ -5,11 +5,13 @@
  * ABOVE_NORMAL workers at 5 and never lowering a thread that asks for something higher. Unset,
  * the main thread stays untouched.
  *
- * GW2_TEST_GAMEPRIO must be set to on, off, nocount or smoke. With on or off, WINE_HEAT_LOG must
- * be set to an empty directory containing exactly one heat-<pid>.log, whose per-thread prio field
- * reads Mach THREAD_PRECEDENCE_POLICY importance directly via thread_policy_get() (unaffected by
- * the runner's task priority cap, which clamps proc_pidinfo's pth_priority to 20). With nocount
- * or smoke, the program exercises all priority APIs and exits 0.
+ * GW2_TEST_GAMEPRIO must be set to on, off, count_only, nocount or smoke. With on or off
+ * (WINE_HEAT_COUNT=1,prio), WINE_HEAT_LOG must be set to an empty directory containing exactly one
+ * heat-<pid>.log, whose per-thread prio field reads Mach THREAD_PRECEDENCE_POLICY importance
+ * directly via thread_policy_get() (unaffected by the runner's task priority cap, which clamps
+ * proc_pidinfo's pth_priority to 20). With count_only (WINE_HEAT_COUNT=1, WINE_HEAT_GAME_PRIO
+ * unset), the test verifies ordinary counting has no game_prio header or prio row fields. With
+ * nocount or smoke, the program exercises all priority APIs and exits 0.
  *
  * Prints "gw2 test gameprio: passed" and exits 0, or names what failed and exits 1. */
 #include <stdio.h>
@@ -162,6 +164,21 @@ static void check_prios( const char *dir, DWORD main_tid, DWORD worker_tid, int 
     if (must_outrank && mp <= wp) FAIL( "main prio %d did not exceed worker prio %d", mp, wp );
 }
 
+static void check_count_only_log( const char *dir )
+{
+    const char *p;
+
+    wait_fresh_dump( dir );
+    check_header( FALSE );
+    for (p = strstr( log_text, "\nthread " ); p; p = strstr( p + 1, "\nthread " ))
+    {
+        const char *row_end = strchr( p + 1, '\n' );
+        const char *bad = strstr( p + 1, " prio " );
+        if (bad && (!row_end || bad < row_end))
+            FAIL( "unexpected prio field in plain WINE_HEAT_COUNT=1 thread row" );
+    }
+}
+
 static HANDLE worker_ready, cross_go, cross_done, race_go, race_done, stop_all;
 static HANDLE main_handle, worker_handle;
 static volatile DWORD worker_tid;
@@ -197,7 +214,7 @@ static DWORD WINAPI worker_proc( void *arg )
 int main( void )
 {
     char mode_buf[32] = "", dir[MAX_PATH] = "";
-    BOOL check_log = FALSE, want_on = FALSE;
+    BOOL check_log = FALSE, check_plain_count = FALSE, want_on = FALSE;
     DWORD mode_len, main_tid = GetCurrentThreadId(), code, abs_prio;
     HANDLE worker_t;
     LARGE_INTEGER q;
@@ -210,22 +227,29 @@ int main( void )
 
     mode_len = GetEnvironmentVariableA( "GW2_TEST_GAMEPRIO", mode_buf, sizeof(mode_buf) );
     if (!mode_len || mode_len >= sizeof(mode_buf))
-        FAIL( "GW2_TEST_GAMEPRIO must be set to on, off, nocount or smoke" );
+        FAIL( "GW2_TEST_GAMEPRIO must be set to on, off, count_only, nocount or smoke" );
     if (!strcmp( mode_buf, "on" ))
     {
         check_log = TRUE;
         want_on = TRUE;
-        if (!env_is( "WINE_HEAT_GAME_PRIO", "1" ) || !env_is( "WINE_HEAT_COUNT", "1" ) ||
+        if (!env_is( "WINE_HEAT_GAME_PRIO", "1" ) || !env_is( "WINE_HEAT_COUNT", "1,prio" ) ||
             !env_is( "WINE_HEAT_EXE", "gameprio.exe" ))
-            FAIL( "GW2_TEST_GAMEPRIO=on requires WINE_HEAT_GAME_PRIO=1, WINE_HEAT_COUNT=1, WINE_HEAT_EXE=gameprio.exe" );
+            FAIL( "GW2_TEST_GAMEPRIO=on requires WINE_HEAT_GAME_PRIO=1, WINE_HEAT_COUNT=1,prio, WINE_HEAT_EXE=gameprio.exe" );
     }
     else if (!strcmp( mode_buf, "off" ))
     {
         check_log = TRUE;
         want_on = FALSE;
         if (GetEnvironmentVariableA( "WINE_HEAT_GAME_PRIO", NULL, 0 ) != 0 ||
+            !env_is( "WINE_HEAT_COUNT", "1,prio" ) || !env_is( "WINE_HEAT_EXE", "gameprio.exe" ))
+            FAIL( "GW2_TEST_GAMEPRIO=off requires WINE_HEAT_GAME_PRIO unset, WINE_HEAT_COUNT=1,prio, WINE_HEAT_EXE=gameprio.exe" );
+    }
+    else if (!strcmp( mode_buf, "count_only" ))
+    {
+        check_plain_count = TRUE;
+        if (GetEnvironmentVariableA( "WINE_HEAT_GAME_PRIO", NULL, 0 ) != 0 ||
             !env_is( "WINE_HEAT_COUNT", "1" ) || !env_is( "WINE_HEAT_EXE", "gameprio.exe" ))
-            FAIL( "GW2_TEST_GAMEPRIO=off requires WINE_HEAT_GAME_PRIO unset, WINE_HEAT_COUNT=1, WINE_HEAT_EXE=gameprio.exe" );
+            FAIL( "GW2_TEST_GAMEPRIO=count_only requires WINE_HEAT_GAME_PRIO unset, WINE_HEAT_COUNT=1, WINE_HEAT_EXE=gameprio.exe" );
     }
     else if (!strcmp( mode_buf, "nocount" ))
     {
@@ -238,7 +262,7 @@ int main( void )
         FAIL( "unknown GW2_TEST_GAMEPRIO=%s", mode_buf );
     }
 
-    if (check_log && !GetEnvironmentVariableA( "WINE_HEAT_LOG", dir, sizeof(dir) ))
+    if ((check_log || check_plain_count) && !GetEnvironmentVariableA( "WINE_HEAT_LOG", dir, sizeof(dir) ))
         FAIL( "WINE_HEAT_LOG isn't set" );
 
     if (!(worker_ready = CreateEventW( NULL, TRUE, FALSE, NULL )) ||
@@ -270,6 +294,10 @@ int main( void )
     {
         check_prios( dir, main_tid, worker_tid, want_on ? 9 : 0, 5, want_on );
         check_header( want_on );
+    }
+    else if (check_plain_count)
+    {
+        check_count_only_log( dir );
     }
 
     /* Unreadable input buffer must fault before locking heat_game_prio_mutex */

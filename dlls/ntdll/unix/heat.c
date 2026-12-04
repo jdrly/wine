@@ -94,9 +94,10 @@
  *
  * Since jdrly/gw2-on-mac#368 a thread's line has "spin 1" or "spin 0" before "start": 1 when the
  * lock spin's scope took the thread at its last lock wait, 0 when it left it out, before its first
- * lock wait, and with the lock spin off (heatspin.c). Since jdrly/gw2-on-mac#453 it also has
- * "prio <n>" after "spin", the thread's Mach THREAD_PRECEDENCE_POLICY importance as the dumper
- * read it (only while WINE_HEAT_COUNT=1 is on).
+ * lock wait, and with the lock spin off (heatspin.c). With WINE_HEAT_COUNT=1,prio
+ * (jdrly/gw2-on-mac#453) it also has "prio <n>" (or "prio err=<kr>") after "spin", the thread's
+ * Mach THREAD_PRECEDENCE_POLICY importance as the dumper last read it; plain WINE_HEAT_COUNT=1
+ * leaves the row format unchanged.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -260,21 +261,37 @@ static void heat_cpu_read( struct heat_row *row )
     unsigned int port = __atomic_load_n( &row->port, __ATOMIC_RELAXED );
     mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
     thread_basic_info_data_t info;
-#ifdef __APPLE__
-    thread_precedence_policy_data_t prec;
-    mach_msg_type_number_t pcount = THREAD_PRECEDENCE_POLICY_COUNT;
-    boolean_t get_default = FALSE;
-#endif
 
+    if (heat_mode & HEAT_COUNT_PRIO)
+    {
+#ifdef __APPLE__
+        thread_precedence_policy_data_t prec;
+        mach_msg_type_number_t pcount = THREAD_PRECEDENCE_POLICY_COUNT;
+        boolean_t get_default = FALSE;
+        kern_return_t kr;
+
+        if (port && (kr = thread_policy_get( port, THREAD_PRECEDENCE_POLICY,
+                                             (thread_policy_t)&prec, &pcount, &get_default )) == KERN_SUCCESS)
+        {
+            row->prio = prec.importance;
+            row->prio_ok = 1;
+            row->prio_err = 0;
+        }
+        else
+        {
+            row->prio_ok = 0;
+            row->prio_err = port ? kr : KERN_INVALID_ARGUMENT;
+        }
+#else
+        row->prio_ok = 0;
+        row->prio_err = -1;
+#endif
+    }
     if (!port || thread_info( port, THREAD_BASIC_INFO, (thread_info_t)&info, &count ) != KERN_SUCCESS) return;
     __atomic_store_n( &row->t[HT_CPU_USER], info.user_time.seconds * 1000000000ull + info.user_time.microseconds * 1000ull,
                       __ATOMIC_RELAXED );
     __atomic_store_n( &row->t[HT_CPU_SYS], info.system_time.seconds * 1000000000ull + info.system_time.microseconds * 1000ull,
                       __ATOMIC_RELAXED );
-#ifdef __APPLE__
-    if (thread_policy_get( port, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&prec, &pcount, &get_default ) == KERN_SUCCESS)
-        row->prio = prec.importance;
-#endif
 }
 
 /***********************************************************************
@@ -575,7 +592,8 @@ static void heat_dump(void)
         else snprintf( game_prio, sizeof(game_prio), " game_prio err=%d", err );
     }
     len = snprintf( buf, sizeof(buf), "heat pid %d exe %s mode%s%s%s%s%s%s seconds %.1f threads %u%s\n%s",
-                    getpid(), heat_exe, heat_mode & HEAT_COUNT ? " count" : "",
+                    getpid(), heat_exe,
+                    heat_mode & HEAT_COUNT_PRIO ? " count,prio" : heat_mode & HEAT_COUNT ? " count" : "",
                     heat_mode & HEAT_WAKE_ONE ? " one" : "", heat_mode & HEAT_WAKE_SKIP ? " skip" : "",
                     heat_mode & HEAT_EVPOOL_MASK ? " evpool,mask" : heat_mode & HEAT_EVPOOL ? " evpool" : "",
                     heat_mode & HEAT_PROF ? " prof" : "",
@@ -599,13 +617,20 @@ static void heat_dump(void)
                          __atomic_load_n( &heat_rows[i].tid, __ATOMIC_RELAXED ) );
         if (len < sizeof(buf) - 1) len += heat_print_row( buf + len, sizeof(buf) - len, c, t );
         /* jdrly/gw2-on-mac#99: last, so that a reader of name and value pairs reads them as two more.
-         * jdrly/gw2-on-mac#368: spin before them; jdrly/gw2-on-mac#453: Mach importance after spin. */
+         * jdrly/gw2-on-mac#368: spin before them; jdrly/gw2-on-mac#453: Mach importance with count,prio. */
         heat_row_name( &heat_rows[i], name );
         if (len < sizeof(buf) - 1)
-            len += snprintf( buf + len, sizeof(buf) - len, " spin %u prio %d start %#llx name %s\n",
-                             __atomic_load_n( &heat_rows[i].spin, __ATOMIC_RELAXED ),
-                             heat_rows[i].prio,
+        {
+            char prio_str[32] = "";
+            if (heat_mode & HEAT_COUNT_PRIO)
+            {
+                if (heat_rows[i].prio_ok) snprintf( prio_str, sizeof(prio_str), " prio %d", heat_rows[i].prio );
+                else snprintf( prio_str, sizeof(prio_str), " prio err=%d", heat_rows[i].prio_err );
+            }
+            len += snprintf( buf + len, sizeof(buf) - len, " spin %u%s start %#llx name %s\n",
+                             __atomic_load_n( &heat_rows[i].spin, __ATOMIC_RELAXED ), prio_str,
                              (unsigned long long)__atomic_load_n( &heat_rows[i].start, __ATOMIC_RELAXED ), name );
+        }
     }
     if (len > sizeof(buf) - 1) len = sizeof(buf) - 1;
     /* jdrly/gw2-on-mac#222: a reader sees the last whole file or this one, never one cut short. On
@@ -812,6 +837,7 @@ void heat_init(void)
     pthread_t thread;
 
     if (count && !strcmp( count, "1" )) mode |= HEAT_COUNT;
+    else if (count && !strcmp( count, "1,prio" )) mode |= HEAT_COUNT | HEAT_COUNT_PRIO;
     for (p = wake; p && *p; p += strcspn( p, "," ), p += (*p == ','))
     {
         size_t n = strcspn( p, "," );

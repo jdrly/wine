@@ -409,7 +409,7 @@ timers() {
 gameprio() {
   local mode log
   local -a left
-  for mode in on off nocount; do
+  for mode in on off count_only nocount; do
     print -r -- "mode $mode"
     log=$work/log-gameprio-$mode
     rm -rf "$log"
@@ -418,12 +418,18 @@ gameprio() {
       on)
         env -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF \
           GW2_TEST_GAMEPRIO=on \
-          WINE_HEAT_EXE=gameprio.exe WINE_HEAT_COUNT=1 WINE_HEAT_DUMP_MS=300 WINE_HEAT_GAME_PRIO=1 WINE_HEAT_LOG=$log \
+          WINE_HEAT_EXE=gameprio.exe WINE_HEAT_COUNT=1,prio WINE_HEAT_DUMP_MS=300 WINE_HEAT_GAME_PRIO=1 WINE_HEAT_LOG=$log \
           GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-gameprio-$mode" "$exes/gameprio.exe"
         ;;
       off)
         env -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO \
           GW2_TEST_GAMEPRIO=off \
+          WINE_HEAT_EXE=gameprio.exe WINE_HEAT_COUNT=1,prio WINE_HEAT_DUMP_MS=300 WINE_HEAT_LOG=$log \
+          GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-gameprio-$mode" "$exes/gameprio.exe"
+        ;;
+      count_only)
+        env -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO \
+          GW2_TEST_GAMEPRIO=count_only \
           WINE_HEAT_EXE=gameprio.exe WINE_HEAT_COUNT=1 WINE_HEAT_DUMP_MS=300 WINE_HEAT_LOG=$log \
           GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-gameprio-$mode" "$exes/gameprio.exe"
         ;;

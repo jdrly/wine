@@ -36,6 +36,7 @@ enum heat_mode_bit
     HEAT_BIT_SPIN_SEM,     /* 0x200  WINE_HEAT_SPIN=sem=<us> */
     HEAT_BIT_PROF,         /* 0x400  WINE_HEAT_PROF=1, jdrly/gw2-on-mac#43 */
     HEAT_BIT_GAME_PRIO,    /* 0x800  WINE_HEAT_GAME_PRIO=1, jdrly/gw2-on-mac#453 */
+    HEAT_BIT_COUNT_PRIO,   /* 0x1000 WINE_HEAT_COUNT=1,prio, jdrly/gw2-on-mac#453 */
     HEAT_BITS
 };
 C_ASSERT( HEAT_BITS <= 32 );  /* heat_mode is an unsigned int */
@@ -59,6 +60,7 @@ C_ASSERT( HEAT_BITS <= 32 );  /* heat_mode is an unsigned int */
 
 /* jdrly/gw2-on-mac#453 */
 #define HEAT_GAME_PRIO  (1u << HEAT_BIT_GAME_PRIO)
+#define HEAT_COUNT_PRIO (1u << HEAT_BIT_COUNT_PRIO)
 
 /* The counters and the timers, each as one list: C(<enum name without its prefix>, <the name in
  * the log>). The enum and the names (heat_private.h) both come from it, so they can't fall out of
