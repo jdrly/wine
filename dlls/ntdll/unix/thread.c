@@ -2567,7 +2567,11 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
     case ThreadPriority:
     {
         const DWORD *priority = data;
+        sigset_t sigset;
+        BOOL locked;
         if (length != sizeof(DWORD)) return STATUS_INVALID_PARAMETER;
+        /* WINE_HEAT_GAME_PRIO (jdrly/gw2-on-mac#453): keep the main thread's Mach precedence */
+        locked = heat_thread_priority_begin( handle, &sigset );
         SERVER_START_REQ( set_thread_info )
         {
             req->handle    = wine_server_obj_handle( handle );
@@ -2576,15 +2580,18 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
             status = wine_server_call( req );
         }
         SERVER_END_REQ;
-        /* WINE_HEAT_GAME_PRIO (jdrly/gw2-on-mac#453): keep the main thread's Mach precedence */
-        if (!status) heat_thread_priority_set( handle );
+        heat_thread_priority_end( locked, status, &sigset );
         return status;
     }
 
     case ThreadBasePriority:
     {
         const DWORD *base_priority = data;
+        sigset_t sigset;
+        BOOL locked;
         if (length != sizeof(DWORD)) return STATUS_INVALID_PARAMETER;
+        /* WINE_HEAT_GAME_PRIO (jdrly/gw2-on-mac#453): keep the main thread's Mach precedence */
+        locked = heat_thread_priority_begin( handle, &sigset );
         SERVER_START_REQ( set_thread_info )
         {
             req->handle         = wine_server_obj_handle( handle );
@@ -2593,10 +2600,9 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
             status = wine_server_call( req );
         }
         SERVER_END_REQ;
+        heat_thread_priority_end( locked, status, &sigset );
         /* WINE_HEAT_SPIN's scope (jdrly/gw2-on-mac#45): what this thread set for itself */
         if (!status && handle == NtCurrentThread()) heat_thread_priority( *base_priority );
-        /* WINE_HEAT_GAME_PRIO (jdrly/gw2-on-mac#453): keep the main thread's Mach precedence */
-        if (!status) heat_thread_priority_set( handle );
         return status;
     }
 
@@ -2742,7 +2748,11 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
     case ThreadPriorityBoost:
     {
         const DWORD *disable_boost = data;
+        sigset_t sigset;
+        BOOL locked;
         if (length != sizeof(DWORD)) return STATUS_INVALID_PARAMETER;
+        /* WINE_HEAT_GAME_PRIO (jdrly/gw2-on-mac#453): keep the main thread's Mach precedence */
+        locked = heat_thread_priority_begin( handle, &sigset );
         SERVER_START_REQ( set_thread_info )
         {
             req->handle         = wine_server_obj_handle( handle );
@@ -2751,8 +2761,7 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
             status = wine_server_call( req );
         }
         SERVER_END_REQ;
-        /* WINE_HEAT_GAME_PRIO (jdrly/gw2-on-mac#453): keep the main thread's Mach precedence */
-        if (!status) heat_thread_priority_set( handle );
+        heat_thread_priority_end( locked, status, &sigset );
         return status;
     }
 

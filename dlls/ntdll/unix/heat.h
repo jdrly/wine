@@ -294,11 +294,23 @@ static inline void heat_thread_priority( LONG priority )
 }
 
 /* jdrly/gw2-on-mac#453: keep the main thread's Mach precedence above ABOVE_NORMAL */
-extern void heat_game_prio_preserve( HANDLE handle );
+extern BOOL heat_game_prio_begin( HANDLE handle, sigset_t *sigset );
+extern void heat_game_prio_end( NTSTATUS status, sigset_t *sigset );
+extern void heat_game_prio_init_done(void);
 
-static inline void heat_thread_priority_set( HANDLE handle )
+static inline BOOL heat_thread_priority_begin( HANDLE handle, sigset_t *sigset )
 {
-    if (heat_mode & HEAT_GAME_PRIO) heat_game_prio_preserve( handle );
+    return (heat_mode & HEAT_GAME_PRIO) && heat_game_prio_begin( handle, sigset );
+}
+
+static inline void heat_thread_priority_end( BOOL locked, NTSTATUS status, sigset_t *sigset )
+{
+    if (locked) heat_game_prio_end( status, sigset );
+}
+
+static inline void heat_thread_priority_init_done(void)
+{
+    if (heat_mode & HEAT_GAME_PRIO) heat_game_prio_init_done();
 }
 
 /* NtWaitForAlertByThreadId, before its first sleep: TRUE when an alert came during the spin and

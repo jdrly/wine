@@ -132,7 +132,7 @@ quiet() {
   shift 3
   [[ $wine == "$engine" ]] && programs=(${programs:#*/(${(~j:|:)engine_bugs}).exe})
   mkdir -p "$log"
-  env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO -u WINE_HEAT_EXE -u WINE_HEAT_LOG -u WINE_HEAT_DUMP_MS "$@" \
+  env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO -u WINE_HEAT_EXE -u WINE_HEAT_LOG -u WINE_HEAT_DUMP_MS -u GW2_TEST_GAMEPRIO -u GW2_TEST_THREADPRIO "$@" \
     GW2_TEST_PRODUCER_SECONDS=20 GW2_TEST_WAIT_ALLS=20000 GW2_TEST_SECONDS=300 \
     "$run" "$wine" "$work/prefix-$name" $programs
   left=("$log"/*(N) /tmp/heat-*(N))
@@ -405,27 +405,32 @@ timers() {
 
 # jdrly/gw2-on-mac#453: WINE_HEAT_GAME_PRIO=1 raises the main thread's Mach precedence above an
 # ABOVE_NORMAL worker and keeps it there across priority changes; unset leaves it untouched;
-# on without WINE_HEAT_COUNT writes no log.
+# on without WINE_HEAT_COUNT still raises precedence and writes no log.
 gameprio() {
   local mode log
   local -a left
+  [[ -x ${GW2_TEST_THREADPRIO:-} ]] || { print "FAIL  GW2_TEST_THREADPRIO isn't set or executable"; return 1 }
   for mode in on off nocount; do
     print -r -- "mode $mode"
     log=$work/log-gameprio-$mode
+    rm -rf "$log"
     mkdir -p "$log"
     case $mode in
       on)
         env -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF \
+          GW2_TEST_GAMEPRIO=on GW2_TEST_THREADPRIO=$GW2_TEST_THREADPRIO \
           WINE_HEAT_EXE=gameprio.exe WINE_HEAT_COUNT=1 WINE_HEAT_DUMP_MS=300 WINE_HEAT_GAME_PRIO=1 WINE_HEAT_LOG=$log \
           GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-gameprio-$mode" "$exes/gameprio.exe"
         ;;
       off)
         env -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO \
+          GW2_TEST_GAMEPRIO=off GW2_TEST_THREADPRIO=$GW2_TEST_THREADPRIO \
           WINE_HEAT_EXE=gameprio.exe WINE_HEAT_COUNT=1 WINE_HEAT_DUMP_MS=300 WINE_HEAT_LOG=$log \
           GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-gameprio-$mode" "$exes/gameprio.exe"
         ;;
       nocount)
         env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF \
+          GW2_TEST_GAMEPRIO=nocount GW2_TEST_THREADPRIO=$GW2_TEST_THREADPRIO \
           WINE_HEAT_EXE=gameprio.exe WINE_HEAT_GAME_PRIO=1 WINE_HEAT_LOG=$log \
           GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-gameprio-$mode" "$exes/gameprio.exe"
         left=("$log"/*(N))

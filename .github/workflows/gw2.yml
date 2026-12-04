@@ -692,7 +692,7 @@ jobs:
               # timers.c and gameprio.c, tests/gw2/native, tests/gw2/addon)
               names=$(changed "$FORK" . ':(exclude)*.md' ':(exclude)dlls/winemac.drv' ':(exclude)dlls/win32u' \
                 ':(exclude,glob)tests/gw2/*.c' ':(exclude)tests/gw2/native' ':(exclude)tests/gw2/addon')
-              theirs=$(changed "$FORK" tests/gw2/spin.c tests/gw2/prof.c tests/gw2/requests.c tests/gw2/timers.c tests/gw2/gameprio.c)
+              theirs=$(changed "$FORK" tests/gw2/spin.c tests/gw2/prof.c tests/gw2/requests.c tests/gw2/timers.c tests/gw2/gameprio.c tests/gw2/native/threadprio.c)
               if [[ -n $names || -n $theirs ]]; then
                 flag HEAT 1 "changed: ${names:-$theirs}"
               else
@@ -1370,7 +1370,11 @@ jobs:
             *) echo "::error::no blocks for the lane $LANE"; exit 1 ;;
           esac
           if [[ $LANE == matrix-a && $HEAT == 1 ]]; then blocks+=(4); fi
-          if [[ $LANE == matrix-b && $HEAT == 1 ]]; then blocks+=(5 6); fi
+          if [[ $LANE == matrix-b && $HEAT == 1 ]]; then
+            blocks+=(5 6)
+            clang -std=gnu23 -O2 -Wall -Werror -o "$RUNNER_TEMP/threadprio" tests/gw2/native/threadprio.c
+            export GW2_TEST_THREADPRIO=$RUNNER_TEMP/threadprio
+          fi
           status=0
           GW2_MATRIX_BLOCKS="${blocks[*]}" GW2_MATRIX_ENGINE_BUGS=$ENGINE_BUGS tests/gw2/matrix.zsh "$RUNNER_TEMP/engine/wine" "$RUNNER_TEMP/mine/wine" "$RUNNER_TEMP/tests" "$RUNNER_TEMP/matrix" || status=$?
           # the disk left after the matrix's prefixes: #219's second run ran out of it

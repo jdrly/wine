@@ -1782,7 +1782,7 @@ void server_init_process_done(void)
 
     assert( !status );
     /* WINE_HEAT_GAME_PRIO (jdrly/gw2-on-mac#453): reapply if init_process_done touched it */
-    heat_thread_priority_set( NtCurrentThread() );
+    heat_thread_priority_init_done();
     enable_custom_x18_abi();
     signal_start_thread( main_image_info.TransferAddress, peb, data->teb );
 }
