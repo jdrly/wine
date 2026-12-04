@@ -873,7 +873,7 @@ void heat_init(void)
     if ((mode & HEAT_WAKE_SKIP) && !(heat_waiters = heat_map( HEAT_SLOTS * sizeof(int) )))
         mode &= ~HEAT_WAKE_SKIP;
     if ((mode & HEAT_COUNT) && !(heat_rows = heat_map( HEAT_ROWS * sizeof(*heat_rows) )))
-        mode &= ~HEAT_COUNT;
+        mode &= ~(HEAT_COUNT | HEAT_COUNT_PRIO);
     if ((mode & HEAT_EVPOOL) && !(heat_pools = heat_map( 2 * sizeof(*heat_pools) )))
         mode &= ~(HEAT_EVPOOL | HEAT_EVPOOL_MASK);
     if (mode & HEAT_EVPOOL) mach_timebase_info( &heat_timebase );  /* heat_now() */
@@ -882,7 +882,7 @@ void heat_init(void)
         mode &= ~HEAT_SPIN_EVENT;
     /* jdrly/gw2-on-mac#60: the rows' requests, then the dumper's copy of them */
     if ((mode & HEAT_COUNT) && !(heat_reqs = heat_map( 2 * HEAT_ROWS * sizeof(*heat_reqs) )))
-        mode &= ~HEAT_COUNT;
+        mode &= ~(HEAT_COUNT | HEAT_COUNT_PRIO);
     if (mode & HEAT_COUNT)
     {
         heat_reqs_prev = heat_reqs + HEAT_ROWS;
