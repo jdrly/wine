@@ -35,6 +35,8 @@ enum heat_mode_bit
     HEAT_BIT_SPIN_EVENT,   /* 0x100  WINE_HEAT_SPIN=event=<us> */
     HEAT_BIT_SPIN_SEM,     /* 0x200  WINE_HEAT_SPIN=sem=<us> */
     HEAT_BIT_PROF,         /* 0x400  WINE_HEAT_PROF=1, jdrly/gw2-on-mac#43 */
+    HEAT_BIT_GAME_PRIO,    /* 0x800  WINE_HEAT_GAME_PRIO=1, jdrly/gw2-on-mac#453 */
+    HEAT_BIT_COUNT_PRIO,   /* 0x1000 WINE_HEAT_COUNT=1,prio, jdrly/gw2-on-mac#453 */
     HEAT_BITS
 };
 C_ASSERT( HEAT_BITS <= 32 );  /* heat_mode is an unsigned int */
@@ -55,6 +57,10 @@ C_ASSERT( HEAT_BITS <= 32 );  /* heat_mode is an unsigned int */
 
 /* jdrly/gw2-on-mac#43 */
 #define HEAT_PROF       (1u << HEAT_BIT_PROF)  /* heatprof.c */
+
+/* jdrly/gw2-on-mac#453 */
+#define HEAT_GAME_PRIO  (1u << HEAT_BIT_GAME_PRIO)
+#define HEAT_COUNT_PRIO (1u << HEAT_BIT_COUNT_PRIO)
 
 /* The counters and the timers, each as one list: C(<enum name without its prefix>, <the name in
  * the log>). The enum and the names (heat_private.h) both come from it, so they can't fall out of
@@ -287,6 +293,32 @@ static inline BOOL heat_pulse_spinners( unsigned int obj, unsigned long long bef
 static inline void heat_thread_priority( LONG priority )
 {
     if (heat_mode & HEAT_SPIN_ANY) heat_priority = priority;
+}
+
+/* jdrly/gw2-on-mac#453: keep the main thread's Mach precedence above ABOVE_NORMAL */
+extern BOOL heat_game_prio_begin( HANDLE handle, sigset_t *sigset );
+extern void heat_game_prio_end( NTSTATUS status, sigset_t *sigset );
+extern void heat_game_prio_init_done(void);
+extern void heat_game_prio_abort(void);
+
+static inline BOOL heat_thread_priority_begin( HANDLE handle, sigset_t *sigset )
+{
+    return (heat_mode & HEAT_GAME_PRIO) && heat_game_prio_begin( handle, sigset );
+}
+
+static inline void heat_thread_priority_end( BOOL locked, NTSTATUS status, sigset_t *sigset )
+{
+    if (locked) heat_game_prio_end( status, sigset );
+}
+
+static inline void heat_thread_priority_init_done(void)
+{
+    if (heat_mode & HEAT_GAME_PRIO) heat_game_prio_init_done();
+}
+
+static inline void heat_thread_priority_abort(void)
+{
+    if (heat_mode & HEAT_GAME_PRIO) heat_game_prio_abort();
 }
 
 /* NtWaitForAlertByThreadId, before its first sleep: TRUE when an alert came during the spin and
