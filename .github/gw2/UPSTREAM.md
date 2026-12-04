@@ -28,6 +28,7 @@ without its `WINE_HEAT_` or `WINE_MACDRV_` prefix.
 | `dlls/ntdll/unix/server.c` | `server_call_unlocked` | Records each request, its reply and its time | `COUNT` | #60 |
 | `dlls/ntdll/unix/server.c` | `NtDuplicateObject` | Counts a close of the source in this process and clears its event mark, and the pool answers for a parked handle | `COUNT`, `EVPOOL` | #40, #42 |
 | `dlls/ntdll/unix/server.c` | `NtClose` | Counts the close and clears the handle's event mark, and the pool parks an event instead of closing it | `EVPOOL`, `COUNT` | #40, #42 |
+| `dlls/ntdll/unix/server.c` | `server_init_process_done` | Reapplies the main thread's Mach precedence if `init_process_done` changed it | `GAME_PRIO` | #453 |
 | `dlls/ntdll/unix/sync.c` | `heat_inproc_sync_idle` (new) | Says whether no thread of this process holds the handle's in-process sync | `EVPOOL` | #42 |
 | `dlls/ntdll/unix/sync.c` | `NtCreateEvent` | Takes a parked event, offers a new one to the pool, counts creations | `EVPOOL`, `COUNT` | #40, #42 |
 | `dlls/ntdll/unix/sync.c` | `NtPulseEvent` | The pool forgets an event that may keep an untaken pulse | `EVPOOL` | #42 |
@@ -45,7 +46,7 @@ without its `WINE_HEAT_` or `WINE_MACDRV_` prefix.
 | `dlls/ntdll/unix/thread.c` | includes | Includes `heatprof.h` | `PROF` | #43 |
 | `dlls/ntdll/unix/thread.c` | `pthread_exit_wrapper`, `spawn_thread` | Keeps the sampler's list of threads | `PROF` | #43 |
 | `dlls/ntdll/unix/thread.c` | `set_native_thread_name` | Gives the counters the thread's name | `COUNT` | #99 |
-| `dlls/ntdll/unix/thread.c` | `NtSetInformationThread` | Records the base priority a thread sets for itself, for the spin's scope | `SPIN` | #45 |
+| `dlls/ntdll/unix/thread.c` | `NtSetInformationThread` | Records the base priority a thread sets for itself, for the spin's scope, and keeps the main thread's Mach precedence across priority and boost changes | `SPIN`, `GAME_PRIO` | #45, #453 |
 | `dlls/winemac.drv/macdrv_main.c` | includes, globals, `setup_options` | Reads every `WINE_MACDRV_*` | all `WINE_MACDRV_*` | #57, #59 |
 | `dlls/winemac.drv/macdrv_main.c` | includes, the `nativefs` channel, globals, `setup_options`, `macdrv_init` | Reads the registry option `NativeFullscreen`, takes `warn+nativefs` for the Cocoa side and says "on" there (ADR 0026) | `NativeFullscreen`, a registry value | #422 |
 | `dlls/winemac.drv/cocoa_window.m` | includes: `nativefs_window.h` after the `WineContentView` interface, `nativefs_methods.h` inside `@implementation WineWindow` | Native fullscreen's decision, the window's fields for it and its methods | `NativeFullscreen` | #422 |

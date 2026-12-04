@@ -2576,6 +2576,8 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
             status = wine_server_call( req );
         }
         SERVER_END_REQ;
+        /* WINE_HEAT_GAME_PRIO (jdrly/gw2-on-mac#453): keep the main thread's Mach precedence */
+        if (!status) heat_thread_priority_set( handle );
         return status;
     }
 
@@ -2593,6 +2595,8 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
         SERVER_END_REQ;
         /* WINE_HEAT_SPIN's scope (jdrly/gw2-on-mac#45): what this thread set for itself */
         if (!status && handle == NtCurrentThread()) heat_thread_priority( *base_priority );
+        /* WINE_HEAT_GAME_PRIO (jdrly/gw2-on-mac#453): keep the main thread's Mach precedence */
+        if (!status) heat_thread_priority_set( handle );
         return status;
     }
 
@@ -2747,6 +2751,8 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
             status = wine_server_call( req );
         }
         SERVER_END_REQ;
+        /* WINE_HEAT_GAME_PRIO (jdrly/gw2-on-mac#453): keep the main thread's Mach precedence */
+        if (!status) heat_thread_priority_set( handle );
         return status;
     }
 

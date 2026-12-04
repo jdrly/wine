@@ -35,6 +35,7 @@ enum heat_mode_bit
     HEAT_BIT_SPIN_EVENT,   /* 0x100  WINE_HEAT_SPIN=event=<us> */
     HEAT_BIT_SPIN_SEM,     /* 0x200  WINE_HEAT_SPIN=sem=<us> */
     HEAT_BIT_PROF,         /* 0x400  WINE_HEAT_PROF=1, jdrly/gw2-on-mac#43 */
+    HEAT_BIT_GAME_PRIO,    /* 0x800  WINE_HEAT_GAME_PRIO=1, jdrly/gw2-on-mac#453 */
     HEAT_BITS
 };
 C_ASSERT( HEAT_BITS <= 32 );  /* heat_mode is an unsigned int */
@@ -55,6 +56,9 @@ C_ASSERT( HEAT_BITS <= 32 );  /* heat_mode is an unsigned int */
 
 /* jdrly/gw2-on-mac#43 */
 #define HEAT_PROF       (1u << HEAT_BIT_PROF)  /* heatprof.c */
+
+/* jdrly/gw2-on-mac#453 */
+#define HEAT_GAME_PRIO  (1u << HEAT_BIT_GAME_PRIO)
 
 /* The counters and the timers, each as one list: C(<enum name without its prefix>, <the name in
  * the log>). The enum and the names (heat_private.h) both come from it, so they can't fall out of
@@ -287,6 +291,14 @@ static inline BOOL heat_pulse_spinners( unsigned int obj, unsigned long long bef
 static inline void heat_thread_priority( LONG priority )
 {
     if (heat_mode & HEAT_SPIN_ANY) heat_priority = priority;
+}
+
+/* jdrly/gw2-on-mac#453: keep the main thread's Mach precedence above ABOVE_NORMAL */
+extern void heat_game_prio_preserve( HANDLE handle );
+
+static inline void heat_thread_priority_set( HANDLE handle )
+{
+    if (heat_mode & HEAT_GAME_PRIO) heat_game_prio_preserve( handle );
 }
 
 /* NtWaitForAlertByThreadId, before its first sleep: TRUE when an alert came during the spin and

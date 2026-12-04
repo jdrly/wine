@@ -44,8 +44,9 @@
 #    changed), named in WINE_HEAT_PROF_FEX: the sampler has to take it.
 # 6. (jdrly/gw2-on-mac#60) requests three runs under mine with counting, the first two with
 #    FEX_PROFILESTATS=1 (jdrly/gw2-on-mac#111). Beside it, (jdrly/gw2-on-mac#99) timers three runs
-#    under mine with counting, and (jdrly/gw2-on-mac#111) prof under that clone with the sampler and
-#    no WINE_HEAT_PROF_FEX, where the sampler has to refuse the FEX.
+#    under mine with counting, (jdrly/gw2-on-mac#111) prof under that clone with the sampler and
+#    no WINE_HEAT_PROF_FEX, where the sampler has to refuse the FEX, and (jdrly/gw2-on-mac#453)
+#    gameprio under mine with WINE_HEAT_GAME_PRIO=1 and unset.
 # 7. Gone with my win32u.so on 2026-11-27 (jdrly/gw2-on-mac#374, docs/gw2/adr/0024). It ran
 #    setcursor, requests and peekyield under my win32u.so with its switches.
 # 8. (jdrly/gw2-on-mac#101) timeout three runs under the engine's ntdll.so and three under mine.
@@ -131,7 +132,7 @@ quiet() {
   shift 3
   [[ $wine == "$engine" ]] && programs=(${programs:#*/(${(~j:|:)engine_bugs}).exe})
   mkdir -p "$log"
-  env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_EXE -u WINE_HEAT_LOG -u WINE_HEAT_DUMP_MS "$@" \
+  env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO -u WINE_HEAT_EXE -u WINE_HEAT_LOG -u WINE_HEAT_DUMP_MS "$@" \
     GW2_TEST_PRODUCER_SECONDS=20 GW2_TEST_WAIT_ALLS=20000 GW2_TEST_SECONDS=300 \
     "$run" "$wine" "$work/prefix-$name" $programs
   left=("$log"/*(N) /tmp/heat-*(N))
@@ -173,7 +174,7 @@ if want 2; then
 side engine quiet engine "$engine" "$work/log-engine" WINE_HEAT_LOG=$work/log-engine
 side unset quiet unset "$mine" "$work/log-unset"
 side other quiet other "$mine" "$work/log-other" WINE_HEAT_EXE=other.exe WINE_HEAT_COUNT=1 \
-  WINE_HEAT_WAKE=one,skip WINE_HEAT_EVPOOL=1 WINE_HEAT_SPIN=lock=20,event=30,sem=5 WINE_HEAT_PROF=1 FEX_PROFILESTATS=1 \
+  WINE_HEAT_WAKE=one,skip WINE_HEAT_EVPOOL=1 WINE_HEAT_SPIN=lock=20,event=30,sem=5 WINE_HEAT_PROF=1 WINE_HEAT_GAME_PRIO=1 FEX_PROFILESTATS=1 \
   WINE_HEAT_LOG=$work/log-other
 collect
 fi
@@ -402,11 +403,48 @@ timers() {
     GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-timers-$n" "$exes/timers.exe"
 }
 
+# jdrly/gw2-on-mac#453: WINE_HEAT_GAME_PRIO=1 raises the main thread's Mach precedence above an
+# ABOVE_NORMAL worker and keeps it there across priority changes; unset leaves it untouched;
+# on without WINE_HEAT_COUNT writes no log.
+gameprio() {
+  local mode log
+  local -a left
+  for mode in on off nocount; do
+    print -r -- "mode $mode"
+    log=$work/log-gameprio-$mode
+    mkdir -p "$log"
+    case $mode in
+      on)
+        env -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF \
+          WINE_HEAT_EXE=gameprio.exe WINE_HEAT_COUNT=1 WINE_HEAT_DUMP_MS=300 WINE_HEAT_GAME_PRIO=1 WINE_HEAT_LOG=$log \
+          GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-gameprio-$mode" "$exes/gameprio.exe"
+        ;;
+      off)
+        env -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO \
+          WINE_HEAT_EXE=gameprio.exe WINE_HEAT_COUNT=1 WINE_HEAT_DUMP_MS=300 WINE_HEAT_LOG=$log \
+          GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-gameprio-$mode" "$exes/gameprio.exe"
+        ;;
+      nocount)
+        env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF \
+          WINE_HEAT_EXE=gameprio.exe WINE_HEAT_GAME_PRIO=1 WINE_HEAT_LOG=$log \
+          GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-gameprio-$mode" "$exes/gameprio.exe"
+        left=("$log"/*(N))
+        if (( ${#left} )); then
+          print "FAIL  gameprio without count wrote a log: $left"
+          return 1
+        fi
+        print "ok    no log without count"
+        ;;
+    esac
+  done
+}
+
 if want 6; then
 side requests requests
 for n in 1 2 3; do
   side timers-$n timers $n
 done
+side gameprio gameprio
 mkdir -p "$work/log-prof-refused"
 side prof-refused env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF_FEX \
   WINE_HEAT_EXE=prof.exe WINE_HEAT_PROF=1 GW2_TEST_PROF_REFUSED=1 WINE_HEAT_LOG=$work/log-prof-refused GW2_TEST_SECONDS=300 \

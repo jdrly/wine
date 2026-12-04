@@ -36,6 +36,10 @@
  *   WINE_HEAT_SPIN_PAUSE=<n>  waits without a spin after 4 misses in a row (default 32)
  *   WINE_HEAT_PROF=1     the game thread's sampler under FEX (heatprof.c, jdrly/gw2-on-mac#43).
  *                         With FEX_PROFILESTATS=1 the log also gets the game thread's FEX counters.
+ *   WINE_HEAT_GAME_PRIO=1 raise the main thread's Mach THREAD_PRECEDENCE_POLICY importance to 9
+ *                         (Wine's HIGHEST, above ABOVE_NORMAL's 5) at init and keep it at least
+ *                         there across priority changes, leaving workers untouched
+ *                         (jdrly/gw2-on-mac#453).
  *
  * See jdrly/gw2-on-mac#40 and, for 0.1.x's version of the same switches, gw2-on-mac's
  * docs/research/heat-locks-2026-10-29.md. This file has the switches, heat_init(), the counters
@@ -90,7 +94,9 @@
  *
  * Since jdrly/gw2-on-mac#368 a thread's line has "spin 1" or "spin 0" before "start": 1 when the
  * lock spin's scope took the thread at its last lock wait, 0 when it left it out, before its first
- * lock wait, and with the lock spin off (heatspin.c).
+ * lock wait, and with the lock spin off (heatspin.c). Since jdrly/gw2-on-mac#453 it also has
+ * "prio <n>" after "spin", the thread's Mach THREAD_PRECEDENCE_POLICY importance as the dumper
+ * read it.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -147,6 +153,40 @@
  * heatreq.c, heatwake.c, heatpool.c and heatspin.c count too.
  */
 static char heat_spin_line[256];  /* the log's line for WINE_HEAT_SPIN, empty without it */
+/* jdrly/gw2-on-mac#453: WINE_HEAT_GAME_PRIO */
+#define HEAT_GAME_PRIO_IMPORTANCE 9  /* Wine's HIGHEST (effective 10 -> 9), above ABOVE_NORMAL (9 -> 5) */
+static DWORD heat_game_tid;
+#ifdef __APPLE__
+static mach_port_t heat_game_port;
+#endif
+static char heat_game_prio_desc[64];
+
+static int heat_game_prio_apply(void)
+{
+#ifdef __APPLE__
+    mach_port_t port = __atomic_load_n( &heat_game_port, __ATOMIC_ACQUIRE );
+    thread_precedence_policy_data_t policy;
+    mach_msg_type_number_t count = THREAD_PRECEDENCE_POLICY_COUNT;
+    boolean_t get_default = FALSE;
+    kern_return_t kr;
+
+    if (!port) return KERN_INVALID_ARGUMENT;
+    kr = thread_policy_get( port, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&policy, &count, &get_default );
+    if (kr != KERN_SUCCESS) return kr;
+    if (!get_default && policy.importance >= HEAT_GAME_PRIO_IMPORTANCE) return KERN_SUCCESS;
+    policy.importance = HEAT_GAME_PRIO_IMPORTANCE;
+    return thread_policy_set( port, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&policy,
+                              THREAD_PRECEDENCE_POLICY_COUNT );
+#else
+    return 0;
+#endif
+}
+
+void heat_game_prio_preserve( HANDLE handle )
+{
+    if (handle == NtCurrentThread() && get_thread_data()->tid != heat_game_tid) return;
+    heat_game_prio_apply();
+}
 
 struct heat_row *heat_rows;
 unsigned int heat_nrows;
@@ -176,12 +216,21 @@ static void heat_cpu_read( struct heat_row *row )
     unsigned int port = __atomic_load_n( &row->port, __ATOMIC_RELAXED );
     mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
     thread_basic_info_data_t info;
+#ifdef __APPLE__
+    thread_precedence_policy_data_t prec;
+    mach_msg_type_number_t pcount = THREAD_PRECEDENCE_POLICY_COUNT;
+    boolean_t get_default = FALSE;
+#endif
 
     if (!port || thread_info( port, THREAD_BASIC_INFO, (thread_info_t)&info, &count ) != KERN_SUCCESS) return;
     __atomic_store_n( &row->t[HT_CPU_USER], info.user_time.seconds * 1000000000ull + info.user_time.microseconds * 1000ull,
                       __ATOMIC_RELAXED );
     __atomic_store_n( &row->t[HT_CPU_SYS], info.system_time.seconds * 1000000000ull + info.system_time.microseconds * 1000ull,
                       __ATOMIC_RELAXED );
+#ifdef __APPLE__
+    if (thread_policy_get( port, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&prec, &pcount, &get_default ) == KERN_SUCCESS)
+        row->prio = prec.importance;
+#endif
 }
 
 /***********************************************************************
@@ -474,11 +523,13 @@ static void heat_dump(void)
         for (j = 0; j < HC_NB; j++) total_c[j] += __atomic_load_n( &heat_rows[i].c[j], __ATOMIC_RELAXED );
         for (j = 0; j < HT_NB; j++) total_t[j] += __atomic_load_n( &heat_rows[i].t[j], __ATOMIC_RELAXED );
     }
-    len = snprintf( buf, sizeof(buf), "heat pid %d exe %s mode%s%s%s%s%s seconds %.1f threads %u\n%s",
+    len = snprintf( buf, sizeof(buf), "heat pid %d exe %s mode%s%s%s%s%s%s seconds %.1f threads %u%s\n%s",
                     getpid(), heat_exe, heat_mode & HEAT_COUNT ? " count" : "",
                     heat_mode & HEAT_WAKE_ONE ? " one" : "", heat_mode & HEAT_WAKE_SKIP ? " skip" : "",
                     heat_mode & HEAT_EVPOOL_MASK ? " evpool,mask" : heat_mode & HEAT_EVPOOL ? " evpool" : "",
-                    heat_mode & HEAT_PROF ? " prof" : "", (heat_now() - heat_started) / 1e9, n, heat_spin_line );
+                    heat_mode & HEAT_PROF ? " prof" : "",
+                    heat_mode & HEAT_GAME_PRIO ? " game_prio" : "",
+                    (heat_now() - heat_started) / 1e9, n, heat_game_prio_desc, heat_spin_line );
     /* jdrly/gw2-on-mac#43: FEX's counters of the game thread, when FEX keeps them */
     if (heat_mode & HEAT_PROF) len += heat_prof_fex_stats( buf + len, sizeof(buf) - len );
     if (heat_mode & HEAT_COUNT)
@@ -497,11 +548,12 @@ static void heat_dump(void)
                          __atomic_load_n( &heat_rows[i].tid, __ATOMIC_RELAXED ) );
         if (len < sizeof(buf) - 1) len += heat_print_row( buf + len, sizeof(buf) - len, c, t );
         /* jdrly/gw2-on-mac#99: last, so that a reader of name and value pairs reads them as two more.
-         * jdrly/gw2-on-mac#368: spin before them. */
+         * jdrly/gw2-on-mac#368: spin before them; jdrly/gw2-on-mac#453: Mach importance after spin. */
         heat_row_name( &heat_rows[i], name );
         if (len < sizeof(buf) - 1)
-            len += snprintf( buf + len, sizeof(buf) - len, " spin %u start %#llx name %s\n",
+            len += snprintf( buf + len, sizeof(buf) - len, " spin %u prio %d start %#llx name %s\n",
                              __atomic_load_n( &heat_rows[i].spin, __ATOMIC_RELAXED ),
+                             heat_rows[i].prio,
                              (unsigned long long)__atomic_load_n( &heat_rows[i].start, __ATOMIC_RELAXED ), name );
     }
     if (len > sizeof(buf) - 1) len = sizeof(buf) - 1;
@@ -734,6 +786,8 @@ void heat_init(void)
     }
     /* jdrly/gw2-on-mac#43 */
     if ((p = getenv( "WINE_HEAT_PROF" )) && !strcmp( p, "1" )) mode |= HEAT_PROF;
+    /* jdrly/gw2-on-mac#453 */
+    if ((p = getenv( "WINE_HEAT_GAME_PRIO" )) && !strcmp( p, "1" )) mode |= HEAT_GAME_PRIO;
     if (!mode) return;
     if (!exe || !*exe) exe = "Gw2-64.exe";
     if (!peb || !peb->ProcessParameters || !heat_is_exe( exe )) return;
@@ -777,6 +831,20 @@ void heat_init(void)
     }
     /* jdrly/gw2-on-mac#43: the sampler's thread; its handler comes once FEX is loaded and checked */
     if ((mode & HEAT_PROF) && !heat_prof_init( dir && *dir ? dir : "/tmp" )) mode &= ~HEAT_PROF;
+    /* jdrly/gw2-on-mac#453: raise the main thread's Mach precedence above ABOVE_NORMAL */
+    if (mode & HEAT_GAME_PRIO)
+    {
+        struct thread_data *data = get_thread_data();
+        int kr;
+
+        heat_game_tid = data->tid;
+#ifdef __APPLE__
+        __atomic_store_n( &heat_game_port, mach_thread_self(), __ATOMIC_RELEASE );
+#endif
+        kr = heat_game_prio_apply();
+        if (!kr) snprintf( heat_game_prio_desc, sizeof(heat_game_prio_desc), " game_prio %d", HEAT_GAME_PRIO_IMPORTANCE );
+        else snprintf( heat_game_prio_desc, sizeof(heat_game_prio_desc), " game_prio err=%d", kr );
+    }
     heat_mode = mode;
     /* the dumper prints the counters, and with the sampler FEX's counters */
     if (mode & (HEAT_COUNT | HEAT_PROF))

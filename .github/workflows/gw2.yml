@@ -688,11 +688,11 @@ jobs:
                 flag TESTS 0 "nothing under tests/gw2 or .github changed"
               fi
               # clearly outside blocks 4, 5 and 6: Markdown, the Mac driver, win32u, and the test
-              # programs of other blocks and steps (tests/gw2/*.c but spin.c, prof.c, requests.c and
-              # timers.c, tests/gw2/native, tests/gw2/addon)
+              # programs of other blocks and steps (tests/gw2/*.c but spin.c, prof.c, requests.c,
+              # timers.c and gameprio.c, tests/gw2/native, tests/gw2/addon)
               names=$(changed "$FORK" . ':(exclude)*.md' ':(exclude)dlls/winemac.drv' ':(exclude)dlls/win32u' \
                 ':(exclude,glob)tests/gw2/*.c' ':(exclude)tests/gw2/native' ':(exclude)tests/gw2/addon')
-              theirs=$(changed "$FORK" tests/gw2/spin.c tests/gw2/prof.c tests/gw2/requests.c tests/gw2/timers.c)
+              theirs=$(changed "$FORK" tests/gw2/spin.c tests/gw2/prof.c tests/gw2/requests.c tests/gw2/timers.c tests/gw2/gameprio.c)
               if [[ -n $names || -n $theirs ]]; then
                 flag HEAT 1 "changed: ${names:-$theirs}"
               else
