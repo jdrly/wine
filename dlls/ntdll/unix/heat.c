@@ -94,7 +94,9 @@
  *
  * Since jdrly/gw2-on-mac#368 a thread's line has "spin 1" or "spin 0" before "start": 1 when the
  * lock spin's scope took the thread at its last lock wait, 0 when it left it out, before its first
- * lock wait, and with the lock spin off (heatspin.c).
+ * lock wait, and with the lock spin off (heatspin.c). Since jdrly/gw2-on-mac#453 it also has
+ * "prio <n>" after "spin", the thread's Mach THREAD_PRECEDENCE_POLICY importance as the dumper
+ * read it (only while WINE_HEAT_COUNT=1 is on).
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -258,12 +260,21 @@ static void heat_cpu_read( struct heat_row *row )
     unsigned int port = __atomic_load_n( &row->port, __ATOMIC_RELAXED );
     mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
     thread_basic_info_data_t info;
+#ifdef __APPLE__
+    thread_precedence_policy_data_t prec;
+    mach_msg_type_number_t pcount = THREAD_PRECEDENCE_POLICY_COUNT;
+    boolean_t get_default = FALSE;
+#endif
 
     if (!port || thread_info( port, THREAD_BASIC_INFO, (thread_info_t)&info, &count ) != KERN_SUCCESS) return;
     __atomic_store_n( &row->t[HT_CPU_USER], info.user_time.seconds * 1000000000ull + info.user_time.microseconds * 1000ull,
                       __ATOMIC_RELAXED );
     __atomic_store_n( &row->t[HT_CPU_SYS], info.system_time.seconds * 1000000000ull + info.system_time.microseconds * 1000ull,
                       __ATOMIC_RELAXED );
+#ifdef __APPLE__
+    if (thread_policy_get( port, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&prec, &pcount, &get_default ) == KERN_SUCCESS)
+        row->prio = prec.importance;
+#endif
 }
 
 /***********************************************************************
@@ -588,11 +599,12 @@ static void heat_dump(void)
                          __atomic_load_n( &heat_rows[i].tid, __ATOMIC_RELAXED ) );
         if (len < sizeof(buf) - 1) len += heat_print_row( buf + len, sizeof(buf) - len, c, t );
         /* jdrly/gw2-on-mac#99: last, so that a reader of name and value pairs reads them as two more.
-         * jdrly/gw2-on-mac#368: spin before them. */
+         * jdrly/gw2-on-mac#368: spin before them; jdrly/gw2-on-mac#453: Mach importance after spin. */
         heat_row_name( &heat_rows[i], name );
         if (len < sizeof(buf) - 1)
-            len += snprintf( buf + len, sizeof(buf) - len, " spin %u start %#llx name %s\n",
+            len += snprintf( buf + len, sizeof(buf) - len, " spin %u prio %d start %#llx name %s\n",
                              __atomic_load_n( &heat_rows[i].spin, __ATOMIC_RELAXED ),
+                             heat_rows[i].prio,
                              (unsigned long long)__atomic_load_n( &heat_rows[i].start, __ATOMIC_RELAXED ), name );
     }
     if (len > sizeof(buf) - 1) len = sizeof(buf) - 1;

@@ -71,6 +71,8 @@ struct heat_row
     /* jdrly/gw2-on-mac#368: 1 when the lock spin's scope took the thread at its last lock wait,
      * which only the thread writes. In what was the struct's padding, so its size stays. */
     unsigned int       spin;
+    /* jdrly/gw2-on-mac#453: Mach THREAD_PRECEDENCE_POLICY importance, read by the dumper */
+    int                prio;
 };
 
 #define HEAT_NAME(id, name) #name,
