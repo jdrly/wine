@@ -132,8 +132,8 @@ quiet() {
   shift 3
   [[ $wine == "$engine" ]] && programs=(${programs:#*/(${(~j:|:)engine_bugs}).exe})
   mkdir -p "$log"
-  env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO -u WINE_HEAT_EXE -u WINE_HEAT_LOG -u WINE_HEAT_DUMP_MS -u GW2_TEST_GAMEPRIO -u GW2_TEST_THREADPRIO "$@" \
-    GW2_TEST_PRODUCER_SECONDS=20 GW2_TEST_WAIT_ALLS=20000 GW2_TEST_SECONDS=300 \
+  env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO -u WINE_HEAT_EXE -u WINE_HEAT_LOG -u WINE_HEAT_DUMP_MS -u GW2_TEST_THREADPRIO "$@" \
+    GW2_TEST_GAMEPRIO=smoke GW2_TEST_PRODUCER_SECONDS=20 GW2_TEST_WAIT_ALLS=20000 GW2_TEST_SECONDS=300 \
     "$run" "$wine" "$work/prefix-$name" $programs
   left=("$log"/*(N) /tmp/heat-*(N))
   if (( ${#left} )); then

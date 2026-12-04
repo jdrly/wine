@@ -297,6 +297,7 @@ static inline void heat_thread_priority( LONG priority )
 extern BOOL heat_game_prio_begin( HANDLE handle, sigset_t *sigset );
 extern void heat_game_prio_end( NTSTATUS status, sigset_t *sigset );
 extern void heat_game_prio_init_done(void);
+extern void heat_game_prio_abort(void);
 
 static inline BOOL heat_thread_priority_begin( HANDLE handle, sigset_t *sigset )
 {
@@ -311,6 +312,11 @@ static inline void heat_thread_priority_end( BOOL locked, NTSTATUS status, sigse
 static inline void heat_thread_priority_init_done(void)
 {
     if (heat_mode & HEAT_GAME_PRIO) heat_game_prio_init_done();
+}
+
+static inline void heat_thread_priority_abort(void)
+{
+    if (heat_mode & HEAT_GAME_PRIO) heat_game_prio_abort();
 }
 
 /* NtWaitForAlertByThreadId, before its first sleep: TRUE when an alert came during the spin and

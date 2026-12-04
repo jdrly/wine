@@ -5,11 +5,11 @@
  * 5 and never lowering a thread that asks for something higher. Unset, the main thread stays
  * untouched and heat-<pid>.log keeps its baseline format.
  *
- * When GW2_TEST_GAMEPRIO is set (on, off, or nocount), GW2_TEST_THREADPRIO must name the built
- * tests/gw2/native/threadprio helper so each phase reads the kernel's pth_priority directly via
- * proc_pidinfo without altering heat-<pid>.log when unset. With on or off, WINE_HEAT_LOG must be
- * set to an empty directory and contain exactly one heat-<pid>.log. Without GW2_TEST_GAMEPRIO
- * (matrix block 2), the program exercises the priority APIs and exits 0.
+ * GW2_TEST_GAMEPRIO must be set to on, off, nocount or smoke. With on, off or nocount,
+ * GW2_TEST_THREADPRIO must name the built tests/gw2/native/threadprio helper so each phase reads
+ * the kernel's pth_priority directly via proc_pidinfo without altering heat-<pid>.log when unset.
+ * With on or off, WINE_HEAT_LOG must be set to an empty directory and contain exactly one
+ * heat-<pid>.log. With smoke (matrix block 2), the program exercises the priority APIs and exits 0.
  *
  * Prints "gw2 test gameprio: passed" and exits 0, or names what failed and exits 1. */
 #include <stdio.h>
@@ -166,6 +166,7 @@ static void check_log( const char *dir, BOOL want_on )
 
 static HANDLE normal_ready, worker_ready, cross_go, cross_done, race_go, race_done, stop_all;
 static HANDLE main_handle, worker_handle;
+static volatile LONG race_stop;
 
 static DWORD WINAPI normal_proc( void *arg )
 {
@@ -179,8 +180,6 @@ static DWORD WINAPI normal_proc( void *arg )
 
 static DWORD WINAPI worker_proc( void *arg )
 {
-    int i;
-
     set_name( "worker", L"gw2-gp-worker" );
     if (!SetThreadPriority( GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL ))
         WORKER_FAIL( "worker", "SetThreadPriority(ABOVE_NORMAL) failed (%lu)", GetLastError() );
@@ -192,7 +191,7 @@ static DWORD WINAPI worker_proc( void *arg )
     SetEvent( cross_done );
 
     WaitForSingleObject( race_go, INFINITE );
-    for (i = 0; i < 200; i++)
+    while (!InterlockedCompareExchange( &race_stop, 0, 0 ))
     {
         if (!SetThreadPriority( worker_handle, THREAD_PRIORITY_ABOVE_NORMAL ))
             WORKER_FAIL( "worker", "SetThreadPriority(worker_handle, ABOVE_NORMAL) failed (%lu)", GetLastError() );
@@ -219,7 +218,13 @@ int main( void )
     if (!pNtSetInformationThread) FAIL( "ntdll.dll has no NtSetInformationThread" );
 
     mode_len = GetEnvironmentVariableA( "GW2_TEST_GAMEPRIO", mode_buf, sizeof(mode_buf) );
-    if (mode_len > 0)
+    if (!mode_len || mode_len >= sizeof(mode_buf))
+        FAIL( "GW2_TEST_GAMEPRIO must be set to on, off, nocount or smoke" );
+    if (!strcmp( mode_buf, "smoke" ))
+    {
+        strict = FALSE;
+    }
+    else
     {
         strict = TRUE;
         if (!strcmp( mode_buf, "on" ))
@@ -301,6 +306,11 @@ int main( void )
     phase = "startup";
     if (strict) check_prios( want_on ? 9 : 0, 5, want_on );
 
+    /* Unreadable input buffer must fault before locking heat_game_prio_mutex */
+    phase = "invalid_buffer";
+    if (pNtSetInformationThread( GetCurrentThread(), 3 /* ThreadBasePriority */, NULL, sizeof(DWORD) ) != (LONG)0xc0000005)
+        FAIL( "NtSetInformationThread(NULL) did not return STATUS_ACCESS_VIOLATION" );
+
     /* 2. ThreadBasePriority: NORMAL (first thread + boost -> 5) */
     phase = "set_normal";
     if (!SetThreadPriority( GetCurrentThread(), THREAD_PRIORITY_NORMAL ))
@@ -364,7 +374,9 @@ int main( void )
             FAIL( "race SetThreadPriority(NORMAL) failed (%lu)", GetLastError() );
         if (!SetThreadPriority( GetCurrentThread(), THREAD_PRIORITY_HIGHEST ))
             FAIL( "race SetThreadPriority(HIGHEST) failed (%lu)", GetLastError() );
+        if (strict && (i % 10) == 9) check_prios( 14, 5, TRUE );
     }
+    InterlockedExchange( &race_stop, 1 );
     if (WaitForSingleObject( race_done, 30000 ) != WAIT_OBJECT_0)
         FAIL( "worker didn't finish race" );
     if (strict) check_prios( 14, 5, TRUE );

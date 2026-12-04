@@ -45,6 +45,7 @@ without its `WINE_HEAT_` or `WINE_MACDRV_` prefix.
 | `dlls/ntdll/unix/msync.c` | `msync_wait_objs` | Counts waits and wakeups, spins once before the first sleep, and with `one` a wait-all woken on a semaphore passes the wake on. Its three fixes are in the second table | `COUNT`, `SPIN`, `WAKE=one` | #40, #45, #99 |
 | `dlls/ntdll/unix/thread.c` | includes | Includes `heatprof.h` | `PROF` | #43 |
 | `dlls/ntdll/unix/thread.c` | `pthread_exit_wrapper`, `spawn_thread` | Keeps the sampler's list of threads | `PROF` | #43 |
+| `dlls/ntdll/unix/thread.c` | `abort_thread` | Releases the game-priority mutex if a thread is killed mid-server call | `GAME_PRIO` | #453 |
 | `dlls/ntdll/unix/thread.c` | `set_native_thread_name` | Gives the counters the thread's name | `COUNT` | #99 |
 | `dlls/ntdll/unix/thread.c` | `NtSetInformationThread` | Records the base priority a thread sets for itself, for the spin's scope, and keeps the main thread's Mach precedence across priority and boost changes | `SPIN`, `GAME_PRIO` | #45, #453 |
 | `dlls/winemac.drv/macdrv_main.c` | includes, globals, `setup_options` | Reads every `WINE_MACDRV_*` | all `WINE_MACDRV_*` | #57, #59 |

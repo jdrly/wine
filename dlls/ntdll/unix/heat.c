@@ -158,8 +158,8 @@ static DWORD heat_game_tid;
 static mach_port_t heat_game_port;
 #endif
 static pthread_mutex_t heat_game_prio_mutex = PTHREAD_MUTEX_INITIALIZER;
-static int heat_game_prio_imp;
-static int heat_game_prio_err;
+static __thread BOOL heat_game_prio_locked;
+static unsigned long long heat_game_prio_state;  /* high 32: err, low 32: observed importance */
 
 static int heat_game_prio_apply( int *out_imp )
 {
@@ -192,21 +192,23 @@ static int heat_game_prio_apply( int *out_imp )
 static void heat_game_prio_record(void)
 {
     int imp = 0, err = heat_game_prio_apply( &imp );
+    unsigned long long state = ((unsigned long long)(unsigned int)err << 32) | (unsigned int)imp;
 
-    __atomic_store_n( &heat_game_prio_imp, imp, __ATOMIC_RELAXED );
-    __atomic_store_n( &heat_game_prio_err, err, __ATOMIC_RELEASE );
+    __atomic_store_n( &heat_game_prio_state, state, __ATOMIC_RELAXED );
 }
 
 BOOL heat_game_prio_begin( HANDLE handle, sigset_t *sigset )
 {
     if (handle == NtCurrentThread() && get_thread_data()->tid != heat_game_tid) return FALSE;
     server_enter_uninterrupted_section( &heat_game_prio_mutex, sigset );
+    heat_game_prio_locked = TRUE;
     return TRUE;
 }
 
 void heat_game_prio_end( NTSTATUS status, sigset_t *sigset )
 {
     if (!status) heat_game_prio_apply( NULL );
+    heat_game_prio_locked = FALSE;
     server_leave_uninterrupted_section( &heat_game_prio_mutex, sigset );
 }
 
@@ -215,8 +217,17 @@ void heat_game_prio_init_done(void)
     sigset_t sigset;
 
     server_enter_uninterrupted_section( &heat_game_prio_mutex, &sigset );
+    heat_game_prio_locked = TRUE;
     heat_game_prio_record();
+    heat_game_prio_locked = FALSE;
     server_leave_uninterrupted_section( &heat_game_prio_mutex, &sigset );
+}
+
+void heat_game_prio_abort(void)
+{
+    if (!heat_game_prio_locked) return;
+    heat_game_prio_locked = FALSE;
+    mutex_unlock( &heat_game_prio_mutex );
 }
 
 struct heat_row *heat_rows;
@@ -547,8 +558,8 @@ static void heat_dump(void)
     }
     if (heat_mode & HEAT_GAME_PRIO)
     {
-        int err = __atomic_load_n( &heat_game_prio_err, __ATOMIC_ACQUIRE );
-        int imp = __atomic_load_n( &heat_game_prio_imp, __ATOMIC_RELAXED );
+        unsigned long long state = __atomic_load_n( &heat_game_prio_state, __ATOMIC_RELAXED );
+        int err = (int)(state >> 32), imp = (int)(unsigned int)state;
         if (!err) snprintf( game_prio, sizeof(game_prio), " game_prio %d", imp );
         else snprintf( game_prio, sizeof(game_prio), " game_prio err=%d", err );
     }
