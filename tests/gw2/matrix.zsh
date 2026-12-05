@@ -45,8 +45,9 @@
 # 6. (jdrly/gw2-on-mac#60) requests three runs under mine with counting, the first two with
 #    FEX_PROFILESTATS=1 (jdrly/gw2-on-mac#111). Beside it, (jdrly/gw2-on-mac#99) timers three runs
 #    under mine with counting, (jdrly/gw2-on-mac#111) prof under that clone with the sampler and
-#    no WINE_HEAT_PROF_FEX, where the sampler has to refuse the FEX, and (jdrly/gw2-on-mac#453)
-#    gameprio under mine with WINE_HEAT_GAME_PRIO=1 and unset.
+#    no WINE_HEAT_PROF_FEX, where the sampler has to refuse the FEX, (jdrly/gw2-on-mac#453)
+#    gameprio under mine with WINE_HEAT_GAME_PRIO=1 and unset, and (jdrly/gw2-on-mac#463) apflg
+#    under mine with WINE_HEAT_APFLG=1, unset, an invalid value and another exe.
 # 7. Gone with my win32u.so on 2026-11-27 (jdrly/gw2-on-mac#374, docs/gw2/adr/0024). It ran
 #    setcursor, requests and peekyield under my win32u.so with its switches.
 # 8. (jdrly/gw2-on-mac#101) timeout three runs under the engine's ntdll.so and three under mine.
@@ -132,8 +133,8 @@ quiet() {
   shift 3
   [[ $wine == "$engine" ]] && programs=(${programs:#*/(${(~j:|:)engine_bugs}).exe})
   mkdir -p "$log"
-  env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO -u WINE_HEAT_EXE -u WINE_HEAT_LOG -u WINE_HEAT_DUMP_MS "$@" \
-    GW2_TEST_GAMEPRIO=smoke GW2_TEST_PRODUCER_SECONDS=20 GW2_TEST_WAIT_ALLS=20000 GW2_TEST_SECONDS=300 \
+  env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO -u WINE_HEAT_APFLG -u WINE_HEAT_EXE -u WINE_HEAT_LOG -u WINE_HEAT_DUMP_MS "$@" \
+    GW2_TEST_GAMEPRIO=smoke GW2_TEST_APFLG=off GW2_TEST_PRODUCER_SECONDS=20 GW2_TEST_WAIT_ALLS=20000 GW2_TEST_SECONDS=300 \
     "$run" "$wine" "$work/prefix-$name" $programs
   left=("$log"/*(N) /tmp/heat-*(N))
   if (( ${#left} )); then
@@ -174,7 +175,7 @@ if want 2; then
 side engine quiet engine "$engine" "$work/log-engine" WINE_HEAT_LOG=$work/log-engine
 side unset quiet unset "$mine" "$work/log-unset"
 side other quiet other "$mine" "$work/log-other" WINE_HEAT_EXE=other.exe WINE_HEAT_COUNT=1 \
-  WINE_HEAT_WAKE=one,skip WINE_HEAT_EVPOOL=1 WINE_HEAT_SPIN=lock=20,event=30,sem=5 WINE_HEAT_PROF=1 WINE_HEAT_GAME_PRIO=1 FEX_PROFILESTATS=1 \
+  WINE_HEAT_WAKE=one,skip WINE_HEAT_EVPOOL=1 WINE_HEAT_SPIN=lock=20,event=30,sem=5 WINE_HEAT_PROF=1 WINE_HEAT_GAME_PRIO=1 WINE_HEAT_APFLG=1 FEX_PROFILESTATS=1 \
   WINE_HEAT_LOG=$work/log-other
 collect
 fi
@@ -449,12 +450,54 @@ gameprio() {
   done
 }
 
+# jdrly/gw2-on-mac#463: WINE_HEAT_APFLG=1 keeps NZCV bit 27 (Apple hardware AF) alongside bit 26
+# (PF) in saved ARM64 flags; unset, invalid or set for another exe keeps upstream 0xf620fc30.
+apflg() {
+  local mode log
+  local -a left
+  for mode in on off invalid other; do
+    print -r -- "mode $mode"
+    log=$work/log-apflg-$mode
+    rm -rf "$log"
+    mkdir -p "$log"
+    case $mode in
+      on)
+        env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO \
+          GW2_TEST_APFLG=on WINE_HEAT_EXE=apflg.exe WINE_HEAT_APFLG=1 WINE_HEAT_LOG=$log \
+          GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-apflg-$mode" "$exes/apflg.exe"
+        ;;
+      off)
+        env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO -u WINE_HEAT_APFLG \
+          GW2_TEST_APFLG=off WINE_HEAT_EXE=apflg.exe WINE_HEAT_LOG=$log \
+          GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-apflg-$mode" "$exes/apflg.exe"
+        ;;
+      invalid)
+        env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO \
+          GW2_TEST_APFLG=off WINE_HEAT_EXE=apflg.exe WINE_HEAT_APFLG=2 WINE_HEAT_LOG=$log \
+          GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-apflg-$mode" "$exes/apflg.exe"
+        ;;
+      other)
+        env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO \
+          GW2_TEST_APFLG=off WINE_HEAT_EXE=other.exe WINE_HEAT_APFLG=1 WINE_HEAT_LOG=$log \
+          GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-apflg-$mode" "$exes/apflg.exe"
+        ;;
+    esac
+    left=("$log"/*(N))
+    if (( ${#left} )); then
+      print "FAIL  apflg ($mode) without count wrote a log: $left"
+      return 1
+    fi
+    print "ok    no log without count"
+  done
+}
+
 if want 6; then
 side requests requests
 for n in 1 2 3; do
   side timers-$n timers $n
 done
 side gameprio gameprio
+side apflg apflg
 mkdir -p "$work/log-prof-refused"
 side prof-refused env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF_FEX \
   WINE_HEAT_EXE=prof.exe WINE_HEAT_PROF=1 GW2_TEST_PROF_REFUSED=1 WINE_HEAT_LOG=$work/log-prof-refused GW2_TEST_SECONDS=300 \

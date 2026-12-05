@@ -43,7 +43,9 @@ without its `WINE_HEAT_` or `WINE_MACDRV_` prefix.
 | `dlls/ntdll/unix/msync.c` | `msync_pulse_event_obj` | Keeps a pulse that a spinner may take | `SPIN=event` | #45 |
 | `dlls/ntdll/unix/msync.c` | `heat_spin_objs` (new) | The spin on events and on a semaphore | `SPIN=event`, `SPIN=sem` | #45 |
 | `dlls/ntdll/unix/msync.c` | `msync_wait_objs` | Counts waits and wakeups, spins once before the first sleep, and with `one` a wait-all woken on a semaphore passes the wake on. Its three fixes are in the second table | `COUNT`, `SPIN`, `WAKE=one` | #40, #45, #99 |
+| `dlls/ntdll/unix/signal_arm64.c` | `save_context`, `restore_context`, `NtSetContextThread`, `save_syscall_entry_frame`, `usr2_handler` | Uses `heat_cpsr_user_mask()` and `heat_cpsr_host_mask()` so NZCV bit 27 stays in saved ARM64 flags when on | `APFLG` | #463 |
 | `dlls/ntdll/unix/thread.c` | includes | Includes `heatprof.h` | `PROF` | #43 |
+| `dlls/ntdll/unix/thread.c` | `context_to_server` | Uses `heat_cpsr_user_mask()` on ARM64 `pstate` | `APFLG` | #463 |
 | `dlls/ntdll/unix/thread.c` | `pthread_exit_wrapper`, `spawn_thread` | Keeps the sampler's list of threads | `PROF` | #43 |
 | `dlls/ntdll/unix/thread.c` | `abort_thread` | Releases the game-priority mutex if a thread is killed mid-server call | `GAME_PRIO` | #453 |
 | `dlls/ntdll/unix/thread.c` | `set_native_thread_name` | Gives the counters the thread's name | `COUNT` | #99 |

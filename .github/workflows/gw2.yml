@@ -689,7 +689,8 @@ jobs:
               fi
               # clearly outside blocks 4, 5 and 6: Markdown, the Mac driver, win32u, and the test
               # programs of other blocks and steps (tests/gw2/*.c but spin.c, prof.c, requests.c,
-              # timers.c and gameprio.c, tests/gw2/native, tests/gw2/addon)
+              # timers.c and gameprio.c, tests/gw2/native, tests/gw2/addon; tests/gw2/arm64 stays
+              # in block 6)
               names=$(changed "$FORK" . ':(exclude)*.md' ':(exclude)dlls/winemac.drv' ':(exclude)dlls/win32u' \
                 ':(exclude,glob)tests/gw2/*.c' ':(exclude)tests/gw2/native' ':(exclude)tests/gw2/addon')
               theirs=$(changed "$FORK" tests/gw2/spin.c tests/gw2/prof.c tests/gw2/requests.c tests/gw2/timers.c tests/gw2/gameprio.c)
@@ -802,6 +803,10 @@ jobs:
             # gdi32 for layered.exe's bitmap, ole32 and uuid for sessions.exe's COM; mingw's default
             # libraries don't have them
             "$MINGW_DIR/bin/x86_64-w64-mingw32-clang" -O2 -Wall -Werror -o "$out/tests/$(basename "$c" .c).exe" "$c" -lgdi32 -lole32 -luuid
+          done
+          # native ARM64 test programs (jdrly/gw2-on-mac#463), which inspect ARM64 CONTEXT.Cpsr directly
+          for c in "$SRC"/tests/gw2/arm64/*.c; do
+            "$MINGW_DIR/bin/aarch64-w64-mingw32-clang" -O2 -Wall -Werror -o "$out/tests/$(basename "$c" .c).exe" "$c"
           done
           # rundll.exe's stand-in for arcdps, in a folder of its own next to it (jdrly/gw2-on-mac#155)
           "$MINGW_DIR/bin/x86_64-w64-mingw32-windres" -O coff -o "$RUNNER_TEMP/addon.res" "$SRC/tests/gw2/addon/d3d11.rc"
