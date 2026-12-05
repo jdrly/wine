@@ -300,20 +300,31 @@ static inline void heat_thread_priority( LONG priority )
     if (heat_mode & HEAT_SPIN_ANY) heat_priority = priority;
 }
 
-/* jdrly/gw2-on-mac#453: keep the main thread's Mach precedence above ABOVE_NORMAL */
-extern BOOL heat_game_prio_begin( HANDLE handle, sigset_t *sigset );
+/* jdrly/gw2-on-mac#453, #468: keep the game thread's Mach precedence above ABOVE_NORMAL */
+struct thread_data;
+extern BOOL heat_game_prio_begin( sigset_t *sigset );
 extern void heat_game_prio_end( NTSTATUS status, sigset_t *sigset );
+extern void heat_game_prio_base_end( NTSTATUS status, sigset_t *sigset, HANDLE handle, LONG base_priority );
 extern void heat_game_prio_init_done(void);
 extern void heat_game_prio_abort(void);
+extern void heat_game_prio_thread_lock(void);
+extern void heat_game_prio_thread_add( struct thread_data *data, pthread_t thread );
+extern void heat_game_prio_thread_gone( struct thread_data *data );
 
 static inline BOOL heat_thread_priority_begin( HANDLE handle, sigset_t *sigset )
 {
-    return (heat_mode & HEAT_GAME_PRIO) && heat_game_prio_begin( handle, sigset );
+    return (heat_mode & HEAT_GAME_PRIO) && heat_game_prio_begin( sigset );
 }
 
 static inline void heat_thread_priority_end( BOOL locked, NTSTATUS status, sigset_t *sigset )
 {
     if (locked) heat_game_prio_end( status, sigset );
+}
+
+static inline void heat_thread_base_priority_end( BOOL locked, NTSTATUS status, sigset_t *sigset,
+                                                  HANDLE handle, LONG base_priority )
+{
+    if (locked) heat_game_prio_base_end( status, sigset, handle, base_priority );
 }
 
 static inline void heat_thread_priority_init_done(void)
@@ -324,6 +335,24 @@ static inline void heat_thread_priority_init_done(void)
 static inline void heat_thread_priority_abort(void)
 {
     if (heat_mode & HEAT_GAME_PRIO) heat_game_prio_abort();
+}
+
+/* spawn_thread, before pthread_create: takes the watcher's list lock (jdrly/gw2-on-mac#468) */
+static inline void heat_game_prio_spawning(void)
+{
+    if (heat_mode & HEAT_GAME_PRIO) heat_game_prio_thread_lock();
+}
+
+/* spawn_thread, after pthread_create: adds the thread, 0 if it failed, and releases the lock */
+static inline void heat_game_prio_spawned( struct thread_data *data, pthread_t thread )
+{
+    if (heat_mode & HEAT_GAME_PRIO) heat_game_prio_thread_add( data, thread );
+}
+
+/* pthread_exit_wrapper: remove exiting thread and release its Mach port if it held game_prio */
+static inline void heat_game_prio_exiting( struct thread_data *data )
+{
+    if (heat_mode & HEAT_GAME_PRIO) heat_game_prio_thread_gone( data );
 }
 
 /* jdrly/gw2-on-mac#463: preserve Apple hardware AF (NZCV bit 27) in saved ARM64 flags */

@@ -413,27 +413,28 @@ timers() {
     GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-timers-$n" "$exes/timers.exe"
 }
 
-# jdrly/gw2-on-mac#453: WINE_HEAT_GAME_PRIO=1 raises the main thread's Mach precedence above an
-# ABOVE_NORMAL worker and keeps it there across priority changes; unset leaves it untouched;
-# on without WINE_HEAT_COUNT writes no log.
+# jdrly/gw2-on-mac#453, #468: WINE_HEAT_GAME_PRIO=1 raises the active game thread's Mach
+# precedence above ABOVE_NORMAL workers (both single-thread main() and GW2-shaped spawned game
+# thread) and keeps it there across priority changes; unset leaves it untouched; on without
+# WINE_HEAT_COUNT writes no log.
 gameprio() {
   local mode log
   local -a left
-  for mode in on off count_only nocount; do
+  for mode in on off gw2_on gw2_off count_only nocount; do
     print -r -- "mode $mode"
     log=$work/log-gameprio-$mode
     rm -rf "$log"
     mkdir -p "$log"
     case $mode in
-      on)
+      on|gw2_on)
         env -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF \
-          GW2_TEST_GAMEPRIO=on \
+          GW2_TEST_GAMEPRIO=$mode \
           WINE_HEAT_EXE=gameprio.exe WINE_HEAT_COUNT=1,prio WINE_HEAT_DUMP_MS=300 WINE_HEAT_GAME_PRIO=1 WINE_HEAT_LOG=$log \
           GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-gameprio-$mode" "$exes/gameprio.exe"
         ;;
-      off)
+      off|gw2_off)
         env -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO \
-          GW2_TEST_GAMEPRIO=off \
+          GW2_TEST_GAMEPRIO=$mode \
           WINE_HEAT_EXE=gameprio.exe WINE_HEAT_COUNT=1,prio WINE_HEAT_DUMP_MS=300 WINE_HEAT_LOG=$log \
           GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-gameprio-$mode" "$exes/gameprio.exe"
         ;;
