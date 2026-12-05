@@ -427,6 +427,45 @@ static void run_gw2_shape( const char *dir, BOOL want_on )
     wait_fresh_dump( dir );
     check_gw2_prios( main_tid, gw2_game_tid, want_on ? 9 : 0, want_on );
 
+    /* Cross-thread ABOVE_NORMAL on the spawned game thread must drop game_prio and leave it at 5,
+     * then returning it to NORMAL must allow clean re-promotion before exit. */
+    if (want_on)
+    {
+        char head[512], dropped_tid[32];
+        const char *sec, *hit;
+
+        phase = "gw2_drop_above_normal";
+        if (!SetThreadPriority( game_handle, THREAD_PRIORITY_ABOVE_NORMAL ))
+            FAIL( "SetThreadPriority(game_handle, ABOVE_NORMAL) failed (%lu)", GetLastError() );
+        wait_fresh_dump( dir );
+        if (row_prio( gw2_game_tid ) != 5)
+            FAIL( "game thread prio %d after ABOVE_NORMAL, expected 5", row_prio( gw2_game_tid ) );
+        if (row_prio( gw2_worker_tids[0] ) != 5 || row_prio( gw2_worker_tids[1] ) != 5)
+            FAIL( "workers prio changed after game ABOVE_NORMAL" );
+        if (row_prio( gw2_named_tid ) != 0)
+            FAIL( "named thread prio changed after game ABOVE_NORMAL" );
+        get_header( head, sizeof(head) );
+        if (!(sec = strstr( head, " seconds " ))) FAIL( "header has no seconds: %s", head );
+        snprintf( dropped_tid, sizeof(dropped_tid), " tid %04lx", (unsigned long)gw2_game_tid );
+        if ((hit = strstr( sec, dropped_tid )) && (hit[strlen( dropped_tid )] == 0 || hit[strlen( dropped_tid )] == ' '))
+            FAIL( "header still claims ABOVE_NORMAL game thread %04lx: %s", (unsigned long)gw2_game_tid, head );
+
+        phase = "gw2_repromote";
+        if (!SetThreadPriority( game_handle, THREAD_PRIORITY_NORMAL ))
+            FAIL( "SetThreadPriority(game_handle, NORMAL) failed (%lu)", GetLastError() );
+        start = GetTickCount();
+        for (;;)
+        {
+            wait_fresh_dump( dir );
+            if (row_prio( gw2_game_tid ) == 9 && row_prio( main_tid ) == 0) break;
+            if (GetTickCount() - start > 15000)
+                FAIL( "game thread %04lx did not re-promote to 9 (game=%d main=%d)",
+                      (unsigned long)gw2_game_tid, row_prio( gw2_game_tid ), row_prio( main_tid ) );
+        }
+        wait_fresh_dump( dir );
+        check_gw2_prios( main_tid, gw2_game_tid, 9, TRUE );
+    }
+
     /* Clean target exit: header must no longer claim the exited game thread. */
     phase = "gw2_game_exit";
     InterlockedExchange( &gw2_stop_game, 1 );

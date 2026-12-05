@@ -197,6 +197,7 @@ static unsigned long long heat_game_gen;
 static pthread_mutex_t heat_game_list_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t heat_game_prio_mutex = PTHREAD_MUTEX_INITIALIZER;
 static __thread BOOL heat_game_prio_locked;
+static __thread DWORD heat_game_prio_target_tid;
 static DWORD heat_main_tid;
 static DWORD heat_game_tid;
 static int heat_game_entry = -1;
@@ -397,16 +398,31 @@ void heat_game_prio_thread_gone( struct thread_data *data )
 #endif
 }
 
-BOOL heat_game_prio_begin( sigset_t *sigset )
+static DWORD heat_game_prio_handle_tid( HANDLE handle )
 {
+    THREAD_BASIC_INFORMATION info;
+
+    if (handle == NtCurrentThread()) return get_thread_data()->tid;
+    if (!NtQueryInformationThread( handle, ThreadBasicInformation, &info, sizeof(info), NULL ) &&
+        HandleToULong( info.ClientId.UniqueProcess ) == pid)
+        return HandleToULong( info.ClientId.UniqueThread );
+    return 0;
+}
+
+BOOL heat_game_prio_begin( HANDLE handle, sigset_t *sigset )
+{
+    DWORD target_tid = heat_game_prio_handle_tid( handle );
+
     server_enter_uninterrupted_section( &heat_game_prio_mutex, sigset );
     heat_game_prio_locked = TRUE;
+    heat_game_prio_target_tid = target_tid;
     return TRUE;
 }
 
 static void heat_game_prio_finish( NTSTATUS status, sigset_t *sigset, HANDLE handle,
                                    LONG base_priority, BOOL has_base_prio )
 {
+    DWORD target_tid = heat_game_prio_target_tid;
 #ifdef __APPLE__
     mach_port_t old_port = MACH_PORT_NULL;
 #else
@@ -415,15 +431,14 @@ static void heat_game_prio_finish( NTSTATUS status, sigset_t *sigset, HANDLE han
 
     if (!status)
     {
-        if (has_base_prio && handle == NtCurrentThread())
+        if (has_base_prio && target_tid)
         {
-            struct thread_data *self = get_thread_data();
             unsigned int i;
 
             pthread_mutex_lock( &heat_game_list_mutex );
             for (i = 0; i < heat_game_high; i++)
             {
-                if (heat_game_threads[i].data != self) continue;
+                if (!heat_game_threads[i].data || heat_game_threads[i].tid != target_tid) continue;
                 heat_game_threads[i].base_prio = base_priority;
                 heat_game_threads[i].has_base_prio = 1;
                 break;
@@ -434,9 +449,9 @@ static void heat_game_prio_finish( NTSTATUS status, sigset_t *sigset, HANDLE han
         {
             if (has_base_prio && base_priority == HEAT_BASE_PRIO_ABOVE_NORMAL && heat_game_tid != heat_main_tid)
             {
-                BOOL drop = (handle == NtCurrentThread() && get_thread_data()->tid == heat_game_tid);
+                BOOL drop = (target_tid != 0 && target_tid == heat_game_tid);
 #ifdef __APPLE__
-                if (!drop && handle != NtCurrentThread() && heat_game_port != MACH_PORT_NULL)
+                if (!target_tid && handle != NtCurrentThread() && heat_game_port != MACH_PORT_NULL)
                 {
                     thread_precedence_policy_data_t policy;
                     mach_msg_type_number_t count = THREAD_PRECEDENCE_POLICY_COUNT;
@@ -450,15 +465,9 @@ static void heat_game_prio_finish( NTSTATUS status, sigset_t *sigset, HANDLE han
 #endif
                 if (drop)
                 {
-                    pthread_mutex_lock( &heat_game_list_mutex );
-                    if (heat_game_entry >= 0 && (unsigned int)heat_game_entry < heat_game_high &&
-                        heat_game_threads[heat_game_entry].tid == heat_game_tid)
-                    {
-                        heat_game_threads[heat_game_entry].base_prio = HEAT_BASE_PRIO_ABOVE_NORMAL;
-                        heat_game_threads[heat_game_entry].has_base_prio = 1;
-                    }
-                    pthread_mutex_unlock( &heat_game_list_mutex );
-                    /* Leave wineserver's ABOVE_NORMAL importance (5) untouched. */
+                    /* Leave wineserver's ABOVE_NORMAL importance (5) untouched. Only mark the
+                     * entry when target_tid was resolved above, so an inferred drop cannot
+                     * permanently exclude the game thread. */
                     heat_game_prio_clear_target_locked( &old_port );
                 }
                 else
@@ -468,8 +477,7 @@ static void heat_game_prio_finish( NTSTATUS status, sigset_t *sigset, HANDLE han
             }
             else
             {
-                if (has_base_prio && base_priority >= HEAT_BASE_PRIO_HIGHEST &&
-                    handle == NtCurrentThread() && get_thread_data()->tid == heat_game_tid)
+                if (has_base_prio && base_priority >= HEAT_BASE_PRIO_HIGHEST && target_tid == heat_game_tid)
                 {
                     heat_game_boosted = FALSE;
                     heat_game_saved_imp = HEAT_GAME_PRIO_IMPORTANCE;
@@ -478,6 +486,7 @@ static void heat_game_prio_finish( NTSTATUS status, sigset_t *sigset, HANDLE han
             }
         }
     }
+    heat_game_prio_target_tid = 0;
     heat_game_prio_locked = FALSE;
     server_leave_uninterrupted_section( &heat_game_prio_mutex, sigset );
 #ifdef __APPLE__
@@ -509,6 +518,7 @@ void heat_game_prio_init_done(void)
 void heat_game_prio_abort(void)
 {
     if (!heat_game_prio_locked) return;
+    heat_game_prio_target_tid = 0;
     heat_game_prio_locked = FALSE;
     mutex_unlock( &heat_game_prio_mutex );
 }
@@ -1058,8 +1068,9 @@ static void heat_dump(void)
     if (n > HEAT_ROWS) n = HEAT_ROWS;
     if (heat_mode & HEAT_GAME_PRIO)
     {
-        /* Read before heat_cpu_read() so any tid claimed here was already promoted before its row
-         * reads thread_policy_get(). */
+        /* Read before heat_cpu_read() so a freshly promoted tid is already at its new importance
+         * when its row runs thread_policy_get(); a handoff between the two reads can still show
+         * the restored importance for one dump. */
         DWORD gtid;
         int imp, err;
 

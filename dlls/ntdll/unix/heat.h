@@ -302,7 +302,7 @@ static inline void heat_thread_priority( LONG priority )
 
 /* jdrly/gw2-on-mac#453, #468: keep the game thread's Mach precedence above ABOVE_NORMAL */
 struct thread_data;
-extern BOOL heat_game_prio_begin( sigset_t *sigset );
+extern BOOL heat_game_prio_begin( HANDLE handle, sigset_t *sigset );
 extern void heat_game_prio_end( NTSTATUS status, sigset_t *sigset );
 extern void heat_game_prio_base_end( NTSTATUS status, sigset_t *sigset, HANDLE handle, LONG base_priority );
 extern void heat_game_prio_init_done(void);
@@ -313,7 +313,7 @@ extern void heat_game_prio_thread_gone( struct thread_data *data );
 
 static inline BOOL heat_thread_priority_begin( HANDLE handle, sigset_t *sigset )
 {
-    return (heat_mode & HEAT_GAME_PRIO) && heat_game_prio_begin( sigset );
+    return (heat_mode & HEAT_GAME_PRIO) && heat_game_prio_begin( handle, sigset );
 }
 
 static inline void heat_thread_priority_end( BOOL locked, NTSTATUS status, sigset_t *sigset )
