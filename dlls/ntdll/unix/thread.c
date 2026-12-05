@@ -1119,6 +1119,7 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
 {
     struct thread_data *data = get_thread_data();
     heat_prof_exiting( data );  /* jdrly/gw2-on-mac#43: no more SIGPROF for this thread */
+    heat_game_prio_exiting( data );  /* jdrly/gw2-on-mac#468: drop game_prio if this thread held it */
     /* with msync, alert_fd is an msync object index, not a file descriptor */
     if (!do_msync()) close( data->alert_fd );
     close( data->wait_fd[0] );
@@ -1323,11 +1324,13 @@ static NTSTATUS spawn_thread( struct thread_data *data )
     pthread_attr_setscope( &attr, PTHREAD_SCOPE_SYSTEM ); /* force creating a kernel thread */
     InterlockedIncrement( &nb_threads );
     heat_prof_spawning();  /* jdrly/gw2-on-mac#43: the sampler's list of threads */
+    heat_game_prio_spawning();  /* jdrly/gw2-on-mac#468: game-thread watcher's list of threads */
     if (pthread_create( &pthread_id, &attr, (void * (*)(void *))server_init_thread, data ))
     {
         InterlockedDecrement( &nb_threads );
         status = STATUS_NO_MEMORY;
     }
+    heat_game_prio_spawned( data, status ? (pthread_t)0 : pthread_id );
     heat_prof_spawned( data, status ? (pthread_t)0 : pthread_id );
     pthread_attr_destroy( &attr );
     pthread_sigmask( SIG_SETMASK, &sigset, NULL );
@@ -2594,7 +2597,7 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
         BOOL locked;
         if (length != sizeof(DWORD)) return STATUS_INVALID_PARAMETER;
         base_priority = *(const DWORD *)data;
-        /* WINE_HEAT_GAME_PRIO (jdrly/gw2-on-mac#453): keep the main thread's Mach precedence */
+        /* WINE_HEAT_GAME_PRIO (jdrly/gw2-on-mac#453, #468): keep the game thread's Mach precedence */
         locked = heat_thread_priority_begin( handle, &sigset );
         SERVER_START_REQ( set_thread_info )
         {
@@ -2604,7 +2607,7 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
             status = wine_server_call( req );
         }
         SERVER_END_REQ;
-        heat_thread_priority_end( locked, status, &sigset );
+        heat_thread_base_priority_end( locked, status, &sigset, handle, (LONG)base_priority );
         /* WINE_HEAT_SPIN's scope (jdrly/gw2-on-mac#45): what this thread set for itself */
         if (!status && handle == NtCurrentThread()) heat_thread_priority( base_priority );
         return status;

@@ -36,10 +36,12 @@
  *   WINE_HEAT_SPIN_PAUSE=<n>  waits without a spin after 4 misses in a row (default 32)
  *   WINE_HEAT_PROF=1     the game thread's sampler under FEX (heatprof.c, jdrly/gw2-on-mac#43).
  *                         With FEX_PROFILESTATS=1 the log also gets the game thread's FEX counters.
- *   WINE_HEAT_GAME_PRIO=1 raise the main thread's Mach THREAD_PRECEDENCE_POLICY importance to 9
- *                         (Wine's HIGHEST, above ABOVE_NORMAL's 5) at init and keep it at least
- *                         there across priority changes, leaving workers untouched
- *                         (jdrly/gw2-on-mac#453).
+ *   WINE_HEAT_GAME_PRIO=1 find the active game thread (the busiest unnamed non-ABOVE_NORMAL
+ *                         thread started in the exe, or the initial thread in a single-thread
+ *                         program), raise its Mach THREAD_PRECEDENCE_POLICY importance to 9
+ *                         (Wine's HIGHEST, above ABOVE_NORMAL's 5) and keep it at least there
+ *                         across priority changes, leaving workers untouched
+ *                         (jdrly/gw2-on-mac#453, #468).
  *   WINE_HEAT_APFLG=1     add Apple hardware AF (NZCV bit 27, 0x08000000) to the ARM64 user
  *                         CPSR mask alongside PF (bit 26) and clear it from the host mask so
  *                         signals, exceptions and thread contexts save and restore bit 27 from
@@ -135,6 +137,9 @@
 #include <unistd.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
 
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
@@ -158,65 +163,345 @@
  * heatreq.c, heatwake.c, heatpool.c and heatspin.c count too.
  */
 static char heat_spin_line[256];  /* the log's line for WINE_HEAT_SPIN, empty without it */
-/* jdrly/gw2-on-mac#453: WINE_HEAT_GAME_PRIO */
-#define HEAT_GAME_PRIO_IMPORTANCE 9  /* Wine's HIGHEST (effective 10 -> 9), above ABOVE_NORMAL (9 -> 5) */
+/* jdrly/gw2-on-mac#453, #468: WINE_HEAT_GAME_PRIO
+ *
+ * A watcher thread periodically scans unnamed user threads started in the exe (plus the initial
+ * thread for single-thread programs), excludes ABOVE_NORMAL workers and named threads, and keeps
+ * the busiest eligible thread's Mach THREAD_PRECEDENCE_POLICY importance at least 9. On handoff
+ * away from a previously boosted thread, it restores that thread's pre-boost importance if nothing
+ * else raised it in the meantime.
+ *
+ * Lock order: heat_game_prio_mutex -> heat_game_list_mutex, never reversed. */
+#define HEAT_GAME_PRIO_IMPORTANCE   9  /* Wine's HIGHEST (effective 10 -> 9), above ABOVE_NORMAL (9 -> 5) */
+#define HEAT_BASE_PRIO_ABOVE_NORMAL 1
+#define HEAT_BASE_PRIO_HIGHEST      2
+#define HEAT_GAME_THREADS           4096
+#define HEAT_GAME_PRIO_SWITCH_NS    10000000ull  /* 10 ms minimum CPU delta to hand off */
+
+struct heat_game_thread
+{
+    struct thread_data *data;          /* NULL: free */
+    pthread_t           thread;
+    unsigned long long  gen;
+    unsigned long long  utid;          /* macOS thread id, 0 until queried */
+    unsigned long long  cpu;           /* CPU time at last retarget, ns */
+    DWORD               tid;
+    LONG                base_prio;     /* last ThreadBasePriority set on self */
+    unsigned char       is_main;       /* initial process thread (start == 0) */
+    unsigned char       has_base_prio;
+};
+
+static struct heat_game_thread heat_game_threads[HEAT_GAME_THREADS];
+static unsigned int heat_game_high;
+static unsigned long long heat_game_gen;
+static pthread_mutex_t heat_game_list_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t heat_game_prio_mutex = PTHREAD_MUTEX_INITIALIZER;
+static __thread BOOL heat_game_prio_locked;
+static __thread DWORD heat_game_prio_target_tid;
+static DWORD heat_main_tid;
 static DWORD heat_game_tid;
+static int heat_game_entry = -1;
+static int heat_game_saved_imp;
+static BOOL heat_game_boosted;
 #ifdef __APPLE__
 static mach_port_t heat_game_port;
 #endif
-static pthread_mutex_t heat_game_prio_mutex = PTHREAD_MUTEX_INITIALIZER;
-static __thread BOOL heat_game_prio_locked;
-static unsigned long long heat_game_prio_state;  /* high 32: err, low 32: observed importance */
+/* Seqlock snapshot read by heat_dump() without taking heat_game_prio_mutex */
+static unsigned int heat_game_prio_seq;
+static DWORD heat_game_prio_snap_tid;
+static int heat_game_prio_snap_imp;
+static int heat_game_prio_snap_err;
 
-static int heat_game_prio_apply( int *out_imp )
+static void heat_game_prio_publish( DWORD tid, int imp, int err )
+{
+    unsigned int seq = __atomic_load_n( &heat_game_prio_seq, __ATOMIC_RELAXED );
+
+    __atomic_store_n( &heat_game_prio_seq, seq + 1, __ATOMIC_RELAXED );
+    __atomic_thread_fence( __ATOMIC_RELEASE );
+    __atomic_store_n( &heat_game_prio_snap_tid, tid, __ATOMIC_RELAXED );
+    __atomic_store_n( &heat_game_prio_snap_imp, imp, __ATOMIC_RELAXED );
+    __atomic_store_n( &heat_game_prio_snap_err, err, __ATOMIC_RELAXED );
+    __atomic_store_n( &heat_game_prio_seq, seq + 2, __ATOMIC_RELEASE );
+}
+
+static void heat_game_prio_read( DWORD *tid, int *imp, int *err )
+{
+    unsigned int s1, s2;
+
+    do
+    {
+        while ((s1 = __atomic_load_n( &heat_game_prio_seq, __ATOMIC_ACQUIRE )) & 1) heat_pause();
+        *tid = __atomic_load_n( &heat_game_prio_snap_tid, __ATOMIC_RELAXED );
+        *imp = __atomic_load_n( &heat_game_prio_snap_imp, __ATOMIC_RELAXED );
+        *err = __atomic_load_n( &heat_game_prio_snap_err, __ATOMIC_RELAXED );
+        __atomic_thread_fence( __ATOMIC_ACQUIRE );
+        s2 = __atomic_load_n( &heat_game_prio_seq, __ATOMIC_RELAXED );
+    } while (s1 != s2);
+}
+
+/* Under heat_game_prio_mutex. Keeps heat_game_port at least HEAT_GAME_PRIO_IMPORTANCE. */
+static int heat_game_prio_apply_locked( BOOL fresh_target )
 {
 #ifdef __APPLE__
-    mach_port_t port = __atomic_load_n( &heat_game_port, __ATOMIC_ACQUIRE );
     thread_precedence_policy_data_t policy;
     mach_msg_type_number_t count = THREAD_PRECEDENCE_POLICY_COUNT;
     boolean_t get_default = FALSE;
     kern_return_t kr;
+    int imp;
 
-    if (!port) return KERN_INVALID_ARGUMENT;
-    kr = thread_policy_get( port, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&policy, &count, &get_default );
-    if (kr != KERN_SUCCESS) return kr;
+    if (heat_game_port == MACH_PORT_NULL) return KERN_INVALID_ARGUMENT;
+    kr = thread_policy_get( heat_game_port, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&policy,
+                            &count, &get_default );
+    if (kr != KERN_SUCCESS)
+    {
+        heat_game_prio_publish( heat_game_tid, 0, kr );
+        return kr;
+    }
+    imp = get_default ? 0 : policy.importance;
+    if (fresh_target && heat_game_tid != heat_main_tid && !get_default && policy.importance > 0)
+        return -1;  /* raised above NORMAL (e.g. ABOVE_NORMAL worker) since snapshot; leave untouched */
     if (!get_default && policy.importance >= HEAT_GAME_PRIO_IMPORTANCE)
     {
-        if (out_imp) *out_imp = policy.importance;
+        if (fresh_target || policy.importance > HEAT_GAME_PRIO_IMPORTANCE)
+        {
+            heat_game_saved_imp = policy.importance;
+            heat_game_boosted = FALSE;
+        }
+        heat_game_prio_publish( heat_game_tid, policy.importance, 0 );
         return KERN_SUCCESS;
     }
     policy.importance = HEAT_GAME_PRIO_IMPORTANCE;
-    kr = thread_policy_set( port, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&policy,
+    kr = thread_policy_set( heat_game_port, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&policy,
                             THREAD_PRECEDENCE_POLICY_COUNT );
-    if (kr == KERN_SUCCESS && out_imp) *out_imp = HEAT_GAME_PRIO_IMPORTANCE;
-    return kr;
+    if (kr != KERN_SUCCESS)
+    {
+        heat_game_prio_publish( heat_game_tid, 0, kr );
+        return kr;
+    }
+    heat_game_saved_imp = imp;
+    heat_game_boosted = TRUE;
+    heat_game_prio_publish( heat_game_tid, HEAT_GAME_PRIO_IMPORTANCE, 0 );
+    return KERN_SUCCESS;
 #else
-    if (out_imp) *out_imp = HEAT_GAME_PRIO_IMPORTANCE;
+    heat_game_saved_imp = 0;
+    heat_game_boosted = TRUE;
+    heat_game_prio_publish( heat_game_tid, HEAT_GAME_PRIO_IMPORTANCE, 0 );
     return 0;
 #endif
 }
 
-static void heat_game_prio_record(void)
+/* Under heat_game_prio_mutex. Restores the old target's pre-boost importance if it still sits at
+ * the boosted value, leaving any higher priority set by the program untouched. */
+static void heat_game_prio_restore_locked(void)
 {
-    int imp = 0, err = heat_game_prio_apply( &imp );
-    unsigned long long state = ((unsigned long long)(unsigned int)err << 32) | (unsigned int)imp;
+#ifdef __APPLE__
+    thread_precedence_policy_data_t policy;
+    mach_msg_type_number_t count = THREAD_PRECEDENCE_POLICY_COUNT;
+    boolean_t get_default = FALSE;
 
-    __atomic_store_n( &heat_game_prio_state, state, __ATOMIC_RELAXED );
+    if (!heat_game_boosted || heat_game_port == MACH_PORT_NULL) return;
+    if (thread_policy_get( heat_game_port, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&policy,
+                           &count, &get_default ) != KERN_SUCCESS)
+        return;
+    if (!get_default && policy.importance == HEAT_GAME_PRIO_IMPORTANCE)
+    {
+        policy.importance = heat_game_saved_imp;
+        thread_policy_set( heat_game_port, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&policy,
+                           THREAD_PRECEDENCE_POLICY_COUNT );
+    }
+#endif
+}
+
+#ifdef __APPLE__
+static void heat_game_prio_clear_target_locked( mach_port_t *out_port )
+{
+    *out_port = heat_game_port;
+    heat_game_port = MACH_PORT_NULL;
+    __atomic_store_n( &heat_game_tid, 0, __ATOMIC_RELEASE );
+    heat_game_entry = -1;
+    heat_game_boosted = FALSE;
+    heat_game_saved_imp = 0;
+    heat_game_prio_publish( 0, 0, 0 );
+}
+#else
+static void heat_game_prio_clear_target_locked( unsigned int *out_port )
+{
+    *out_port = 0;
+    __atomic_store_n( &heat_game_tid, 0, __ATOMIC_RELEASE );
+    heat_game_entry = -1;
+    heat_game_boosted = FALSE;
+    heat_game_saved_imp = 0;
+    heat_game_prio_publish( 0, 0, 0 );
+}
+#endif
+
+void heat_game_prio_thread_lock(void)
+{
+    pthread_mutex_lock( &heat_game_list_mutex );
+}
+
+/* With heat_game_list_mutex held, which it releases; <thread> 0 if pthread_create failed. */
+void heat_game_prio_thread_add( struct thread_data *data, pthread_t thread )
+{
+    ULONG_PTR start = data ? (ULONG_PTR)data->start : 0;
+    unsigned int i;
+
+    if (thread && data && data->teb && start >= heat_code_lo && start < heat_code_hi)
+    {
+        for (i = 0; i < HEAT_GAME_THREADS; i++)
+        {
+            if (heat_game_threads[i].data) continue;
+            heat_game_threads[i].data = data;
+            heat_game_threads[i].thread = thread;
+            heat_game_threads[i].gen = ++heat_game_gen;
+            heat_game_threads[i].utid = 0;
+            heat_game_threads[i].cpu = 0;
+            heat_game_threads[i].tid = data->tid;
+            heat_game_threads[i].base_prio = 0;
+            heat_game_threads[i].is_main = 0;
+            heat_game_threads[i].has_base_prio = 0;
+            if (i >= heat_game_high) heat_game_high = i + 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock( &heat_game_list_mutex );
+}
+
+void heat_game_prio_thread_gone( struct thread_data *data )
+{
+#ifdef __APPLE__
+    mach_port_t old_port = MACH_PORT_NULL;
+#else
+    unsigned int old_port = 0;
+#endif
+    ULONG_PTR start;
+    unsigned int i;
+
+    if (process_exiting || heat_game_prio_locked || !data || !data->teb) return;
+    start = (ULONG_PTR)data->start;
+    if (start && (start < heat_code_lo || start >= heat_code_hi)) return;
+
+    pthread_mutex_lock( &heat_game_prio_mutex );
+    pthread_mutex_lock( &heat_game_list_mutex );
+    for (i = 0; i < heat_game_high; i++)
+    {
+        if (heat_game_threads[i].data != data) continue;
+        if (heat_game_entry == (int)i) heat_game_prio_clear_target_locked( &old_port );
+        heat_game_threads[i].data = NULL;
+        heat_game_threads[i].thread = (pthread_t)0;
+        break;
+    }
+    pthread_mutex_unlock( &heat_game_list_mutex );
+    pthread_mutex_unlock( &heat_game_prio_mutex );
+#ifdef __APPLE__
+    if (old_port != MACH_PORT_NULL) mach_port_deallocate( mach_task_self(), old_port );
+#endif
+}
+
+static DWORD heat_game_prio_handle_tid( HANDLE handle )
+{
+    THREAD_BASIC_INFORMATION info;
+
+    if (handle == NtCurrentThread()) return get_thread_data()->tid;
+    if (!NtQueryInformationThread( handle, ThreadBasicInformation, &info, sizeof(info), NULL ) &&
+        HandleToULong( info.ClientId.UniqueProcess ) == pid)
+        return HandleToULong( info.ClientId.UniqueThread );
+    return 0;
 }
 
 BOOL heat_game_prio_begin( HANDLE handle, sigset_t *sigset )
 {
-    if (handle == NtCurrentThread() && get_thread_data()->tid != heat_game_tid) return FALSE;
+    DWORD target_tid = heat_game_prio_handle_tid( handle );
+
     server_enter_uninterrupted_section( &heat_game_prio_mutex, sigset );
     heat_game_prio_locked = TRUE;
+    heat_game_prio_target_tid = target_tid;
     return TRUE;
+}
+
+static void heat_game_prio_finish( NTSTATUS status, sigset_t *sigset, HANDLE handle,
+                                   LONG base_priority, BOOL has_base_prio )
+{
+    DWORD target_tid = heat_game_prio_target_tid;
+#ifdef __APPLE__
+    mach_port_t old_port = MACH_PORT_NULL;
+#else
+    unsigned int old_port = 0;
+#endif
+
+    if (!status)
+    {
+        if (has_base_prio && target_tid)
+        {
+            unsigned int i;
+
+            pthread_mutex_lock( &heat_game_list_mutex );
+            for (i = 0; i < heat_game_high; i++)
+            {
+                if (!heat_game_threads[i].data || heat_game_threads[i].tid != target_tid) continue;
+                heat_game_threads[i].base_prio = base_priority;
+                heat_game_threads[i].has_base_prio = 1;
+                break;
+            }
+            pthread_mutex_unlock( &heat_game_list_mutex );
+        }
+        if (heat_game_tid)
+        {
+            if (has_base_prio && base_priority == HEAT_BASE_PRIO_ABOVE_NORMAL && heat_game_tid != heat_main_tid)
+            {
+                BOOL drop = (target_tid != 0 && target_tid == heat_game_tid);
+#ifdef __APPLE__
+                if (!target_tid && handle != NtCurrentThread() && heat_game_port != MACH_PORT_NULL)
+                {
+                    thread_precedence_policy_data_t policy;
+                    mach_msg_type_number_t count = THREAD_PRECEDENCE_POLICY_COUNT;
+                    boolean_t get_default = FALSE;
+
+                    if (thread_policy_get( heat_game_port, THREAD_PRECEDENCE_POLICY,
+                                           (thread_policy_t)&policy, &count, &get_default ) == KERN_SUCCESS &&
+                        (get_default || policy.importance < HEAT_GAME_PRIO_IMPORTANCE))
+                        drop = TRUE;
+                }
+#endif
+                if (drop)
+                {
+                    /* Leave wineserver's ABOVE_NORMAL importance (5) untouched. Only mark the
+                     * entry when target_tid was resolved above, so an inferred drop cannot
+                     * permanently exclude the game thread. */
+                    heat_game_prio_clear_target_locked( &old_port );
+                }
+                else
+                {
+                    heat_game_prio_apply_locked( FALSE );
+                }
+            }
+            else
+            {
+                if (has_base_prio && base_priority >= HEAT_BASE_PRIO_HIGHEST && target_tid == heat_game_tid)
+                {
+                    heat_game_boosted = FALSE;
+                    heat_game_saved_imp = HEAT_GAME_PRIO_IMPORTANCE;
+                }
+                heat_game_prio_apply_locked( FALSE );
+            }
+        }
+    }
+    heat_game_prio_target_tid = 0;
+    heat_game_prio_locked = FALSE;
+    server_leave_uninterrupted_section( &heat_game_prio_mutex, sigset );
+#ifdef __APPLE__
+    if (old_port != MACH_PORT_NULL) mach_port_deallocate( mach_task_self(), old_port );
+#endif
 }
 
 void heat_game_prio_end( NTSTATUS status, sigset_t *sigset )
 {
-    if (!status) heat_game_prio_apply( NULL );
-    heat_game_prio_locked = FALSE;
-    server_leave_uninterrupted_section( &heat_game_prio_mutex, sigset );
+    heat_game_prio_finish( status, sigset, 0, 0, FALSE );
+}
+
+void heat_game_prio_base_end( NTSTATUS status, sigset_t *sigset, HANDLE handle, LONG base_priority )
+{
+    heat_game_prio_finish( status, sigset, handle, base_priority, TRUE );
 }
 
 void heat_game_prio_init_done(void)
@@ -225,7 +510,7 @@ void heat_game_prio_init_done(void)
 
     server_enter_uninterrupted_section( &heat_game_prio_mutex, &sigset );
     heat_game_prio_locked = TRUE;
-    heat_game_prio_record();
+    if (heat_game_tid) heat_game_prio_apply_locked( FALSE );
     heat_game_prio_locked = FALSE;
     server_leave_uninterrupted_section( &heat_game_prio_mutex, &sigset );
 }
@@ -233,8 +518,207 @@ void heat_game_prio_init_done(void)
 void heat_game_prio_abort(void)
 {
     if (!heat_game_prio_locked) return;
+    heat_game_prio_target_tid = 0;
     heat_game_prio_locked = FALSE;
     mutex_unlock( &heat_game_prio_mutex );
+}
+
+static void heat_game_prio_retarget(void)
+{
+#ifdef __APPLE__
+    static struct
+    {
+        int                entry;
+        struct thread_data *data;
+        unsigned long long gen, utid, cpu;
+        DWORD              tid;
+        mach_port_t        port;
+        int                imp;
+        unsigned char      alive, named, imp_ok;
+    } seen[HEAT_GAME_THREADS];
+    mach_port_t old_port = MACH_PORT_NULL;
+    unsigned int n = 0, i;
+    int cur_idx = -1, best_idx = -1, best_other_idx = -1, pick = -1;
+    unsigned long long cur_d = 0, best_d = 0, best_other_d = 0;
+    BOOL cur_seen = FALSE;
+
+    pthread_mutex_lock( &heat_game_list_mutex );
+    for (i = 0; i < heat_game_high; i++)
+    {
+        struct heat_game_thread *e = &heat_game_threads[i];
+        mach_port_t port;
+
+        if (!e->data || !e->thread) continue;
+        if (!e->utid && (pthread_threadid_np( e->thread, &e->utid ) || !e->utid)) continue;
+        port = pthread_mach_thread_np( e->thread );
+        if (port == MACH_PORT_NULL ||
+            mach_port_mod_refs( mach_task_self(), port, MACH_PORT_RIGHT_SEND, 1 ) != KERN_SUCCESS)
+            continue;
+        seen[n].entry = (int)i;
+        seen[n].data = e->data;
+        seen[n].gen = e->gen;
+        seen[n].utid = e->utid;
+        seen[n].tid = e->tid;
+        seen[n].port = port;
+        seen[n].alive = 0;
+        seen[n].named = 0;
+        seen[n].imp = 0;
+        seen[n].imp_ok = 0;
+        n++;
+    }
+    pthread_mutex_unlock( &heat_game_list_mutex );
+
+    /* Query CPU time, pthread name and Mach precedence without holding any mutex. */
+    for (i = 0; i < n; i++)
+    {
+        struct proc_threadinfo pti;
+        thread_precedence_policy_data_t prec;
+        mach_msg_type_number_t pcount = THREAD_PRECEDENCE_POLICY_COUNT;
+        boolean_t get_default = FALSE;
+
+        if (proc_pidinfo( getpid(), PROC_PIDTHREADID64INFO, seen[i].utid, &pti, sizeof(pti) ) != sizeof(pti))
+            continue;
+        seen[i].alive = 1;
+        seen[i].cpu = pti.pth_user_time + pti.pth_system_time;
+        seen[i].named = pti.pth_name[0] != 0;
+        if (thread_policy_get( seen[i].port, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&prec,
+                               &pcount, &get_default ) == KERN_SUCCESS)
+        {
+            seen[i].imp = get_default ? 0 : prec.importance;
+            seen[i].imp_ok = 1;
+        }
+    }
+
+    pthread_mutex_lock( &heat_game_prio_mutex );
+    pthread_mutex_lock( &heat_game_list_mutex );
+    for (i = 0; i < n; i++)
+    {
+        struct heat_game_thread *e = &heat_game_threads[seen[i].entry];
+        unsigned long long d;
+        BOOL is_cur, eligible;
+
+        if (!seen[i].alive || e->data != seen[i].data || e->gen != seen[i].gen) continue;
+        d = seen[i].cpu >= e->cpu ? seen[i].cpu - e->cpu : 0;
+        e->cpu = seen[i].cpu;
+
+        is_cur = (seen[i].entry == heat_game_entry);
+        if (is_cur) cur_seen = TRUE;
+
+        eligible = !seen[i].named;
+        if (eligible && e->has_base_prio && e->base_prio == HEAT_BASE_PRIO_ABOVE_NORMAL && !e->is_main)
+            eligible = FALSE;
+        if (eligible && !is_cur && !e->is_main && seen[i].imp_ok && seen[i].imp > 0)
+            eligible = FALSE;
+
+        if (!eligible) continue;
+        if (is_cur)
+        {
+            cur_idx = (int)i;
+            cur_d = d;
+        }
+        else if (d > 0 && (best_other_idx == -1 || d > best_other_d))
+        {
+            best_other_idx = (int)i;
+            best_other_d = d;
+        }
+        if (d > 0 && (best_idx == -1 || d > best_d))
+        {
+            best_idx = (int)i;
+            best_d = d;
+        }
+    }
+
+    if (heat_game_entry != -1 && cur_idx == -1)
+    {
+        if (cur_seen) heat_game_prio_restore_locked();
+        heat_game_prio_clear_target_locked( &old_port );
+    }
+
+    if (heat_game_entry == -1)
+    {
+        pick = best_idx;
+    }
+    else if (best_other_idx != -1 && best_other_d >= HEAT_GAME_PRIO_SWITCH_NS && best_other_d / 2 > cur_d)
+    {
+        heat_game_prio_restore_locked();
+        heat_game_prio_clear_target_locked( &old_port );
+        pick = best_other_idx;
+    }
+    else if (cur_idx != -1 && seen[cur_idx].imp_ok && seen[cur_idx].imp < HEAT_GAME_PRIO_IMPORTANCE)
+    {
+        heat_game_prio_apply_locked( FALSE );
+    }
+
+    if (pick != -1)
+    {
+        __atomic_store_n( &heat_game_tid, seen[pick].tid, __ATOMIC_RELEASE );
+        heat_game_entry = seen[pick].entry;
+        heat_game_port = seen[pick].port;
+        if (heat_game_prio_apply_locked( TRUE ) == KERN_SUCCESS)
+        {
+            seen[pick].port = MACH_PORT_NULL;  /* transferred to heat_game_port */
+        }
+        else
+        {
+            heat_game_port = MACH_PORT_NULL;
+            __atomic_store_n( &heat_game_tid, 0, __ATOMIC_RELEASE );
+            heat_game_entry = -1;
+            heat_game_boosted = FALSE;
+            heat_game_saved_imp = 0;
+        }
+    }
+    pthread_mutex_unlock( &heat_game_list_mutex );
+    pthread_mutex_unlock( &heat_game_prio_mutex );
+
+    if (old_port != MACH_PORT_NULL) mach_port_deallocate( mach_task_self(), old_port );
+    for (i = 0; i < n; i++)
+        if (seen[i].port != MACH_PORT_NULL) mach_port_deallocate( mach_task_self(), seen[i].port );
+#endif
+}
+
+static void *heat_game_prio_watcher( void *arg )
+{
+    unsigned int ticks = 0;
+
+    while (!process_exiting)
+    {
+        unsigned int ms = !ticks ? 50 :
+                          (ticks < 10 || !__atomic_load_n( &heat_game_tid, __ATOMIC_ACQUIRE )) ? 150 : 500;
+        struct timespec period = { ms / 1000, (ms % 1000) * 1000000 };
+
+        nanosleep( &period, NULL );
+        if (process_exiting) break;
+        heat_game_prio_retarget();
+        ticks++;
+    }
+    return NULL;
+}
+
+static BOOL heat_game_prio_init(void)
+{
+    struct thread_data *data = get_thread_data();
+    sigset_t all, old;
+    pthread_t thread;
+    int ret;
+
+    heat_main_tid = data->tid;
+    heat_game_threads[0].data = data;
+    heat_game_threads[0].thread = pthread_self();
+    heat_game_threads[0].gen = ++heat_game_gen;
+    heat_game_threads[0].utid = 0;
+    heat_game_threads[0].cpu = 0;
+    heat_game_threads[0].tid = data->tid;
+    heat_game_threads[0].base_prio = 0;
+    heat_game_threads[0].is_main = 1;
+    heat_game_threads[0].has_base_prio = 0;
+    heat_game_high = 1;
+
+    /* Not a Wine thread: no signal of Wine's may land on it. */
+    sigfillset( &all );
+    pthread_sigmask( SIG_SETMASK, &all, &old );
+    if (!(ret = pthread_create( &thread, NULL, heat_game_prio_watcher, NULL ))) pthread_detach( thread );
+    pthread_sigmask( SIG_SETMASK, &old, NULL );
+    return !ret;
 }
 
 struct heat_row *heat_rows;
@@ -577,23 +1061,30 @@ static void heat_dump(void)
     static char buf[1 << 20];
     unsigned long long total_c[HC_NB] = {0}, total_t[HT_NB] = {0}, c[HC_NB], t[HT_NB];
     unsigned int i, j, n = __atomic_load_n( &heat_nrows, __ATOMIC_RELAXED );
-    char name[sizeof(heat_rows->name)], game_prio[32] = "";
+    char name[sizeof(heat_rows->name)], game_prio[64] = "";
     int len, fd;
     BOOL ok;
 
     if (n > HEAT_ROWS) n = HEAT_ROWS;
+    if (heat_mode & HEAT_GAME_PRIO)
+    {
+        /* Read before heat_cpu_read() so a freshly promoted tid is already at its new importance
+         * when its row runs thread_policy_get(); a handoff between the two reads can still show
+         * the restored importance for one dump. */
+        DWORD gtid;
+        int imp, err;
+
+        heat_game_prio_read( &gtid, &imp, &err );
+        if (!gtid && !err) snprintf( game_prio, sizeof(game_prio), " game_prio none" );
+        else if (!err) snprintf( game_prio, sizeof(game_prio), " game_prio %d tid %04x", imp, (unsigned int)gtid );
+        else if (gtid) snprintf( game_prio, sizeof(game_prio), " game_prio err=%d tid %04x", err, (unsigned int)gtid );
+        else snprintf( game_prio, sizeof(game_prio), " game_prio err=%d", err );
+    }
     for (i = 0; i < n; i++)
     {
         heat_cpu_read( &heat_rows[i] );  /* jdrly/gw2-on-mac#365 */
         for (j = 0; j < HC_NB; j++) total_c[j] += __atomic_load_n( &heat_rows[i].c[j], __ATOMIC_RELAXED );
         for (j = 0; j < HT_NB; j++) total_t[j] += __atomic_load_n( &heat_rows[i].t[j], __ATOMIC_RELAXED );
-    }
-    if (heat_mode & HEAT_GAME_PRIO)
-    {
-        unsigned long long state = __atomic_load_n( &heat_game_prio_state, __ATOMIC_RELAXED );
-        int err = (int)(state >> 32), imp = (int)(unsigned int)state;
-        if (!err) snprintf( game_prio, sizeof(game_prio), " game_prio %d", imp );
-        else snprintf( game_prio, sizeof(game_prio), " game_prio err=%d", err );
     }
     len = snprintf( buf, sizeof(buf), "heat pid %d exe %s mode%s%s%s%s%s%s%s seconds %.1f threads %u%s\n%s",
                     getpid(), heat_exe,
@@ -896,8 +1387,9 @@ void heat_init(void)
         snprintf( heat_req_path, sizeof(heat_req_path), "%s/heat-requests-%d.log", dir && *dir ? dir : "/tmp", getpid() );
         /* jdrly/gw2-on-mac#111: FEX's own switch, which a rule's env= sets for FEX and this file alike */
         heat_req_fex = (p = getenv( "FEX_PROFILESTATS" )) && !strcmp( p, "1" );
-        heat_code_find();  /* jdrly/gw2-on-mac#365 */
     }
+    /* jdrly/gw2-on-mac#365, #468: executable sections of the main exe, for call sites and game_prio */
+    if (mode & (HEAT_COUNT | HEAT_GAME_PRIO)) heat_code_find();
     if (mode & (HEAT_COUNT | HEAT_PROF))
     {
         mach_timebase_info( &heat_timebase );
@@ -915,17 +1407,8 @@ void heat_init(void)
     }
     /* jdrly/gw2-on-mac#43: the sampler's thread; its handler comes once FEX is loaded and checked */
     if ((mode & HEAT_PROF) && !heat_prof_init( dir && *dir ? dir : "/tmp" )) mode &= ~HEAT_PROF;
-    /* jdrly/gw2-on-mac#453: raise the main thread's Mach precedence above ABOVE_NORMAL */
-    if (mode & HEAT_GAME_PRIO)
-    {
-        struct thread_data *data = get_thread_data();
-
-        heat_game_tid = data->tid;
-#ifdef __APPLE__
-        __atomic_store_n( &heat_game_port, mach_thread_self(), __ATOMIC_RELEASE );
-#endif
-        heat_game_prio_record();
-    }
+    /* jdrly/gw2-on-mac#453, #468: watcher thread that promotes the active game thread */
+    if ((mode & HEAT_GAME_PRIO) && !heat_game_prio_init()) mode &= ~HEAT_GAME_PRIO;
     heat_mode = mode;
     /* the dumper prints the counters, and with the sampler FEX's counters */
     if (mode & (HEAT_COUNT | HEAT_PROF))

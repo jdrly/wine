@@ -1,17 +1,20 @@
-/* gw2 (jdrly/gw2-on-mac#453): WINE_HEAT_GAME_PRIO=1 raises the main thread's Mach
- * THREAD_PRECEDENCE_POLICY importance to 9 (Wine's HIGHEST, above ABOVE_NORMAL's 5) at start and
- * keeps it at least there across in-process ThreadPriority, ThreadBasePriority and
- * ThreadPriorityBoost changes, from the thread itself or through a real handle, while leaving
- * ABOVE_NORMAL workers at 5 and never lowering a thread that asks for something higher. Unset,
- * the main thread stays untouched.
+/* gw2 (jdrly/gw2-on-mac#453, #468): WINE_HEAT_GAME_PRIO=1 finds the active game thread (the
+ * busiest unnamed non-ABOVE_NORMAL thread started in the exe, or the initial thread in a
+ * single-thread program), raises its Mach THREAD_PRECEDENCE_POLICY importance to 9 (Wine's
+ * HIGHEST, above ABOVE_NORMAL's 5) and keeps it at least there across in-process ThreadPriority,
+ * ThreadBasePriority and ThreadPriorityBoost changes, from the thread itself or through a real
+ * handle, while leaving ABOVE_NORMAL workers at 5, named exe threads at 0, restoring the old
+ * target on handoff, and never lowering a thread that asks for something higher. Unset, all
+ * threads stay untouched.
  *
- * GW2_TEST_GAMEPRIO must be set to on, off, count_only, nocount or smoke. With on or off
- * (WINE_HEAT_COUNT=1,prio), WINE_HEAT_LOG must be set to an empty directory containing exactly one
- * heat-<pid>.log, whose per-thread prio field reads Mach THREAD_PRECEDENCE_POLICY importance
- * directly via thread_policy_get() (unaffected by the runner's task priority cap, which clamps
- * proc_pidinfo's pth_priority to 20). With count_only (WINE_HEAT_COUNT=1, WINE_HEAT_GAME_PRIO
- * unset), the test verifies ordinary counting has no game_prio header or prio row fields. With
- * nocount or smoke, the program exercises all priority APIs and exits 0.
+ * GW2_TEST_GAMEPRIO must be set to on, off, gw2_on, gw2_off, count_only, nocount or smoke. With
+ * on, off, gw2_on or gw2_off (WINE_HEAT_COUNT=1,prio), WINE_HEAT_LOG must be set to an empty
+ * directory containing exactly one heat-<pid>.log, whose per-thread prio field reads Mach
+ * THREAD_PRECEDENCE_POLICY importance directly via thread_policy_get() (unaffected by the
+ * runner's task priority cap, which clamps proc_pidinfo's pth_priority to 20). With count_only
+ * (WINE_HEAT_COUNT=1, WINE_HEAT_GAME_PRIO unset), the test verifies ordinary counting has no
+ * game_prio header or prio row fields. With nocount or smoke, the program exercises the priority
+ * APIs and exits 0.
  *
  * Prints "gw2 test gameprio: passed" and exits 0, or names what failed and exits 1. */
 #include <stdio.h>
@@ -105,17 +108,24 @@ static void wait_fresh_dump( const char *dir )
     }
 }
 
-static void check_header( BOOL want_on )
+static void get_header( char *head, size_t size )
 {
-    const char *eol = strchr( log_text, '\n' ), *mode, *sec, *gp;
-    char head[512];
+    const char *eol = strchr( log_text, '\n' );
     size_t len;
 
     if (strncmp( log_text, "heat pid ", 9 ) || !eol) FAIL( "missing heat header line" );
     len = (size_t)(eol - log_text);
-    if (len >= sizeof(head)) len = sizeof(head) - 1;
+    if (len >= size) len = size - 1;
     memcpy( head, log_text, len );
     head[len] = 0;
+}
+
+static void check_header( BOOL want_on, int want_imp, DWORD want_tid )
+{
+    const char *mode, *sec, *gp, *hit;
+    char head[512], want[64];
+
+    get_header( head, sizeof(head) );
     printf( "gw2 test gameprio: %s\n", head );
 
     if (!(mode = strstr( head, " mode " )) || !(sec = strstr( mode, " seconds " )))
@@ -124,7 +134,10 @@ static void check_header( BOOL want_on )
     if (want_on)
     {
         if (!gp || gp >= sec) FAIL( "mode lacks game_prio: %s", head );
-        if (!strstr( sec, " game_prio 9" )) FAIL( "header lacks applied precedence (game_prio 9): %s", head );
+        snprintf( want, sizeof(want), " game_prio %d tid %04lx", want_imp, (unsigned long)want_tid );
+        hit = strstr( sec, want );
+        if (!hit || (hit[strlen( want )] != 0 && hit[strlen( want )] != ' '))
+            FAIL( "header lacks truthful%s: %s", want, head );
     }
     else
     {
@@ -169,7 +182,7 @@ static void check_count_only_log( const char *dir )
     const char *p;
 
     wait_fresh_dump( dir );
-    check_header( FALSE );
+    check_header( FALSE, 0, 0 );
     for (p = strstr( log_text, "\nthread " ); p; p = strstr( p + 1, "\nthread " ))
     {
         const char *row_end = strchr( p + 1, '\n' );
@@ -211,10 +224,313 @@ static DWORD WINAPI worker_proc( void *arg )
     return 0;
 }
 
+/* jdrly/gw2-on-mac#468: GW2-shaped workload: idle main(), ABOVE_NORMAL workers and a named
+ * NORMAL exe thread start first, then an unnamed NORMAL game thread starts after them and does
+ * the main work. */
+#define GW2_WORKERS 2
+
+static volatile unsigned int gw2_sink;
+static volatile LONG gw2_stop_workers, gw2_stop_game;
+static volatile DWORD gw2_worker_tids[GW2_WORKERS], gw2_named_tid, gw2_game_tid;
+static HANDLE gw2_worker_ready[GW2_WORKERS], gw2_named_ready, gw2_game_ready;
+static HANDLE gw2_hold_go, gw2_hold_below_done, gw2_hold_norm_go, gw2_hold_norm_done;
+
+static void burn_ms( DWORD ms )
+{
+    DWORD end = GetTickCount() + ms;
+    unsigned int x = 0x12345678u;
+
+    while ((int)(end - GetTickCount()) > 0)
+    {
+        int i;
+        for (i = 0; i < 10000; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; }
+    }
+    gw2_sink ^= x;
+}
+
+static DWORD WINAPI gw2_worker_proc( void *arg )
+{
+    int idx = (int)(INT_PTR)arg;
+    LARGE_INTEGER q;
+
+    if (!SetThreadPriority( GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL ))
+        WORKER_FAIL( "gw2_worker", "SetThreadPriority(ABOVE_NORMAL) failed (%lu)", GetLastError() );
+    gw2_worker_tids[idx] = GetCurrentThreadId();
+    QueryPerformanceCounter( &q );
+    SetEvent( gw2_worker_ready[idx] );
+
+    while (!InterlockedCompareExchange( &gw2_stop_workers, 0, 0 ))
+    {
+        burn_ms( 5 );
+        Sleep( 10 );
+    }
+    return 0;
+}
+
+static DWORD WINAPI gw2_named_proc( void *arg )
+{
+    HRESULT (WINAPI *pSetThreadDescription)( HANDLE, const WCHAR * );
+    LARGE_INTEGER q;
+
+    pSetThreadDescription = (void *)GetProcAddress( GetModuleHandleW( L"kernel32.dll" ), "SetThreadDescription" );
+    if (!pSetThreadDescription) WORKER_FAIL( "gw2_named", "kernel32.dll has no SetThreadDescription" );
+    if (FAILED( pSetThreadDescription( GetCurrentThread(), L"bgfx - renderer backend thread" ) ))
+        WORKER_FAIL( "gw2_named", "SetThreadDescription failed" );
+    gw2_named_tid = GetCurrentThreadId();
+    QueryPerformanceCounter( &q );
+    SetEvent( gw2_named_ready );
+
+    while (!InterlockedCompareExchange( &gw2_stop_workers, 0, 0 ))
+    {
+        burn_ms( 5 );
+        Sleep( 10 );
+    }
+    return 0;
+}
+
+static DWORD WINAPI gw2_game_proc( void *arg )
+{
+    LARGE_INTEGER q;
+    DWORD abs_prio = 7;
+
+    gw2_game_tid = GetCurrentThreadId();
+    QueryPerformanceCounter( &q );
+    SetEvent( gw2_game_ready );
+
+    while (!InterlockedCompareExchange( &gw2_stop_game, 0, 0 ))
+    {
+        if (WaitForSingleObject( gw2_hold_go, 0 ) == WAIT_OBJECT_0)
+        {
+            ResetEvent( gw2_hold_go );
+            if (!SetThreadPriority( GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL ))
+                WORKER_FAIL( "gw2_game", "SetThreadPriority(BELOW_NORMAL) failed (%lu)", GetLastError() );
+            if (pNtSetInformationThread( GetCurrentThread(), THREAD_PRIORITY_CLASS_INFO, &abs_prio, sizeof(abs_prio) ))
+                WORKER_FAIL( "gw2_game", "NtSetInformationThread(ThreadPriority=7) failed" );
+            SetEvent( gw2_hold_below_done );
+        }
+        if (WaitForSingleObject( gw2_hold_norm_go, 0 ) == WAIT_OBJECT_0)
+        {
+            ResetEvent( gw2_hold_norm_go );
+            if (!SetThreadPriority( GetCurrentThread(), THREAD_PRIORITY_NORMAL ))
+                WORKER_FAIL( "gw2_game", "SetThreadPriority(NORMAL) failed (%lu)", GetLastError() );
+            if (!SetThreadPriorityBoost( GetCurrentThread(), TRUE ))
+                WORKER_FAIL( "gw2_game", "SetThreadPriorityBoost(TRUE) failed (%lu)", GetLastError() );
+            if (!SetThreadPriorityBoost( GetCurrentThread(), FALSE ))
+                WORKER_FAIL( "gw2_game", "SetThreadPriorityBoost(FALSE) failed (%lu)", GetLastError() );
+            SetEvent( gw2_hold_norm_done );
+        }
+        burn_ms( 25 );
+        Sleep( 1 );
+    }
+    return 0;
+}
+
+static void check_gw2_prios( DWORD main_tid, DWORD game_tid, int want_game, BOOL want_on )
+{
+    int mp = row_prio( main_tid );
+    int gp = row_prio( game_tid );
+    int np = row_prio( gw2_named_tid );
+    int w0 = row_prio( gw2_worker_tids[0] );
+    int w1 = row_prio( gw2_worker_tids[1] );
+
+    printf( "gw2 test gameprio: %s: main=%d game=%d named=%d workers=(%d,%d)\n", phase, mp, gp, np, w0, w1 );
+    if (w0 != 5 || w1 != 5) FAIL( "workers prio (%d,%d), expected (5,5)", w0, w1 );
+    if (np != 0) FAIL( "named thread prio %d, expected 0", np );
+    if (mp != 0) FAIL( "idle main prio %d, expected 0 (must not hold boost)", mp );
+    if (gp != want_game) FAIL( "spawned game thread prio %d, expected %d", gp, want_game );
+    check_header( want_on, want_game, game_tid );
+}
+
+static void run_gw2_shape( const char *dir, BOOL want_on )
+{
+    DWORD main_tid = GetCurrentThreadId(), start, code;
+    HANDLE workers[GW2_WORKERS], named_t, game_t, game_handle;
+    LARGE_INTEGER q;
+    int i;
+
+    for (i = 0; i < GW2_WORKERS; i++)
+        if (!(gw2_worker_ready[i] = CreateEventW( NULL, TRUE, FALSE, NULL )))
+            FAIL( "CreateEventW(worker_ready) failed (%lu)", GetLastError() );
+    if (!(gw2_named_ready = CreateEventW( NULL, TRUE, FALSE, NULL )) ||
+        !(gw2_game_ready = CreateEventW( NULL, TRUE, FALSE, NULL )) ||
+        !(gw2_hold_go = CreateEventW( NULL, TRUE, FALSE, NULL )) ||
+        !(gw2_hold_below_done = CreateEventW( NULL, TRUE, FALSE, NULL )) ||
+        !(gw2_hold_norm_go = CreateEventW( NULL, TRUE, FALSE, NULL )) ||
+        !(gw2_hold_norm_done = CreateEventW( NULL, TRUE, FALSE, NULL )))
+        FAIL( "CreateEventW(gw2) failed (%lu)", GetLastError() );
+
+    QueryPerformanceCounter( &q );
+
+    /* Start ABOVE_NORMAL workers and named exe thread FIRST, before the game thread. */
+    phase = "gw2_spawn_workers";
+    for (i = 0; i < GW2_WORKERS; i++)
+    {
+        if (!(workers[i] = CreateThread( NULL, 0, gw2_worker_proc, (void *)(INT_PTR)i, 0, NULL )))
+            FAIL( "CreateThread(gw2_worker %d) failed (%lu)", i, GetLastError() );
+    }
+    if (!(named_t = CreateThread( NULL, 0, gw2_named_proc, NULL, 0, NULL )))
+        FAIL( "CreateThread(gw2_named) failed (%lu)", GetLastError() );
+
+    for (i = 0; i < GW2_WORKERS; i++)
+        if (WaitForSingleObject( gw2_worker_ready[i], 30000 ) != WAIT_OBJECT_0)
+            FAIL( "gw2 worker %d didn't become ready", i );
+    if (WaitForSingleObject( gw2_named_ready, 30000 ) != WAIT_OBJECT_0)
+        FAIL( "gw2 named thread didn't become ready" );
+
+    /* Pause while main() is idle so startup promotion (if any) must hand off cleanly. */
+    Sleep( 300 );
+
+    phase = "gw2_spawn_game";
+    if (!(game_t = CreateThread( NULL, 0, gw2_game_proc, NULL, 0, NULL )))
+        FAIL( "CreateThread(gw2_game) failed (%lu)", GetLastError() );
+    if (!DuplicateHandle( GetCurrentProcess(), game_t, GetCurrentProcess(), &game_handle,
+                          THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, 0 ))
+        FAIL( "DuplicateHandle(gw2_game) failed (%lu)", GetLastError() );
+    if (WaitForSingleObject( gw2_game_ready, 30000 ) != WAIT_OBJECT_0)
+        FAIL( "gw2 game thread didn't become ready" );
+
+    phase = "gw2_promote";
+    if (want_on)
+    {
+        start = GetTickCount();
+        for (;;)
+        {
+            wait_fresh_dump( dir );
+            if (row_prio( gw2_game_tid ) == 9 && row_prio( main_tid ) == 0) break;
+            if (GetTickCount() - start > 15000)
+                FAIL( "spawned game thread %04lx did not take over prio 9 (game=%d main=%d)",
+                      (unsigned long)gw2_game_tid, row_prio( gw2_game_tid ), row_prio( main_tid ) );
+        }
+        wait_fresh_dump( dir );
+        check_gw2_prios( main_tid, gw2_game_tid, 9, TRUE );
+    }
+    else
+    {
+        wait_fresh_dump( dir );
+        check_gw2_prios( main_tid, gw2_game_tid, 0, FALSE );
+    }
+
+    /* Priority changes on the spawned game thread (self + cross-thread handle). */
+    phase = "gw2_hold_below";
+    SetEvent( gw2_hold_go );
+    if (WaitForSingleObject( gw2_hold_below_done, 30000 ) != WAIT_OBJECT_0)
+        FAIL( "gw2 game thread didn't finish below-normal check" );
+    wait_fresh_dump( dir );
+    if (want_on) check_gw2_prios( main_tid, gw2_game_tid, 9, TRUE );
+
+    phase = "gw2_hold_normal";
+    SetEvent( gw2_hold_norm_go );
+    if (WaitForSingleObject( gw2_hold_norm_done, 30000 ) != WAIT_OBJECT_0)
+        FAIL( "gw2 game thread didn't finish normal/boost check" );
+    if (!SetThreadPriority( game_handle, THREAD_PRIORITY_NORMAL ))
+        FAIL( "SetThreadPriority(game_handle, NORMAL) failed (%lu)", GetLastError() );
+    wait_fresh_dump( dir );
+    check_gw2_prios( main_tid, gw2_game_tid, want_on ? 9 : 0, want_on );
+
+    /* Cross-thread ABOVE_NORMAL on the spawned game thread must drop game_prio and leave it at 5,
+     * then returning it to NORMAL must allow clean re-promotion before exit. */
+    if (want_on)
+    {
+        char head[512], dropped_tid[32];
+        const char *sec, *hit;
+
+        phase = "gw2_drop_above_normal";
+        if (!SetThreadPriority( game_handle, THREAD_PRIORITY_ABOVE_NORMAL ))
+            FAIL( "SetThreadPriority(game_handle, ABOVE_NORMAL) failed (%lu)", GetLastError() );
+        wait_fresh_dump( dir );
+        if (row_prio( gw2_game_tid ) != 5)
+            FAIL( "game thread prio %d after ABOVE_NORMAL, expected 5", row_prio( gw2_game_tid ) );
+        if (row_prio( gw2_worker_tids[0] ) != 5 || row_prio( gw2_worker_tids[1] ) != 5)
+            FAIL( "workers prio changed after game ABOVE_NORMAL" );
+        if (row_prio( gw2_named_tid ) != 0)
+            FAIL( "named thread prio changed after game ABOVE_NORMAL" );
+        get_header( head, sizeof(head) );
+        if (!(sec = strstr( head, " seconds " ))) FAIL( "header has no seconds: %s", head );
+        snprintf( dropped_tid, sizeof(dropped_tid), " tid %04lx", (unsigned long)gw2_game_tid );
+        if ((hit = strstr( sec, dropped_tid )) && (hit[strlen( dropped_tid )] == 0 || hit[strlen( dropped_tid )] == ' '))
+            FAIL( "header still claims ABOVE_NORMAL game thread %04lx: %s", (unsigned long)gw2_game_tid, head );
+
+        phase = "gw2_repromote";
+        if (!SetThreadPriority( game_handle, THREAD_PRIORITY_NORMAL ))
+            FAIL( "SetThreadPriority(game_handle, NORMAL) failed (%lu)", GetLastError() );
+        start = GetTickCount();
+        for (;;)
+        {
+            wait_fresh_dump( dir );
+            if (row_prio( gw2_game_tid ) == 9 && row_prio( main_tid ) == 0) break;
+            if (GetTickCount() - start > 15000)
+                FAIL( "game thread %04lx did not re-promote to 9 (game=%d main=%d)",
+                      (unsigned long)gw2_game_tid, row_prio( gw2_game_tid ), row_prio( main_tid ) );
+        }
+        wait_fresh_dump( dir );
+        check_gw2_prios( main_tid, gw2_game_tid, 9, TRUE );
+    }
+
+    /* Clean target exit: header must no longer claim the exited game thread. */
+    phase = "gw2_game_exit";
+    InterlockedExchange( &gw2_stop_game, 1 );
+    if (WaitForSingleObject( game_t, 30000 ) != WAIT_OBJECT_0)
+        FAIL( "gw2 game thread didn't exit" );
+    if (!GetExitCodeThread( game_t, &code ) || code)
+        FAIL( "gw2 game thread exited with %lu", code );
+    wait_fresh_dump( dir );
+    if (want_on)
+    {
+        char head[512], dead_tid[32], main_claim[64];
+        const char *sec, *hit;
+
+        get_header( head, sizeof(head) );
+        printf( "gw2 test gameprio: after exit: %s\n", head );
+        if (!(sec = strstr( head, " seconds " ))) FAIL( "header has no seconds: %s", head );
+        snprintf( dead_tid, sizeof(dead_tid), " tid %04lx", (unsigned long)gw2_game_tid );
+        if ((hit = strstr( sec, dead_tid )) && (hit[strlen( dead_tid )] == 0 || hit[strlen( dead_tid )] == ' '))
+            FAIL( "header still claims exited game thread %04lx: %s", (unsigned long)gw2_game_tid, head );
+        snprintf( main_claim, sizeof(main_claim), " game_prio 9 tid %04lx", (unsigned long)main_tid );
+        if ((hit = strstr( sec, main_claim )) && (hit[strlen( main_claim )] == 0 || hit[strlen( main_claim )] == ' '))
+        {
+            if (row_prio( main_tid ) != 9)
+                FAIL( "header claims main %04lx at 9 but row has %d", (unsigned long)main_tid, row_prio( main_tid ) );
+        }
+        else if (!((hit = strstr( sec, " game_prio none" )) && (hit[15] == 0 || hit[15] == ' ')))
+        {
+            FAIL( "unexpected header after game thread exit: %s", head );
+        }
+        if (row_prio( gw2_worker_tids[0] ) != 5 || row_prio( gw2_worker_tids[1] ) != 5)
+            FAIL( "workers prio changed after game exit" );
+        if (row_prio( gw2_named_tid ) != 0)
+            FAIL( "named thread prio changed after game exit" );
+    }
+
+    phase = "gw2_teardown";
+    InterlockedExchange( &gw2_stop_workers, 1 );
+    for (i = 0; i < GW2_WORKERS; i++)
+    {
+        if (WaitForSingleObject( workers[i], 30000 ) != WAIT_OBJECT_0)
+            FAIL( "gw2 worker %d didn't exit", i );
+        if (!GetExitCodeThread( workers[i], &code ) || code)
+            FAIL( "gw2 worker %d exited with %lu", i, code );
+        CloseHandle( workers[i] );
+        CloseHandle( gw2_worker_ready[i] );
+    }
+    if (WaitForSingleObject( named_t, 30000 ) != WAIT_OBJECT_0)
+        FAIL( "gw2 named thread didn't exit" );
+    if (!GetExitCodeThread( named_t, &code ) || code)
+        FAIL( "gw2 named thread exited with %lu", code );
+    CloseHandle( named_t );
+    CloseHandle( game_handle );
+    CloseHandle( game_t );
+    CloseHandle( gw2_named_ready );
+    CloseHandle( gw2_game_ready );
+    CloseHandle( gw2_hold_go );
+    CloseHandle( gw2_hold_below_done );
+    CloseHandle( gw2_hold_norm_go );
+    CloseHandle( gw2_hold_norm_done );
+}
+
 int main( void )
 {
     char mode_buf[32] = "", dir[MAX_PATH] = "";
-    BOOL check_log = FALSE, check_plain_count = FALSE, want_on = FALSE;
+    BOOL check_log = FALSE, check_plain_count = FALSE, want_on = FALSE, gw2_shape = FALSE;
     DWORD mode_len, main_tid = GetCurrentThreadId(), code, abs_prio;
     HANDLE worker_t;
     LARGE_INTEGER q;
@@ -227,7 +543,7 @@ int main( void )
 
     mode_len = GetEnvironmentVariableA( "GW2_TEST_GAMEPRIO", mode_buf, sizeof(mode_buf) );
     if (!mode_len || mode_len >= sizeof(mode_buf))
-        FAIL( "GW2_TEST_GAMEPRIO must be set to on, off, count_only, nocount or smoke" );
+        FAIL( "GW2_TEST_GAMEPRIO must be set to on, off, gw2_on, gw2_off, count_only, nocount or smoke" );
     if (!strcmp( mode_buf, "on" ))
     {
         check_log = TRUE;
@@ -243,6 +559,24 @@ int main( void )
         if (GetEnvironmentVariableA( "WINE_HEAT_GAME_PRIO", NULL, 0 ) != 0 ||
             !env_is( "WINE_HEAT_COUNT", "1,prio" ) || !env_is( "WINE_HEAT_EXE", "gameprio.exe" ))
             FAIL( "GW2_TEST_GAMEPRIO=off requires WINE_HEAT_GAME_PRIO unset, WINE_HEAT_COUNT=1,prio, WINE_HEAT_EXE=gameprio.exe" );
+    }
+    else if (!strcmp( mode_buf, "gw2_on" ))
+    {
+        check_log = TRUE;
+        want_on = TRUE;
+        gw2_shape = TRUE;
+        if (!env_is( "WINE_HEAT_GAME_PRIO", "1" ) || !env_is( "WINE_HEAT_COUNT", "1,prio" ) ||
+            !env_is( "WINE_HEAT_EXE", "gameprio.exe" ))
+            FAIL( "GW2_TEST_GAMEPRIO=gw2_on requires WINE_HEAT_GAME_PRIO=1, WINE_HEAT_COUNT=1,prio, WINE_HEAT_EXE=gameprio.exe" );
+    }
+    else if (!strcmp( mode_buf, "gw2_off" ))
+    {
+        check_log = TRUE;
+        want_on = FALSE;
+        gw2_shape = TRUE;
+        if (GetEnvironmentVariableA( "WINE_HEAT_GAME_PRIO", NULL, 0 ) != 0 ||
+            !env_is( "WINE_HEAT_COUNT", "1,prio" ) || !env_is( "WINE_HEAT_EXE", "gameprio.exe" ))
+            FAIL( "GW2_TEST_GAMEPRIO=gw2_off requires WINE_HEAT_GAME_PRIO unset, WINE_HEAT_COUNT=1,prio, WINE_HEAT_EXE=gameprio.exe" );
     }
     else if (!strcmp( mode_buf, "count_only" ))
     {
@@ -264,6 +598,13 @@ int main( void )
 
     if ((check_log || check_plain_count) && !GetEnvironmentVariableA( "WINE_HEAT_LOG", dir, sizeof(dir) ))
         FAIL( "WINE_HEAT_LOG isn't set" );
+
+    if (gw2_shape)
+    {
+        run_gw2_shape( dir, want_on );
+        printf( "gw2 test gameprio: passed\n" );
+        return 0;
+    }
 
     if (!(worker_ready = CreateEventW( NULL, TRUE, FALSE, NULL )) ||
         !(cross_go = CreateEventW( NULL, TRUE, FALSE, NULL )) ||
@@ -292,8 +633,20 @@ int main( void )
     phase = "startup";
     if (check_log)
     {
+        if (want_on)
+        {
+            DWORD start = GetTickCount();
+            for (;;)
+            {
+                wait_fresh_dump( dir );
+                if (row_prio( main_tid ) == 9) break;
+                if (GetTickCount() - start > 10000)
+                    FAIL( "main thread %04lx did not reach prio 9 at startup (got %d)",
+                          (unsigned long)main_tid, row_prio( main_tid ) );
+            }
+        }
         check_prios( dir, main_tid, worker_tid, want_on ? 9 : 0, 5, want_on );
-        check_header( want_on );
+        check_header( want_on, 9, main_tid );
     }
     else if (check_plain_count)
     {
@@ -332,7 +685,11 @@ int main( void )
         FAIL( "SetThreadPriority(HIGHEST) failed (%lu)", GetLastError() );
     if (GetThreadPriority( GetCurrentThread() ) != THREAD_PRIORITY_HIGHEST)
         FAIL( "GetThreadPriority != HIGHEST (%d)", GetThreadPriority( GetCurrentThread() ) );
-    if (check_log) check_prios( dir, main_tid, worker_tid, 14, 5, TRUE );
+    if (check_log)
+    {
+        check_prios( dir, main_tid, worker_tid, 14, 5, TRUE );
+        if (want_on) check_header( TRUE, 14, main_tid );
+    }
 
     /* 5. ThreadBasePriority: BELOW_NORMAL (first thread + boost -> 0) */
     phase = "set_below_normal";
@@ -340,7 +697,11 @@ int main( void )
         FAIL( "SetThreadPriority(BELOW_NORMAL) failed (%lu)", GetLastError() );
     if (GetThreadPriority( GetCurrentThread() ) != THREAD_PRIORITY_BELOW_NORMAL)
         FAIL( "GetThreadPriority != BELOW_NORMAL (%d)", GetThreadPriority( GetCurrentThread() ) );
-    if (check_log) check_prios( dir, main_tid, worker_tid, want_on ? 9 : 0, 5, want_on );
+    if (check_log)
+    {
+        check_prios( dir, main_tid, worker_tid, want_on ? 9 : 0, 5, want_on );
+        if (want_on) check_header( TRUE, 9, main_tid );
+    }
 
     /* 6. ThreadPriorityBoost: disable boost at NORMAL (wineserver -> 0) */
     phase = "disable_boost";
