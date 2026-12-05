@@ -401,7 +401,7 @@ static unsigned long long fault_and_read_nzcv( const volatile unsigned int *bad_
         "mrs %0, nzcv\n\t"
         : "=&r"(out_nzcv)
         : "r"(init_nzcv), "r"(bad_ptr)
-        : "x11", "cc", "memory"
+        : "x11", "x16", "cc", "memory"
     );
     return out_nzcv;
 }
