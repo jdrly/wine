@@ -329,7 +329,7 @@ static void save_context( CONTEXT *context, const ucontext_t *sigcontext )
     context->Lr   = LR_sig(sigcontext);     /* Link register */
     context->Sp   = SP_sig(sigcontext);     /* Stack pointer */
     context->Pc   = PC_sig(sigcontext);     /* Program Counter */
-    context->Cpsr = PSTATE_sig(sigcontext) & cpsr_user_mask; /* Current State Register */
+    context->Cpsr = PSTATE_sig(sigcontext) & heat_cpsr_user_mask( cpsr_user_mask ); /* jdrly/gw2-on-mac#463 */
     for (i = 0; i <= 28; i++) context->X[i] = REGn_sig( i, sigcontext );
     if (save_fpu( context->V, &context->Fpcr, &context->Fpsr, sigcontext ))
         context->ContextFlags |= CONTEXT_FLOATING_POINT;
@@ -343,6 +343,7 @@ static void save_context( CONTEXT *context, const ucontext_t *sigcontext )
  */
 static void restore_context( struct thread_data *data, const CONTEXT *context, ucontext_t *sigcontext )
 {
+    ULONG host_mask = heat_cpsr_host_mask( cpsr_host_mask ); /* jdrly/gw2-on-mac#463 */
     DWORD i;
 
     if (is_emulated_code( context->Pc ))
@@ -363,7 +364,7 @@ static void restore_context( struct thread_data *data, const CONTEXT *context, u
 
     FP_sig(sigcontext)     = context->Fp;   /* Frame pointer */
     LR_sig(sigcontext)     = context->Lr;   /* Link register */
-    PSTATE_sig(sigcontext) = (PSTATE_sig(sigcontext) & cpsr_host_mask) | (context->Cpsr & ~cpsr_host_mask);
+    PSTATE_sig(sigcontext) = (PSTATE_sig(sigcontext) & host_mask) | (context->Cpsr & ~host_mask);
     for (i = 0; i <= 28; i++) REGn_sig( i, sigcontext ) = context->X[i];
     restore_fpu( context, sigcontext );
 }
@@ -449,7 +450,7 @@ NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
         frame->lr    = context->Lr;
         frame->sp    = context->Sp;
         frame->pc    = context->Pc;
-        frame->cpsr  = context->Cpsr & cpsr_user_mask;
+        frame->cpsr  = context->Cpsr & heat_cpsr_user_mask( cpsr_user_mask ); /* jdrly/gw2-on-mac#463 */
         if (is_emulated_code( frame->pc )) flags |= RESTORE_FLAGS_EMULATION;
         else frame->restore_flags &= ~RESTORE_FLAGS_EMULATION;
     }
@@ -1484,7 +1485,7 @@ static void save_syscall_entry_frame( ucontext_t *sigcontext )
     frame->lr = REGn_sig( 9, sigcontext );
     frame->sp = SP_sig(sigcontext);
     frame->pc = LR_sig(sigcontext);
-    frame->cpsr = PSTATE_sig(sigcontext) & cpsr_user_mask;
+    frame->cpsr = PSTATE_sig(sigcontext) & heat_cpsr_user_mask( cpsr_user_mask ); /* jdrly/gw2-on-mac#463 */
     frame->restore_flags = 0;
     frame->syscall_id = REGn_sig( 8, sigcontext );
     save_fpu( frame->v, &frame->fpcr, &frame->fpsr, sigcontext );
@@ -1601,7 +1602,7 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     }
     FP_sig(sigcontext)     = frame->fp;
     LR_sig(sigcontext)     = frame->lr;
-    PSTATE_sig(sigcontext) = (PSTATE_sig(sigcontext) & cpsr_host_mask) | frame->cpsr;
+    PSTATE_sig(sigcontext) = (PSTATE_sig(sigcontext) & heat_cpsr_host_mask( cpsr_host_mask )) | frame->cpsr; /* jdrly/gw2-on-mac#463 */
     for (i = 0; i <= 28; i++) REGn_sig( i, sigcontext ) = frame->x[i];
 
 #ifdef linux

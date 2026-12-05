@@ -40,6 +40,10 @@
  *                         (Wine's HIGHEST, above ABOVE_NORMAL's 5) at init and keep it at least
  *                         there across priority changes, leaving workers untouched
  *                         (jdrly/gw2-on-mac#453).
+ *   WINE_HEAT_APFLG=1     add Apple hardware AF (NZCV bit 27, 0x08000000) to the ARM64 user
+ *                         CPSR mask alongside PF (bit 26) and clear it from the host mask so
+ *                         signals, exceptions and thread contexts save and restore bit 27 from
+ *                         user state (jdrly/gw2-on-mac#463).
  *
  * See jdrly/gw2-on-mac#40 and, for 0.1.x's version of the same switches, gw2-on-mac's
  * docs/research/heat-locks-2026-10-29.md. This file has the switches, heat_init(), the counters
@@ -591,13 +595,14 @@ static void heat_dump(void)
         if (!err) snprintf( game_prio, sizeof(game_prio), " game_prio %d", imp );
         else snprintf( game_prio, sizeof(game_prio), " game_prio err=%d", err );
     }
-    len = snprintf( buf, sizeof(buf), "heat pid %d exe %s mode%s%s%s%s%s%s seconds %.1f threads %u%s\n%s",
+    len = snprintf( buf, sizeof(buf), "heat pid %d exe %s mode%s%s%s%s%s%s%s seconds %.1f threads %u%s\n%s",
                     getpid(), heat_exe,
                     heat_mode & HEAT_COUNT_PRIO ? " count,prio" : heat_mode & HEAT_COUNT ? " count" : "",
                     heat_mode & HEAT_WAKE_ONE ? " one" : "", heat_mode & HEAT_WAKE_SKIP ? " skip" : "",
                     heat_mode & HEAT_EVPOOL_MASK ? " evpool,mask" : heat_mode & HEAT_EVPOOL ? " evpool" : "",
                     heat_mode & HEAT_PROF ? " prof" : "",
                     heat_mode & HEAT_GAME_PRIO ? " game_prio" : "",
+                    heat_mode & HEAT_APFLG ? " apflg" : "",
                     (heat_now() - heat_started) / 1e9, n, game_prio, heat_spin_line );
     /* jdrly/gw2-on-mac#43: FEX's counters of the game thread, when FEX keeps them */
     if (heat_mode & HEAT_PROF) len += heat_prof_fex_stats( buf + len, sizeof(buf) - len );
@@ -865,6 +870,8 @@ void heat_init(void)
     if ((p = getenv( "WINE_HEAT_PROF" )) && !strcmp( p, "1" )) mode |= HEAT_PROF;
     /* jdrly/gw2-on-mac#453 */
     if ((p = getenv( "WINE_HEAT_GAME_PRIO" )) && !strcmp( p, "1" )) mode |= HEAT_GAME_PRIO;
+    /* jdrly/gw2-on-mac#463 */
+    if ((p = getenv( "WINE_HEAT_APFLG" )) && !strcmp( p, "1" )) mode |= HEAT_APFLG;
     if (!mode) return;
     if (!exe || !*exe) exe = "Gw2-64.exe";
     if (!peb || !peb->ProcessParameters || !heat_is_exe( exe )) return;

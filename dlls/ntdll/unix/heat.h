@@ -37,6 +37,7 @@ enum heat_mode_bit
     HEAT_BIT_PROF,         /* 0x400  WINE_HEAT_PROF=1, jdrly/gw2-on-mac#43 */
     HEAT_BIT_GAME_PRIO,    /* 0x800  WINE_HEAT_GAME_PRIO=1, jdrly/gw2-on-mac#453 */
     HEAT_BIT_COUNT_PRIO,   /* 0x1000 WINE_HEAT_COUNT=1,prio, jdrly/gw2-on-mac#453 */
+    HEAT_BIT_APFLG,        /* 0x2000 WINE_HEAT_APFLG=1, jdrly/gw2-on-mac#463 */
     HEAT_BITS
 };
 C_ASSERT( HEAT_BITS <= 32 );  /* heat_mode is an unsigned int */
@@ -61,6 +62,10 @@ C_ASSERT( HEAT_BITS <= 32 );  /* heat_mode is an unsigned int */
 /* jdrly/gw2-on-mac#453 */
 #define HEAT_GAME_PRIO  (1u << HEAT_BIT_GAME_PRIO)
 #define HEAT_COUNT_PRIO (1u << HEAT_BIT_COUNT_PRIO)
+
+/* jdrly/gw2-on-mac#463 */
+#define HEAT_APFLG      (1u << HEAT_BIT_APFLG)
+#define HEAT_CPSR_APFLG 0x08000000u  /* Apple hardware x86 AF, NZCV bit 27 */
 
 /* The counters and the timers, each as one list: C(<enum name without its prefix>, <the name in
  * the log>). The enum and the names (heat_private.h) both come from it, so they can't fall out of
@@ -319,6 +324,17 @@ static inline void heat_thread_priority_init_done(void)
 static inline void heat_thread_priority_abort(void)
 {
     if (heat_mode & HEAT_GAME_PRIO) heat_game_prio_abort();
+}
+
+/* jdrly/gw2-on-mac#463: preserve Apple hardware AF (NZCV bit 27) in saved ARM64 flags */
+static inline ULONG heat_cpsr_user_mask( ULONG mask )
+{
+    return (heat_mode & HEAT_APFLG) ? (mask | HEAT_CPSR_APFLG) : mask;
+}
+
+static inline ULONG heat_cpsr_host_mask( ULONG host_mask )
+{
+    return (heat_mode & HEAT_APFLG) ? (host_mask & ~HEAT_CPSR_APFLG) : host_mask;
 }
 
 /* NtWaitForAlertByThreadId, before its first sleep: TRUE when an alert came during the spin and
