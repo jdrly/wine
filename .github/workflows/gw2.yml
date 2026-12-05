@@ -693,7 +693,7 @@ jobs:
               # in block 6)
               names=$(changed "$FORK" . ':(exclude)*.md' ':(exclude)dlls/winemac.drv' ':(exclude)dlls/win32u' \
                 ':(exclude,glob)tests/gw2/*.c' ':(exclude)tests/gw2/native' ':(exclude)tests/gw2/addon')
-              theirs=$(changed "$FORK" tests/gw2/spin.c tests/gw2/prof.c tests/gw2/requests.c tests/gw2/timers.c tests/gw2/gameprio.c)
+              theirs=$(changed "$FORK" tests/gw2/spin.c tests/gw2/prof.c tests/gw2/requests.c tests/gw2/timers.c tests/gw2/gameprio.c tests/gw2/native/compat_trap.c)
               if [[ -n $names || -n $theirs ]]; then
                 flag HEAT 1 "changed: ${names:-$theirs}"
               else

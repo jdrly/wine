@@ -134,7 +134,7 @@ quiet() {
   [[ $wine == "$engine" ]] && programs=(${programs:#*/(${(~j:|:)engine_bugs}).exe})
   mkdir -p "$log"
   env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO -u WINE_HEAT_APFLG -u WINE_HEAT_EXE -u WINE_HEAT_LOG -u WINE_HEAT_DUMP_MS "$@" \
-    GW2_TEST_GAMEPRIO=smoke GW2_TEST_APFLG=off GW2_TEST_PRODUCER_SECONDS=20 GW2_TEST_WAIT_ALLS=20000 GW2_TEST_SECONDS=300 \
+    GW2_TEST_GAMEPRIO=smoke GW2_TEST_APFLG=off GW2_TEST_COMPAT_TRAP=$compat_trap GW2_TEST_PRODUCER_SECONDS=20 GW2_TEST_WAIT_ALLS=20000 GW2_TEST_SECONDS=300 \
     "$run" "$wine" "$work/prefix-$name" $programs
   left=("$log"/*(N) /tmp/heat-*(N))
   if (( ${#left} )); then
@@ -143,6 +143,15 @@ quiet() {
   fi
   print "ok    no counters file"
 }
+
+# jdrly/gw2-on-mac#463: Mach trap number for thread_set_x86_64_compat(), needed by apflg.exe
+# in blocks 2 and 6 so Apple hardware AF/PF (NZCV bits 27 and 26) are live on the runner.
+compat_trap=
+if want 2 || want 6; then
+  clang -O2 -Wall -Werror -o "$work/compat_trap" "${0:A:h}/native/compat_trap.c"
+  compat_trap=$("$work/compat_trap")
+  print "apflg compat trap: $compat_trap"
+fi
 
 # blocks 1 to 6, my ntdll.so
 if want 1; then
@@ -463,22 +472,22 @@ apflg() {
     case $mode in
       on)
         env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO \
-          GW2_TEST_APFLG=on WINE_HEAT_EXE=apflg.exe WINE_HEAT_APFLG=1 WINE_HEAT_LOG=$log \
+          GW2_TEST_APFLG=on GW2_TEST_COMPAT_TRAP=$compat_trap WINE_HEAT_EXE=apflg.exe WINE_HEAT_APFLG=1 WINE_HEAT_LOG=$log \
           GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-apflg-$mode" "$exes/apflg.exe"
         ;;
       off)
         env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO -u WINE_HEAT_APFLG \
-          GW2_TEST_APFLG=off WINE_HEAT_EXE=apflg.exe WINE_HEAT_LOG=$log \
+          GW2_TEST_APFLG=off GW2_TEST_COMPAT_TRAP=$compat_trap WINE_HEAT_EXE=apflg.exe WINE_HEAT_LOG=$log \
           GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-apflg-$mode" "$exes/apflg.exe"
         ;;
       invalid)
         env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO \
-          GW2_TEST_APFLG=off WINE_HEAT_EXE=apflg.exe WINE_HEAT_APFLG=2 WINE_HEAT_LOG=$log \
+          GW2_TEST_APFLG=off GW2_TEST_COMPAT_TRAP=$compat_trap WINE_HEAT_EXE=apflg.exe WINE_HEAT_APFLG=2 WINE_HEAT_LOG=$log \
           GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-apflg-$mode" "$exes/apflg.exe"
         ;;
       other)
         env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO \
-          GW2_TEST_APFLG=off WINE_HEAT_EXE=other.exe WINE_HEAT_APFLG=1 WINE_HEAT_LOG=$log \
+          GW2_TEST_APFLG=off GW2_TEST_COMPAT_TRAP=$compat_trap WINE_HEAT_EXE=other.exe WINE_HEAT_APFLG=1 WINE_HEAT_LOG=$log \
           GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-apflg-$mode" "$exes/apflg.exe"
         ;;
     esac

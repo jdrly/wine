@@ -40,9 +40,10 @@
  *                         (Wine's HIGHEST, above ABOVE_NORMAL's 5) at init and keep it at least
  *                         there across priority changes, leaving workers untouched
  *                         (jdrly/gw2-on-mac#453).
- *   WINE_HEAT_APFLG=1     keep Apple hardware AF (NZCV bit 27, 0x08000000) alongside PF (bit 26)
- *                         in the ARM64 user and host CPSR masks across signals, exceptions and
- *                         thread contexts (jdrly/gw2-on-mac#463).
+ *   WINE_HEAT_APFLG=1     add Apple hardware AF (NZCV bit 27, 0x08000000) to the ARM64 user
+ *                         CPSR mask alongside PF (bit 26) and clear it from the host mask so
+ *                         signals, exceptions and thread contexts save and restore bit 27 from
+ *                         user state (jdrly/gw2-on-mac#463).
  *
  * See jdrly/gw2-on-mac#40 and, for 0.1.x's version of the same switches, gw2-on-mac's
  * docs/research/heat-locks-2026-10-29.md. This file has the switches, heat_init(), the counters
