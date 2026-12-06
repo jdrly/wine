@@ -36,16 +36,26 @@ Both are fixes to Wine's own code, so they have no switch (ADR 0006).
 
 ## Consequences
 
-- The calls with the signals blocked: the five `dlopen`s of `load_unixlib_by_name` (loader.c), the
-  two `dlsym`s of `get_unixlib_funcs`, `load_builtin_unixlib`'s `dlopen` and its `dlclose` of a
-  handle it lost, and the `dlclose`s of `MemoryWineLoadUnixLibByName`'s failure path and of
-  `MemoryWineUnloadUnixLib` (virtual.c).
+- The calls with the signals blocked: `load_unixlib_by_name` (loader.c) across its allocations, path
+  lookup and `dlopen`s, the two `dlsym`s of `get_unixlib_funcs`, `load_builtin_unixlib`'s `dlopen`,
+  fresh-load `dlsym`, `dlclose` of a lost handle and `free(path)`, `free_builtin_module`'s
+  `dlclose`s and `free`s once `unmap_view_of_section` drops `virtual_mutex`, and the `dlclose`s of
+  `MemoryWineLoadUnixLibByName`'s failure path and of `MemoryWineUnloadUnixLib` (virtual.c).
+- Follow-up (#367): `dlsuspend` still hung about 1 run in 35 under my `ntdll.so` (runs 45808238708
+  and 46439431081). In `dlsuspend.c`, L's only lock outside `server_block_set` was `malloc` and
+  `free` in `load_unixlib_by_name`, while B allocated and freed under `virtual_mutex` and ran
+  `release_builtin_module`'s `dlclose` under `virtual_mutex`. Blocking `server_block_set` across
+  `load_unixlib_by_name` (`heat_dl_enter`/`heat_dl_leave`) closes the malloc-lock suspend window,
+  moving `release_builtin_module`'s `dlclose` and `free` into `free_builtin_module` outside
+  `virtual_mutex` and moving `load_builtin_unixlib`'s fresh-load `dlsym` outside `virtual_mutex`
+  closes the remaining `virtual_mutex` to dyld lock holds, and `tests/gw2/run.zsh` now runs
+  `sample <pid> 2` before killing any timed-out process on the runner. `dlsuspend.c` adds a second
+  phase that passes a non-ASCII name to `MemoryWineLoadUnixLibByName`, hitting `load_unixlib_by_name`'s
+  `malloc` and `free` without `dlopen`.
 - Not changed: `dlopen_dll` (for `.so` builtins, which my engine doesn't ship),
-  `load_compatdb` and msync's `dlopen(NULL)`, which run at process start, and
-  `release_builtin_module`, whose `dlclose` runs under `virtual_mutex` with the signals already
-  blocked. That last one still waits for dyld's lock with `virtual_mutex` held. It can only hang
-  when some other thread is suspended inside dyld's lock, which these changes rule out for
-  ntdll's own calls but not for a unix lib's or the Mac driver's own `dlopen`.
+  `load_compatdb` and msync's `dlopen(NULL)`, which run at process start, and the already-cached
+  handle branch of `load_builtin_unixlib`. A unix lib's or the Mac driver's own `dlopen` still
+  runs outside these wrappers.
 - A thread's unix lib constructors now run with the server's signals blocked when the lib loads by
   name, as they already did when `load_builtin_unixlib` loaded it under the mutex. A suspend
   waits until `dlopen` returns.
