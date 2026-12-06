@@ -90,7 +90,7 @@
 #include "wine/list.h"
 #include "wine/rbtree.h"
 #include "unix_private.h"
-#include "heatdl.h"  /* jdrly/gw2-on-mac#304: the unix libs' dlopen, dlsym and dlclose */
+#include "heatdl.h"  /* jdrly/gw2-on-mac#304, #367: the unix libs' dlopen, dlsym, dlclose and frees */
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(virtual);
@@ -727,17 +727,29 @@ static struct builtin_module *get_builtin_module( void *module )
 /***********************************************************************
  *           release_builtin_module
  */
-static void release_builtin_module( void *module )
+static struct builtin_module *release_builtin_module( void *module )
 {
     struct builtin_module *builtin = get_builtin_module( module );
 
-    if (!builtin) return;
-    if (--builtin->refcount) return;
+    if (!builtin) return NULL;
+    if (--builtin->refcount) return NULL;
     list_remove( &builtin->entry );
+    /* jdrly/gw2-on-mac#367: dlclose and free run in free_builtin_module() once virtual_mutex is dropped */
+    return builtin;
+}
+
+/* jdrly/gw2-on-mac#367: run dlclose and free outside virtual_mutex with the server's signals blocked */
+static void free_builtin_module( struct builtin_module *builtin )
+{
+    sigset_t sigset;
+
+    if (!builtin) return;
+    heat_dl_enter( &sigset );
     if (builtin->handle) dlclose( builtin->handle );
     if (builtin->unix_handle) dlclose( builtin->unix_handle );
     free( builtin->unix_path );
     free( builtin );
+    heat_dl_leave( &sigset );
 }
 
 
@@ -784,11 +796,12 @@ static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs
     char *path = NULL;
     void *handle = NULL;
 
-    /* jdrly/gw2-on-mac#304: no virtual_mutex across dlopen. A thread suspended in dyld's lock
-     * would hold up this one, and with it every thread that wants virtual_mutex, the one that
-     * would resume it among them. After the dlopen only a module with the same unix lib counts,
-     * since another can be mapped at this address meanwhile. If another thread stored a handle
-     * for it, that one stays and this one is closed. */
+    /* jdrly/gw2-on-mac#304, #367: no virtual_mutex across dlopen or the fresh-load dlsym. A thread
+     * suspended in dyld's lock would hold up this one, and with it every thread that wants
+     * virtual_mutex, the one that would resume it among them. After the dlopen only a module with
+     * the same unix lib counts, since another can be mapped at this address meanwhile. If another
+     * thread stored a handle for it, that one stays and this one is closed, with signals blocked
+     * around the cleanup dlclose and free. */
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     if ((builtin = get_builtin_module( module )))
     {
@@ -799,7 +812,13 @@ static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs
 
     if (path)
     {
-        if (!(handle = heat_dlopen( path, RTLD_NOW )))
+        const void *loaded_funcs = NULL;
+        NTSTATUS (*loaded_entry)(void) = NULL;
+        NTSTATUS loaded_status = STATUS_DLL_NOT_FOUND;
+
+        if ((handle = heat_dlopen( path, RTLD_NOW )))
+            loaded_status = get_unixlib_funcs( handle, wow, &loaded_funcs, &loaded_entry );
+        else
             WARN_(module)( "failed to load %s: %s\n", debugstr_a(path), dlerror() );
 
         server_enter_uninterrupted_section( &virtual_mutex, &sigset );
@@ -809,12 +828,26 @@ static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs
             {
                 builtin->unix_handle = handle;
                 handle = NULL;
+                *funcs = loaded_funcs;
+                entry = loaded_entry;
+                status = loaded_status;
             }
-            if (builtin->unix_handle) status = get_unixlib_funcs( builtin->unix_handle, wow, funcs, &entry );
+            else if (builtin->unix_handle)
+            {
+                if (handle == builtin->unix_handle)
+                {
+                    *funcs = loaded_funcs;
+                    entry = loaded_entry;
+                    status = loaded_status;
+                }
+                else status = get_unixlib_funcs( builtin->unix_handle, wow, funcs, &entry );
+            }
         }
         server_leave_uninterrupted_section( &virtual_mutex, &sigset );
-        if (handle) heat_dlclose( handle );
+        heat_dl_enter( &sigset );
+        if (handle) dlclose( handle );
         free( path );
+        heat_dl_leave( &sigset );
     }
     if (!status && entry) status = entry();
     return status;
@@ -6488,6 +6521,7 @@ NTSTATUS WINAPI NtMapViewOfSectionEx( HANDLE handle, HANDLE process, PVOID *addr
 static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
 {
     struct file_view *view;
+    struct builtin_module *released = NULL;  /* jdrly/gw2-on-mac#367 */
     unsigned int status = STATUS_NOT_MAPPED_VIEW;
     sigset_t sigset;
 
@@ -6535,13 +6569,14 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
     SERVER_END_REQ;
     if (!status)
     {
-        if (view->protect & SEC_IMAGE) release_builtin_module( view->base );
+        if (view->protect & SEC_IMAGE) released = release_builtin_module( view->base );
         if (flags & MEM_PRESERVE_PLACEHOLDER) free_pages_preserve_placeholder( view, view->base, view->size );
         else delete_view( view );
     }
     else FIXME( "failed to unmap %p %x\n", view->base, status );
 done:
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    free_builtin_module( released );
     return status;
 }
 

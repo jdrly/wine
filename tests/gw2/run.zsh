@@ -15,8 +15,11 @@
 # and the wineserver ends those. The variable alone doesn't do: Wine rewrites what ps reads, and
 # on GitHub's runner ps -E showed it for none of Wine's processes (jdrly/FEX run 43297396698).
 # The groups also keep the runs matrix.zsh starts side by side under one engine apart. Ends what
-# is left by pid. Prints one line per program, with the seconds it took on a line of its own, and
-# the log of each that failed; exits 1 if any did.
+# is left by pid. On the runner, when a command whose failure isn't expected hits the time limit,
+# each live process in its group (and any with the mark on macOS) is sampled for 2 s before it is
+# killed, and the sample is printed after its log (jdrly/gw2-on-mac#367). Prints one line per
+# program, with the seconds it took on a line of its own, and the log of each that failed; exits 1
+# if any did.
 # $GW2_TEST_EXPECT_FAIL marks the failures the caller expects (jdrly/gw2-on-mac#324): "programs"
 # for the programs' runs, "processes" for the check for processes left behind, or both. Such a
 # failure prints "expected" where it would print "FAIL", and still counts: the exit status is the
@@ -43,13 +46,122 @@ mark=GW2_TEST_RUN=$$-${wine//[^A-Za-z0-9]/_}
 # the process groups run_limited started, one per command (zsh's $groups is taken)
 pgids=()
 
-# run_limited <seconds> <log> <command>...: Mach9's, with perl's alarm since macOS has no timeout,
-# and the command in a process group of its own, whose id is its pid
+# run_limited <seconds> <log> <sample> <command>...: Mach9's, with perl since macOS has no timeout,
+# and the command in a process group of its own, whose id is its pid. On the runner, when <sample>
+# is 1 and the limit expires before the command exits, sample each live process in its group (and
+# any with $mark on macOS) for 2 s into <log>.sample before ending the command (jdrly/gw2-on-mac#367).
 run_limited() {
-  local secs=$1 log=$2 rc=0
-  shift 2
-  perl -e 'setpgrp or die "setpgrp: $!\n"; alarm shift; exec @ARGV or die "exec: $!\n"' \
-    "$secs" env "$mark" "$@" >"$log" 2>&1 &
+  local secs=$1 log=$2 want_sample=$3 rc=0 sample_log=${2}.sample
+  shift 3
+  rm -f "$sample_log"
+  perl -MFcntl=:DEFAULT -MPOSIX=:sys_wait_h -MTime::HiRes -e '
+    my ($secs, $sample_log, $want_sample, $mark, @cmd) = @ARGV;
+    my $now = sub {
+      my $t = eval { Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) };
+      defined $t ? $t : Time::HiRes::time();
+    };
+    setpgrp(0, 0) or die "setpgrp: $!\n";
+    pipe(my $pr, my $pw) or die "pipe: $!\n";
+    for my $fh ($pr, $pw) {
+      my $fl = fcntl($fh, F_GETFL, 0);
+      fcntl($fh, F_SETFL, $fl | O_NONBLOCK) if defined $fl;
+    }
+    $SIG{CHLD} = sub { syswrite($pw, "x", 1) };
+    my $child = fork;
+    die "fork: $!\n" unless defined $child;
+    if ($child == 0) {
+      close $pr;
+      close $pw;
+      $SIG{CHLD} = "DEFAULT";
+      exec @cmd or die "exec: $!\n";
+    }
+    my $deadline = $now->() + $secs;
+    my $w = 0;
+    while (1) {
+      $w = waitpid($child, WNOHANG);
+      last if $w == $child || $w == -1;
+      my $rem = $deadline - $now->();
+      last if $rem <= 0;
+      my $rin = "";
+      vec($rin, fileno($pr), 1) = 1;
+      if (select($rin, undef, undef, $rem) > 0) {
+        sysread($pr, my $buf, 64);
+      }
+    }
+    close $pr;
+    close $pw;
+    $SIG{CHLD} = "DEFAULT";
+    $w = waitpid($child, WNOHANG) if $w != $child;
+    if ($w != $child) {
+      if ($want_sample && $ENV{GITHUB_ACTIONS}) {
+        my (%pids, %dead);
+        if (defined(my $ps_pid = open my $ps, "-|", "ps", "-ax", "-o", "pid=,pgid=,stat=")) {
+          while (<$ps>) {
+            my ($p, $g, $s) = /^\s*(\d+)\s+(\d+)\s+(\S+)/ or next;
+            if ($s =~ /^Z|E/) { $dead{$p} = 1; next }
+            $pids{$p} = 1 if $g == $$ && $p != $$ && $p != $ps_pid;
+          }
+          close $ps;
+        }
+        if ($^O eq "darwin") {
+          if (defined(my $ps2_pid = open my $ps2, "-|", "ps", "-axEww", "-o", "pid=,command=")) {
+            while (<$ps2>) {
+              my ($p, $c) = /^\s*(\d+)\s+(.*)/ or next;
+              next if $p == $$ || $p == $ps2_pid || $dead{$p};
+              $pids{$p} = 1 if $c =~ / \Q$mark\E(?: |\z)/;
+            }
+            close $ps2;
+          }
+        }
+        $pids{$child} = 1 unless $dead{$child};
+        if (open my $out, ">", $sample_log) {
+          for my $p (sort { $a <=> $b } keys %pids) {
+            next unless kill 0, $p;
+            my $tmp = "$sample_log.$p";
+            unlink $tmp;
+            my $cmd_line = "";
+            if (open my $cp, "-|", "ps", "-ww", "-o", "command=", "-p", $p) {
+              $cmd_line = <$cp> // "";
+              chomp $cmd_line;
+              close $cp;
+            }
+            print $out "=== sample pid $p ($cmd_line) ===\n";
+            my $err = "";
+            if (open my $sp, "-|", "sh", "-c", "sample \"\$1\" 2 -file \"\$2\" 2>&1", "sample", $p, $tmp) {
+              local $/;
+              $err = <$sp> // "";
+              close $sp;
+            }
+            if (-s $tmp && open my $sf, "<", $tmp) {
+              local $/;
+              my $body = <$sf>;
+              print $out $body if defined $body;
+              close $sf;
+            } elsif (length $err) {
+              print $out $err;
+              print $out "\n" unless $err =~ /\n\z/;
+            } else {
+              print $out "(no sample output)\n";
+            }
+            unlink $tmp;
+          }
+          close $out;
+        }
+      }
+      kill "ALRM", $child;
+      my $reaped = 0;
+      for (1..20) {
+        if (waitpid($child, WNOHANG) == $child) { $reaped = 1; last }
+        select(undef, undef, undef, 0.1);
+      }
+      if (!$reaped) {
+        kill "KILL", $child;
+        waitpid($child, 0);
+      }
+      exit 142;
+    }
+    exit(($? & 127) ? 128 + ($? & 127) : ($? >> 8));
+  ' "$secs" "$sample_log" "$want_sample" "$mark" env "$mark" "$@" >"$log" 2>&1 &
   pgids+=($!)
   wait $! || rc=$?
   return $rc
@@ -93,10 +205,11 @@ mkdir -p "$prefix"
 rc=0
 integer t0=$SECONDS
 # the prefix boot runs wineboot, which took 16 s in Mach9's release run
-run_limited 600 "$prefix/boot.log" "$wine/bin/wine" cmd /c exit || rc=$?
+run_limited 600 "$prefix/boot.log" 1 "$wine/bin/wine" cmd /c exit || rc=$?
 if (( rc )); then
   print "FAIL  the prefix boot (exit $rc)"
   cat "$prefix/boot.log"
+  [[ -s $prefix/boot.log.sample ]] && sed 's/^/      /' "$prefix/boot.log.sample"
   stop
   exit 1
 fi
@@ -106,7 +219,7 @@ print "      took $(( SECONDS - t0 )) s"
 for exe in "$@"; do
   name=${exe:t:r} log=$prefix/${exe:t:r}.log rc=0
   t0=$SECONDS
-  run_limited ${GW2_TEST_SECONDS:-120} "$log" "$wine/bin/wine" "${exe:A}" || rc=$?
+  run_limited ${GW2_TEST_SECONDS:-120} "$log" $(( ! ${expect[(Ie)programs]} )) "$wine/bin/wine" "${exe:A}" || rc=$?
   # grep without -q, which would end the pipe early and fail it under pipe_fail
   if (( rc == 0 )) && tr -d '\r' <"$log" | grep -xF "gw2 test $name: passed" >/dev/null; then
     print "ok    $name"
@@ -115,6 +228,7 @@ for exe in "$@"; do
   else
     print "$(verdict programs)  $name (exit $rc$( (( rc == 142 )) && print ', the time limit' ))"
     sed 's/^/      /' "$log"
+    [[ -s $log.sample ]] && sed 's/^/      /' "$log.sample"
     failed+=1
   fi
   print "      took $(( SECONDS - t0 )) s"
