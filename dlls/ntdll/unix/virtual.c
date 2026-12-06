@@ -738,6 +738,7 @@ static struct builtin_module *release_builtin_module( void *module )
     return builtin;
 }
 
+/* jdrly/gw2-on-mac#367: run dlclose and free outside virtual_mutex with the server's signals blocked */
 static void free_builtin_module( struct builtin_module *builtin )
 {
     sigset_t sigset;
@@ -795,11 +796,12 @@ static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs
     char *path = NULL;
     void *handle = NULL;
 
-    /* jdrly/gw2-on-mac#304: no virtual_mutex across dlopen. A thread suspended in dyld's lock
-     * would hold up this one, and with it every thread that wants virtual_mutex, the one that
-     * would resume it among them. After the dlopen only a module with the same unix lib counts,
-     * since another can be mapped at this address meanwhile. If another thread stored a handle
-     * for it, that one stays and this one is closed. */
+    /* jdrly/gw2-on-mac#304, #367: no virtual_mutex across dlopen or the fresh-load dlsym. A thread
+     * suspended in dyld's lock would hold up this one, and with it every thread that wants
+     * virtual_mutex, the one that would resume it among them. After the dlopen only a module with
+     * the same unix lib counts, since another can be mapped at this address meanwhile. If another
+     * thread stored a handle for it, that one stays and this one is closed, with signals blocked
+     * around the cleanup dlclose and free. */
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
     if ((builtin = get_builtin_module( module )))
     {

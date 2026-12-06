@@ -15,10 +15,11 @@
 # and the wineserver ends those. The variable alone doesn't do: Wine rewrites what ps reads, and
 # on GitHub's runner ps -E showed it for none of Wine's processes (jdrly/FEX run 43297396698).
 # The groups also keep the runs matrix.zsh starts side by side under one engine apart. Ends what
-# is left by pid. On the runner, when a command hits the time limit, each live process in its group
-# (and any with the mark on macOS) is sampled for 2 s before it is killed, and the sample is printed
-# after its log (jdrly/gw2-on-mac#367). Prints one line per program, with the seconds it took on a
-# line of its own, and the log of each that failed; exits 1 if any did.
+# is left by pid. On the runner, when a command whose failure isn't expected hits the time limit,
+# each live process in its group (and any with the mark on macOS) is sampled for 2 s before it is
+# killed, and the sample is printed after its log (jdrly/gw2-on-mac#367). Prints one line per
+# program, with the seconds it took on a line of its own, and the log of each that failed; exits 1
+# if any did.
 # $GW2_TEST_EXPECT_FAIL marks the failures the caller expects (jdrly/gw2-on-mac#324): "programs"
 # for the programs' runs, "processes" for the check for processes left behind, or both. Such a
 # failure prints "expected" where it would print "FAIL", and still counts: the exit status is the
@@ -45,16 +46,16 @@ mark=GW2_TEST_RUN=$$-${wine//[^A-Za-z0-9]/_}
 # the process groups run_limited started, one per command (zsh's $groups is taken)
 pgids=()
 
-# run_limited <seconds> <log> <command>...: Mach9's, with perl since macOS has no timeout,
-# and the command in a process group of its own, whose id is its pid. On the runner, when the limit
-# expires before the command exits, sample each live process in its group (and any with $mark on
-# macOS) for 2 s into <log>.sample before ending the command (jdrly/gw2-on-mac#367).
+# run_limited <seconds> <log> <sample> <command>...: Mach9's, with perl since macOS has no timeout,
+# and the command in a process group of its own, whose id is its pid. On the runner, when <sample>
+# is 1 and the limit expires before the command exits, sample each live process in its group (and
+# any with $mark on macOS) for 2 s into <log>.sample before ending the command (jdrly/gw2-on-mac#367).
 run_limited() {
-  local secs=$1 log=$2 rc=0 sample_log=${2}.sample
-  shift 2
+  local secs=$1 log=$2 want_sample=$3 rc=0 sample_log=${2}.sample
+  shift 3
   rm -f "$sample_log"
   perl -MFcntl=:DEFAULT -MPOSIX=:sys_wait_h -MTime::HiRes -e '
-    my ($secs, $sample_log, $mark, @cmd) = @ARGV;
+    my ($secs, $sample_log, $want_sample, $mark, @cmd) = @ARGV;
     my $now = sub {
       my $t = eval { Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) };
       defined $t ? $t : Time::HiRes::time();
@@ -92,7 +93,7 @@ run_limited() {
     $SIG{CHLD} = "DEFAULT";
     $w = waitpid($child, WNOHANG) if $w != $child;
     if ($w != $child) {
-      if ($ENV{GITHUB_ACTIONS}) {
+      if ($want_sample && $ENV{GITHUB_ACTIONS}) {
         my (%pids, %dead);
         if (defined(my $ps_pid = open my $ps, "-|", "ps", "-ax", "-o", "pid=,pgid=,stat=")) {
           while (<$ps>) {
@@ -160,7 +161,7 @@ run_limited() {
       exit 142;
     }
     exit(($? & 127) ? 128 + ($? & 127) : ($? >> 8));
-  ' "$secs" "$sample_log" "$mark" env "$mark" "$@" >"$log" 2>&1 &
+  ' "$secs" "$sample_log" "$want_sample" "$mark" env "$mark" "$@" >"$log" 2>&1 &
   pgids+=($!)
   wait $! || rc=$?
   return $rc
@@ -204,7 +205,7 @@ mkdir -p "$prefix"
 rc=0
 integer t0=$SECONDS
 # the prefix boot runs wineboot, which took 16 s in Mach9's release run
-run_limited 600 "$prefix/boot.log" "$wine/bin/wine" cmd /c exit || rc=$?
+run_limited 600 "$prefix/boot.log" 1 "$wine/bin/wine" cmd /c exit || rc=$?
 if (( rc )); then
   print "FAIL  the prefix boot (exit $rc)"
   cat "$prefix/boot.log"
@@ -218,7 +219,7 @@ print "      took $(( SECONDS - t0 )) s"
 for exe in "$@"; do
   name=${exe:t:r} log=$prefix/${exe:t:r}.log rc=0
   t0=$SECONDS
-  run_limited ${GW2_TEST_SECONDS:-120} "$log" "$wine/bin/wine" "${exe:A}" || rc=$?
+  run_limited ${GW2_TEST_SECONDS:-120} "$log" $(( ! ${expect[(Ie)programs]} )) "$wine/bin/wine" "${exe:A}" || rc=$?
   # grep without -q, which would end the pipe early and fail it under pipe_fail
   if (( rc == 0 )) && tr -d '\r' <"$log" | grep -xF "gw2 test $name: passed" >/dev/null; then
     print "ok    $name"

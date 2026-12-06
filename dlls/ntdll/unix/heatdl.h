@@ -7,8 +7,9 @@
  * usr1_handler, wait_suspend) keeps that lock until it is resumed. Steam's web helper deadlocked
  * on that: its stack sampler suspended a thread inside dlopen, a second thread waited for dyld's
  * lock with virtual_mutex held, and the sampler waited for virtual_mutex before it could resume
- * the first. The same cycle happened in dlsuspend on malloc/free inside load_unixlib_by_name,
- * because virtual_mutex holders allocate and free while holding it.
+ * the first. By reading the code, malloc and free inside load_unixlib_by_name are the likeliest
+ * remaining window for dlsuspend's 1-in-35 hang, because virtual_mutex holders allocate and free
+ * while holding it, though no hang stack has been captured yet to confirm it.
  * Here the signals are blocked as server_enter_uninterrupted_section blocks them, without a mutex.
  * A suspend that arrives meanwhile is taken when the mask is put back, outside those locks.
  * docs/gw2/adr/0020 has the sample's stacks.

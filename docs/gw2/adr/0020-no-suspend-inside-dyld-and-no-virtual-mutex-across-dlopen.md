@@ -42,16 +42,15 @@ Both are fixes to Wine's own code, so they have no switch (ADR 0006).
   `dlclose`s and `free`s once `unmap_view_of_section` drops `virtual_mutex`, and the `dlclose`s of
   `MemoryWineLoadUnixLibByName`'s failure path and of `MemoryWineUnloadUnixLib` (virtual.c).
 - Follow-up (#367): `dlsuspend` still hung about 1 run in 35 under my `ntdll.so` (runs 45808238708
-  and 46439431081). In `dlsuspend.c`, L's only lock outside `server_block_set` was `malloc` and
-  `free` in `load_unixlib_by_name`, while B allocated and freed under `virtual_mutex` and ran
-  `release_builtin_module`'s `dlclose` under `virtual_mutex`. Blocking `server_block_set` across
-  `load_unixlib_by_name` (`heat_dl_enter`/`heat_dl_leave`) closes the malloc-lock suspend window,
-  moving `release_builtin_module`'s `dlclose` and `free` into `free_builtin_module` outside
-  `virtual_mutex` and moving `load_builtin_unixlib`'s fresh-load `dlsym` outside `virtual_mutex`
-  closes the remaining `virtual_mutex` to dyld lock holds, and `tests/gw2/run.zsh` now runs
-  `sample <pid> 2` before killing any timed-out process on the runner. `dlsuspend.c` adds a second
-  phase that passes a non-ASCII name to `MemoryWineLoadUnixLibByName`, hitting `load_unixlib_by_name`'s
-  `malloc` and `free` without `dlopen`.
+  and 46439431081). By reading the code, the likeliest window is `malloc` and `free` in
+  `load_unixlib_by_name` running outside `server_block_set` while B allocates and frees under
+  `virtual_mutex` and runs `release_builtin_module`'s `dlclose` under `virtual_mutex`. That
+  hypothesis isn't confirmed from a captured stack yet. `load_unixlib_by_name` now blocks
+  `server_block_set` across its allocations, path lookup and `dlopen` calls (`heat_dl_enter` and
+  `heat_dl_leave`). `release_builtin_module`'s `dlclose` and `free` now run in `free_builtin_module`
+  outside `virtual_mutex`, and `load_builtin_unixlib`'s fresh-load `dlsym` runs outside
+  `virtual_mutex` too. On the runner, `tests/gw2/run.zsh` now runs `sample <pid> 2` before killing
+  any unexpected timed-out process so a future hang names its lock.
 - Not changed: `dlopen_dll` (for `.so` builtins, which my engine doesn't ship),
   `load_compatdb` and msync's `dlopen(NULL)`, which run at process start, and the already-cached
   handle branch of `load_builtin_unixlib`. A unix lib's or the Mac driver's own `dlopen` still

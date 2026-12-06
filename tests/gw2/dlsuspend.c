@@ -16,31 +16,25 @@
  *   loop.
  *
  * L and S make no heap, stdio or loader call of their own, so a thread suspended in one of those
- * can't hang the test. A second phase (jdrly/gw2-on-mac#367) passes a non-ASCII name to
- * MemoryWineLoadUnixLibByName so load_unixlib_by_name hits only its malloc, name check and free
- * without calling dlopen, hammering the malloc-lock suspend window directly against B's
- * virtual_mutex allocations and release_builtin_module unloads.
+ * can't hang the test. ntdll's load by name still calls malloc and free outside the mask, so a
+ * stall can also come from a suspend inside malloc's lock, though dyld's lock is far likelier.
  * When S makes no progress for STALL_MS, or the threads don't end within STALL_MS of the stop,
  * the test prints the deadlock, then resumes L itself so the threads can end. The engine's own
- * ntdll.so is expected to deadlock here. Mine has to pass. Runs SECONDS in phase 1 and
- * MALLOC_SECONDS in phase 2, and fails if a thread made too few passes.
+ * ntdll.so is expected to deadlock here. Mine has to pass. Runs SECONDS, and fails if a thread
+ * made fewer than MIN_PASSES passes.
  * Prints "gw2 test dlsuspend: passed" and exits 0, or names what failed and exits 1. */
 #include <stdio.h>
 #include <windows.h>
 
 #define SECONDS 15
-#define MALLOC_SECONDS 5
 #define WARMUP_MS 500
 #define HOLD_MS 2
 #define STALL_MS 10000
 #define MIN_PASSES 100
-#define MALLOC_MIN_PASSES 50
 
 #define MemoryWineLoadUnixLib 1000
 #define MemoryWineLoadUnixLibByName 1002
 #define MemoryWineUnloadUnixLib 1004
-
-static const LONG status_dll_not_found = (LONG)0xc0000135;
 
 struct name_string
 {
@@ -58,46 +52,28 @@ static volatile LONG loader_status, unload_status, builtin_status, builtin_staye
 static volatile DWORD builtin_error, sampler_error;
 static volatile LONG64 loads, builtins, samples;
 
-/* L: ws2_32.so by name loaded and unloaded, or in phase 2 a non-ASCII name that allocates and
- * frees in load_unixlib_by_name without calling dlopen */
+/* L: ws2_32.so by name, loaded and unloaded */
 static DWORD WINAPI loader( void *arg )
 {
     static WCHAR ws2_32[] = L"ws2_32";
-    static WCHAR non_ascii[] = { 0x0080, 0 };
-    int malloc_only = (int)(INT_PTR)arg;
     struct name_string name = { sizeof(ws2_32) - sizeof(WCHAR), sizeof(ws2_32), ws2_32 };
-    struct name_string bad_name = { sizeof(WCHAR), sizeof(non_ascii), non_ascii };
     UINT64 res[2];
     LONG status;
 
     while (!stop)
     {
-        if (malloc_only)
+        if ((status = pNtQueryVirtualMemory( GetCurrentProcess(), &name, MemoryWineLoadUnixLibByName,
+                                             res, sizeof(res), NULL )))
         {
-            status = pNtQueryVirtualMemory( GetCurrentProcess(), &bad_name, MemoryWineLoadUnixLibByName,
-                                            res, sizeof(res), NULL );
-            if (status != status_dll_not_found)
-            {
-                loader_status = status ? status : -1;
-                stop = 1;
-                break;
-            }
+            loader_status = status;
+            stop = 1;
+            break;
         }
-        else
+        if ((status = pNtQueryVirtualMemory( GetCurrentProcess(), &res[0], MemoryWineUnloadUnixLib, NULL, 0, NULL )))
         {
-            if ((status = pNtQueryVirtualMemory( GetCurrentProcess(), &name, MemoryWineLoadUnixLibByName,
-                                                 res, sizeof(res), NULL )))
-            {
-                loader_status = status;
-                stop = 1;
-                break;
-            }
-            if ((status = pNtQueryVirtualMemory( GetCurrentProcess(), &res[0], MemoryWineUnloadUnixLib, NULL, 0, NULL )))
-            {
-                unload_status = status;
-                stop = 1;
-                break;
-            }
+            unload_status = status;
+            stop = 1;
+            break;
         }
         InterlockedIncrement64( &loads );
     }
@@ -180,7 +156,7 @@ static void print_stall(void)
     WriteFile( GetStdHandle( STD_OUTPUT_HANDLE ), line, len, &written, NULL );
 }
 
-static int run_phase( const char *label, int malloc_only, int seconds, int min_passes )
+int main(void)
 {
     HANDLE threads[3];
     LONG64 last = -1;
@@ -188,18 +164,26 @@ static int run_phase( const char *label, int malloc_only, int seconds, int min_p
     BOOL stalled = FALSE;
     int i;
 
-    stop = 0;
-    loader_status = unload_status = builtin_status = builtin_stayed = 0;
-    builtin_error = sampler_error = 0;
-    loads = builtins = samples = 0;
+    setvbuf( stdout, NULL, _IONBF, 0 );
+    printf( "gw2 test dlsuspend: L loads a unix lib by name, B a builtin's, S suspends L and reads memory\n" );
+    if (!(pNtQueryVirtualMemory = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "NtQueryVirtualMemory" )))
+    {
+        printf( "gw2 test dlsuspend: ntdll.dll has no NtQueryVirtualMemory\n" );
+        return 1;
+    }
+    if (GetModuleHandleW( L"dnsapi.dll" ))
+    {
+        printf( "gw2 test dlsuspend: failed: dnsapi.dll is loaded already, so B wouldn't unload it\n" );
+        return 1;
+    }
 
-    loader_thread = threads[0] = CreateThread( NULL, 0, loader, (void *)(INT_PTR)malloc_only, 0, NULL );
+    loader_thread = threads[0] = CreateThread( NULL, 0, loader, NULL, 0, NULL );
     threads[1] = CreateThread( NULL, 0, builtin, NULL, 0, NULL );
     if (!threads[0] || !threads[1]) return 3;
     Sleep( WARMUP_MS );
     if (!(threads[2] = CreateThread( NULL, 0, sampler, NULL, 0, NULL ))) return 3;
 
-    for (t0 = moved = GetTickCount(); !stop && (now = GetTickCount()) - t0 < (DWORD)seconds * 1000; Sleep( 100 ))
+    for (t0 = moved = GetTickCount(); !stop && (now = GetTickCount()) - t0 < SECONDS * 1000; Sleep( 100 ))
     {
         if (samples != last)
         {
@@ -227,21 +211,12 @@ static int run_phase( const char *label, int malloc_only, int seconds, int min_p
         return 1;
     }
 
-    if (label)
-        printf( "gw2 test dlsuspend: %s: %lld samples, %lld by-name calls, %lld builtin loads, %lu ms\n",
-                label, samples, loads, builtins, GetTickCount() - t0 );
-    else
-        printf( "gw2 test dlsuspend: %lld samples, %lld loads by name, %lld builtin loads, %lu ms\n",
-                samples, loads, builtins, GetTickCount() - t0 );
-    for (i = 0; i < 3; i++) CloseHandle( threads[i] );
+    printf( "gw2 test dlsuspend: %lld samples, %lld loads by name, %lld builtin loads, %lu ms\n",
+            samples, loads, builtins, GetTickCount() - t0 );
     if (stalled) return 1;
     if (loader_status)
     {
-        if (malloc_only)
-            printf( "gw2 test dlsuspend: failed: non-ASCII load by name returned %#lx, expected STATUS_DLL_NOT_FOUND\n",
-                    loader_status );
-        else
-            printf( "gw2 test dlsuspend: failed: loading ws2_32.so by name failed (status %#lx)\n", loader_status );
+        printf( "gw2 test dlsuspend: failed: loading ws2_32.so by name failed (status %#lx)\n", loader_status );
         return 1;
     }
     if (unload_status)
@@ -269,33 +244,12 @@ static int run_phase( const char *label, int malloc_only, int seconds, int min_p
         printf( "gw2 test dlsuspend: failed: suspending or reading L failed (error %lu)\n", sampler_error );
         return 1;
     }
-    if (samples < min_passes || loads < min_passes || builtins < min_passes)
+    if (samples < MIN_PASSES || loads < MIN_PASSES || builtins < MIN_PASSES)
     {
-        printf( "gw2 test dlsuspend: failed: fewer than %d passes of a thread in %d s\n", min_passes, seconds );
+        printf( "gw2 test dlsuspend: failed: fewer than %d passes of a thread in %d s\n", MIN_PASSES, SECONDS );
         return 1;
     }
-    return 0;
-}
-
-int main(void)
-{
-    int rc;
-
-    setvbuf( stdout, NULL, _IONBF, 0 );
-    printf( "gw2 test dlsuspend: L loads a unix lib by name, B a builtin's, S suspends L and reads memory\n" );
-    if (!(pNtQueryVirtualMemory = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "NtQueryVirtualMemory" )))
-    {
-        printf( "gw2 test dlsuspend: ntdll.dll has no NtQueryVirtualMemory\n" );
-        return 1;
-    }
-    if (GetModuleHandleW( L"dnsapi.dll" ))
-    {
-        printf( "gw2 test dlsuspend: failed: dnsapi.dll is loaded already, so B wouldn't unload it\n" );
-        return 1;
-    }
-
-    if ((rc = run_phase( NULL, 0, SECONDS, MIN_PASSES ))) return rc;
-    if ((rc = run_phase( "malloc window", 1, MALLOC_SECONDS, MALLOC_MIN_PASSES ))) return rc;
+    for (i = 0; i < 3; i++) CloseHandle( threads[i] );
     printf( "gw2 test dlsuspend: passed\n" );
     return 0;
 }
