@@ -3,9 +3,10 @@
 - Fork: jdrly/wine, branch `gw2-on-mac`.
 - Base: athei/wine `501796b0ed1` (wine-11.21-54), the commit Mach9 0.4.0's engine was built from,
   with the lightweight tag `engine-0.4.0`.
-- Head the topic table was written against: `c8d41f337ee` (#55), 2026-11-26. #56 to #59 came
+- Head the topic table was written against: `c8d41f337ee` (#55), 2026-11-26. #56 to #69 came
   after it and have their lines in `series-topics`, and two topics were dropped on 2026-11-27
-  (below).
+  (below). The #488 `upstream-picks` commit takes `upstream-picks` in `series-topics` once
+  merged.
 - Series branch: `series/2026-11-26`.
 
 The workspace's ADR 0015 makes each of my forks a curated patch series. This file is the series of
@@ -42,14 +43,16 @@ How to read the columns:
 | `docs` | 4 | `AGENTS.md`, `SWITCHES.md`, `UPSTREAM.md`, `MOVING.md`, this file and the ADRs. The backfill brought 0001 to 0014 and 0017. The other ADRs came with their pull requests, and the rules put them here | none | not in use | no | n/a | **keep.** Docs |
 | `engine-pins` | 1 | `f709c4cc012`: the values tied to Mach9 0.4.0 (`BASE_COMMIT`, the FEX pin of the sampler, the request list, the tests that must fail under the engine's file) | none | shipped | no | n/a | **keep.** Each move writes it again, per `MOVING.md` section 3 |
 | `heat-core` | 2 | `heat.c`, `heat.h` and `heat_private.h`: the switch parser, the process filter and the hooks' shared state. Its two commits are the split into one file per switch family (#27) and the smaller hooks (#38) | `WINE_HEAT_EXE` (`Gw2-64.exe`), `WINE_HEAT_LOG` (`/tmp`) | `WINE_HEAT_LOG` set with Debug logging | Release: `WINE_HEAT_LOG` | Every `WINE_HEAT_*` topic needs it | **keep.** Always there |
-| `counters` | 4 | Per-thread counters and the game thread's server requests by name, written to `heat-<pid>.log` and `heat-requests-<pid>.log` | `WINE_HEAT_COUNT` (off), `WINE_HEAT_DUMP_MS` (5000, tests only) | `WINE_HEAT_COUNT=1` set with Debug logging, which is off in a release | Release: `WINE_HEAT_COUNT`. The session report reads the file | The triage of 2026-11-25 took its yield and native-exit numbers from it | **keep.** Diagnostics the app reads |
+| `counters` | 4, plus 2 after the table's head | Per-thread counters, validated two-address lock/wake call sites (and game-thread sites via the watcher under `WINE_HEAT_COUNT=1`, #483) and the game thread's server requests by name, written to `heat-<pid>.log` and `heat-requests-<pid>.log` | `WINE_HEAT_COUNT` (off), `WINE_HEAT_DUMP_MS` (5000, tests only) | `WINE_HEAT_COUNT=1` set with Debug logging, which is off in a release | Release: `WINE_HEAT_COUNT`. The session report reads the file | The triage of 2026-11-25 took its yield and native-exit numbers from it | **keep.** Diagnostics the app reads |
 | `job-wakes` | 2 | A semaphore release of count n makes at most n wake-one calls, and a release of a semaphore only this process uses, with no thread of it asleep on it, can make none (#2, #48) | `WINE_HEAT_WAKE` (off) | set, `one,skip` (the *Job wakes* row, on) | Release | On 0.1.x the game thread's kernel time went from 6.0 to 2.9% of a core and lock waits from 75 to 25 ms a second (`heat-locks-2026-10-29.md`). The first arm64 session spent 6.7% of the game thread on waking workers (ADR 0005) | **keep.** A release default |
 | `event-pool` | 2 | Reuses the events GW2 creates and closes 2,500 times a second (#4) | `WINE_HEAT_EVPOOL` (off) | set, `1` (the *Event pool* row, on) | Release | On 0.1.x server calls fell from 86 to 4 ms a second, about 4 FPS at the busy spot (`heat-workers-2026-10-28.md`) | **keep.** A release default |
 | `msync-fixes` | 3 | Three fixes to athei's msync without a switch: the wait-all's rollback, the timeout's deadline, and the wake after a put-back (#3, #22, #36) | none | shipped, always on | no | `UPSTREAM.md`'s second table. athei took four of my fixes with 0.4.0 | **keep.** Always on |
 | `spins` | 1 | Spins before a lock sleep, an event sleep and a worker's semaphore sleep (#12) | `WINE_HEAT_SPIN` (off), `WINE_HEAT_SPIN_PAUSE` (32) | shipped, unset (the *Faster locks* row, off) | Release row, off. Dev list: the row on, and a line with `sem=5:game` | Natively a hot lock gains 39 to 45% at 12 to 15% more CPU (`heat-r7-2026-11-04.md`). On 0.1.x the `game` scope never spun on the game thread (`perf-review-2026-11-10.html`). On 0.2 the row waits for a session with more hits than misses, which hasn't happened (ADR 0005, #105) | **decide.** Never a default. The open case is #105's session |
 | `sampler` | 3 | Samples the game thread by x86 address under FEX and reads FEX's counters (#13, #24, #28) | `WINE_HEAT_PROF` (off), `WINE_HEAT_PROF_HZ` (1000), `WINE_HEAT_PROF_THREADS` (game thread), `WINE_HEAT_PROF_FEX` (the engine's FEX) | shipped, unset. `WINE_HEAT_PROF_FEX` set while my FEX is in place | Release: `WINE_HEAT_PROF_FEX`. The app also looks for `WINE_HEAT_PROF` and `WINE_HEAT_CONTROL` in my own rules | The game thread's split by address (`game-thread-breakdown-2026-10-31.md`, on 0.1.x) and the FEX time question (`fex-jit-time-2026-11-13.md`). #175 and #176 want it again | **decide.** A diagnostic, never a default. It is the costliest one to carry: its FEX pin and layouts follow every engine (`MOVING.md`), and my FEX fork's `GW2Contract.h` exists for it. I'd keep it while #175 and #176 are open |
+| `game-prio` | 2, after the table's head | Finds the active game thread (busiest unnamed non-`ABOVE_NORMAL` thread started in the exe) and keeps its Mach `THREAD_PRECEDENCE_POLICY` importance at least 9 (Wine's HIGHEST, above GW2's `ABOVE_NORMAL` job workers at 5) across in-process priority and boost changes, restoring the old target on handoff (jdrly/gw2-on-mac#453, #468) | `WINE_HEAT_GAME_PRIO` (off) | not in 0.2.1 | not yet | GW2 leaves its game thread at `NORMAL` (importance 0) while putting its job workers at `ABOVE_NORMAL` (importance 5) | **keep.** Opt-in switch |
+| `apflg` | 1, after the table's head | Adds Apple hardware AF (NZCV bit 27, `0x08000000`) to the ARM64 user CPSR mask alongside PF (bit 26) and clears it from the host mask so signals, exceptions and thread contexts preserve bit 27 (jdrly/gw2-on-mac#463) | `WINE_HEAT_APFLG` (off) | not in 0.2.1 | not yet | Needed for hardware AF preservation under FEX on Apple Silicon (#463) | **keep.** Opt-in switch |
 | `dlopen-fix` | 1, plus 1 after the table's head | ntdll's `dlopen`, `dlsym`, `dlclose` and `load_unixlib_by_name`'s allocations run with the server's signals blocked, so no thread is suspended inside dyld's or malloc's lock, and `virtual_mutex` isn't held across `load_builtin_unixlib`'s `dlopen` and fresh-load `dlsym` or `release_builtin_module`'s `dlclose` and `free` (#52, #367) | none | shipped, always on | no | It fixed Steam's web helper hanging at its first start (#304, 0.2.0's notes). #367 masks `load_unixlib_by_name`'s allocations, moves `release_builtin_module`'s `dlclose` and `free` and `load_builtin_unixlib`'s fresh-load `dlsym` outside `virtual_mutex`, and samples unexpected test timeouts on the runner; the 1-in-35 `dlsuspend` hang isn't confirmed from a captured stack yet | **keep.** Always on |
-| `upstream-picks` | 1 | Four upstream changes ahead of athei's next base (#55): athei's `5466044` turns AutoFill off for the input context, WineHQ's `dedead4` compiles the Rosetta workaround for x86_64 only, `53ba24d` yields with `swtch()`, and `48d67d3` makes a finite, nonzero sleep that isn't alertable a `nanosleep`, without the yield and `select()` before it. My yield timer moves into the `swtch()` branch with them (ADR 0022) | none | not in 0.2.1 | no | ADR 0021: the game thread yields 336 times a second at 0.31 µs, so `swtch()` can't save more than 0.1 ms a second. My trace of 2026-11-20 has a `com.apple.SafariPlatformSupport.Helper` next to the game, which AutoFill starts | **keep.** Always on. A pick the new base has goes empty at the next move. The timer's move doesn't, it stays with my hook |
+| `upstream-picks` | 1, plus 1 after the table's head | Upstream changes ahead of athei's next base (#55, #488): in #55, athei's `5466044` turns AutoFill off for the input context, WineHQ's `dedead4` compiles the Rosetta workaround for x86_64 only, `53ba24d` yields with `swtch()`, and `48d67d3` makes a finite, nonzero sleep that isn't alertable a `nanosleep`, without the yield and `select()` before it, moving my yield timer into the `swtch()` branch (ADR 0022). In #488, athei's `aff368e` (`429b83995c9`) keeps an odd cursor position after a warp in retina mode (`mouse.c`) and `db6c3d1` (`b603f223093`) changes display modes without capturing the displays so Command-Tab still works (`cocoa_app.m`) | none | not in 0.2.1 | no | ADR 0021: the game thread yields 336 times a second at 0.31 µs, so `swtch()` can't save more than 0.1 ms a second. My trace of 2026-11-20 has a `com.apple.SafariPlatformSupport.Helper` next to the game, which AutoFill starts. `aff368e` and `db6c3d1` fix retina cursor warp readback and display-capture Command-Tab lockouts ahead of Mach9 0.6.0 | **keep.** Always on. A pick the new base has verbatim goes empty at the next move (like `aff368e`); `#488`'s `cocoa_app.m` hunk conflicts once in `applicationDidResignActive:` because its context was adapted for `501796b0ed1` (take the new base's version, which already carries `db6c3d1`), and the timer's move stays with my hook |
 | `macdrv-surface` | 1 | Cocoa gets a copy of each GDI window frame and no frame equal to the last (#14) | `WINE_MACDRV_SURFACE` (off) | shipped, unset (the *Launcher frames* row, off) | Release row, off. Dev list: the row on | On 0.1.x the same fix ended the launcher's blank frames and took `Gw2-64.exe` from 117 to 36% of a core (`launcher-fix-2026-10-28.md`). On 0.2 the row waits until I've looked at the launcher on three starts (#105) | **decide.** Never a default on 0.2. The open case is #105 |
 | `macdrv-mouse-scale` | 1 | A factor on the GameController mouse's counts (#18) | `WINE_MACDRV_MOUSE_SCALE` (1) | set while *Mouse-look speed* isn't 1 and *Raw mouse-look* is on | Release | A player's setting | **keep.** A release row writes it |
 | `macdrv-restore` | 1 | A restored window becomes the foreground window before it is activated (#31) | none | shipped, always on | no | #160. WineHQ has it as `ede017e2b24`, so it goes empty on a base that has that commit | **keep.** Always on |
@@ -70,8 +73,8 @@ through the rules.
 
 | Topic | Commits | Dropped | What it did | Why | The drop's commit |
 |---|---|---|---|---|---|
-| `macdrv-calls` | 2 | 2026-11-27, jdrly/gw2-on-mac#374 (ADR 0024) | Nothing went to the Cocoa main thread for an unchanged view or cursor clip, and a synchronous call woke its caller without a byte in the event pipe (#23, jdrly/gw2-on-mac#62). `WINE_MACDRV_VIEW`, `_CLIP`, `_CALL`, `_DRAIN` | With the switches off, the view update is 0.6 ms of the game thread a second, and `macdrv_ClipCursor` has no sample. The stall it was written for was never measured | takes `macdrv-calls`. Its line goes into `series-topics` when the series is next rebuilt |
-| `win32u` | 1 | 2026-11-27, jdrly/gw2-on-mac#374 (ADR 0024) | My build of `win32u.so`: `SetCursor` answered an unchanged cursor from shared memory, and an empty `PeekMessage` could skip its yield (#20, jdrly/gw2-on-mac#61). `WINE_WIN32U_SETCURSOR`, `WINE_WIN32U_PEEK_YIELD` | With the switch off, the cursor requests show no sample in 20.5 s. It was a third file in every process, and the one the next base changes first | the same commit. The rule `dlls/win32u/* win32u` puts its `dlls/win32u` lines in this topic |
+| `macdrv-calls` | 2 | 2026-11-27, jdrly/gw2-on-mac#374 (ADR 0024) | Nothing went to the Cocoa main thread for an unchanged view or cursor clip, and a synchronous call woke its caller without a byte in the event pipe (#23, jdrly/gw2-on-mac#62). `WINE_MACDRV_VIEW`, `_CLIP`, `_CALL`, `_DRAIN` | With the switches off, the view update is 0.6 ms of the game thread a second, and `macdrv_ClipCursor` has no sample. The stall it was written for was never measured | `9bbadf103a5`, takes `macdrv-calls` |
+| `win32u` | 1 | 2026-11-27, jdrly/gw2-on-mac#374 (ADR 0024) | My build of `win32u.so`: `SetCursor` answered an unchanged cursor from shared memory, and an empty `PeekMessage` could skip its yield (#20, jdrly/gw2-on-mac#61). `WINE_WIN32U_SETCURSOR`, `WINE_WIN32U_PEEK_YIELD` | With the switch off, the cursor requests show no sample in 20.5 s. It was a third file in every process, and the one the next base changes first | `9bbadf103a5` (`dlls/win32u/* win32u` places its `dlls/win32u` lines here) |
 
 Left out together, the two replay clean onto `501796b0ed1`: 19 series commits clean and 2 left out,
 tree `ffa1a39f6d22`, which is `94c8b311781` with the two topics' series commits reverted. The
@@ -303,6 +306,16 @@ f774ec8f6fb111ec0150df18ca28f8a2625b2efe docs
 4722e8f3981770d8c9d30f1dad55a1fb69211845 ci
 75369d439255bd34628e6208bab5ec254e82b832 counters
 94c8b311781a3f35aae33bc5574a018986a4bb2f spins
+9bbadf103a5d8ae34488211b91bc526f63784ab7 macdrv-calls
+c1442ed9021fe0a1fb13df05a092f2ba76bbc44b tests
+acfd77f359dc238586826ff250d7924a762ced5e mmdevapi-sessions
+31029e1584ac7b68b5fa9e3bdf68dd7660725f59 macdrv-nativefs
+e989d6c41196e039f409609c9e10d82784f80c9b macdrv-nativefs
+07a65af30afa08d9425f908d871b198e95bc2db5 game-prio
+22561746866d5bc7a09e8a7fb75d83c14a6eaeda apflg
+664b86cf3495c8c87b61a031d6b440b8c93ba939 game-prio
+bc7583ecbc4dd3b39acb1bf559234de19dbf6d01 dlopen-fix
+471b8d38bc92a1f995f4d40a94fe850b5145dfaf counters
 ```
 
 ```series-rules
@@ -338,6 +351,8 @@ event-pool
 spins
 sampler
 counters
+game-prio
+apflg
 dlopen-fix
 upstream-picks
 macdrv-options
@@ -366,7 +381,9 @@ event-pool Event pool: Reuse the events GW2 creates and closes 2,500 times a sec
 spins Fast locks: Spin before lock, event and worker semaphore sleeps
 sampler Sampler: The game thread by x86 address under FEX, with FEX's counters
 counters Counts: Per-thread counters and the game thread's server requests by name
-upstream-picks Upstream picks: athei's AutoFill fix and WineHQ's yield, sleep and Rosetta changes ahead of the next base
+game-prio Game prio: Keep the game thread's Mach precedence above GW2's ABOVE_NORMAL job workers
+apflg ARM64 flags: Preserve Apple hardware AF (NZCV bit 27) in saved ARM64 flags behind WINE_HEAT_APFLG
+upstream-picks Upstream picks: athei's winemac fixes and WineHQ's yield, sleep and Rosetta changes ahead of the next base
 macdrv-options Mac driver: The WINE_MACDRV_* switches, read in one place
 macdrv-surface Launcher: Cocoa gets a copy of each frame, and no frame equal to the last
 macdrv-mouse-scale Mac driver: A speed factor for the GameController mouse's counts
