@@ -337,22 +337,22 @@ static inline void heat_thread_priority_abort(void)
     if (heat_mode & HEAT_GAME_PRIO) heat_game_prio_abort();
 }
 
-/* spawn_thread, before pthread_create: takes the watcher's list lock (jdrly/gw2-on-mac#468) */
+/* spawn_thread, before pthread_create: takes the watcher's list lock (jdrly/gw2-on-mac#468, #483) */
 static inline void heat_game_prio_spawning(void)
 {
-    if (heat_mode & HEAT_GAME_PRIO) heat_game_prio_thread_lock();
+    if (heat_mode & (HEAT_COUNT | HEAT_GAME_PRIO)) heat_game_prio_thread_lock();
 }
 
 /* spawn_thread, after pthread_create: adds the thread, 0 if it failed, and releases the lock */
 static inline void heat_game_prio_spawned( struct thread_data *data, pthread_t thread )
 {
-    if (heat_mode & HEAT_GAME_PRIO) heat_game_prio_thread_add( data, thread );
+    if (heat_mode & (HEAT_COUNT | HEAT_GAME_PRIO)) heat_game_prio_thread_add( data, thread );
 }
 
 /* pthread_exit_wrapper: remove exiting thread and release its Mach port if it held game_prio */
 static inline void heat_game_prio_exiting( struct thread_data *data )
 {
-    if (heat_mode & HEAT_GAME_PRIO) heat_game_prio_thread_gone( data );
+    if (heat_mode & (HEAT_COUNT | HEAT_GAME_PRIO)) heat_game_prio_thread_gone( data );
 }
 
 /* jdrly/gw2-on-mac#463: preserve Apple hardware AF (NZCV bit 27) in saved ARM64 flags */

@@ -92,11 +92,20 @@
  *   cpu_user_ms cpu_sys_ms  the thread's CPU time, from thread_info() at the dump. A thread that
  *                ended keeps what it had at the dump before it ended.
  *
- * and after the "total" line, the 16 busiest call sites of each kind, one line each:
+ * and after the "total" line, the 16 busiest call sites of each kind, one line each
+ * (jdrly/gw2-on-mac#365, #483):
  *
- *   lock_site <hex> <n>   a lock_sleep_guest call, at its first futex_wait: the return address
- *                         of the call in the image's code below it (heat_site())
- *   wake_site <hex> <n>   an alert's wake call outside the emulator, the same way
+ *   lock_site <addr> <caller> <n>       a lock_sleep_guest call, at its first futex_wait: <addr>
+ *                                       is the first word on the PE stack in the image's code
+ *                                       sections whose preceding bytes decode as an x86-64 call
+ *                                       instruction (e8 rel32 or ff /2), and <caller> is the next
+ *                                       such return address above it (0 when none), so locks
+ *                                       taken through a small helper are told apart by the
+ *                                       helper's caller (heat_site())
+ *   wake_site <addr> <caller> <n>       an alert's wake call outside the emulator, the same way
+ *   game_lock_site <addr> <caller> <n>  lock_site for the game thread only (the thread
+ *                                       WINE_HEAT_GAME_PRIO's rule picks)
+ *   game_wake_site <addr> <caller> <n>  wake_site for the game thread only
  *
  * Since jdrly/gw2-on-mac#368 a thread's line has "spin 1" or "spin 0" before "start": 1 when the
  * lock spin's scope took the thread at its last lock wait, 0 when it left it out, before its first
@@ -203,6 +212,7 @@ static DWORD heat_game_tid;
 static int heat_game_entry = -1;
 static int heat_game_saved_imp;
 static BOOL heat_game_boosted;
+static BOOL heat_game_prio_boost;  /* TRUE when WINE_HEAT_GAME_PRIO=1 (vs count-only tracking, #483) */
 #ifdef __APPLE__
 static mach_port_t heat_game_port;
 #endif
@@ -321,7 +331,7 @@ static void heat_game_prio_clear_target_locked( mach_port_t *out_port )
     heat_game_entry = -1;
     heat_game_boosted = FALSE;
     heat_game_saved_imp = 0;
-    heat_game_prio_publish( 0, 0, 0 );
+    if (heat_game_prio_boost) heat_game_prio_publish( 0, 0, 0 );
 }
 #else
 static void heat_game_prio_clear_target_locked( unsigned int *out_port )
@@ -331,7 +341,7 @@ static void heat_game_prio_clear_target_locked( unsigned int *out_port )
     heat_game_entry = -1;
     heat_game_boosted = FALSE;
     heat_game_saved_imp = 0;
-    heat_game_prio_publish( 0, 0, 0 );
+    if (heat_game_prio_boost) heat_game_prio_publish( 0, 0, 0 );
 }
 #endif
 
@@ -607,7 +617,7 @@ static void heat_game_prio_retarget(void)
         eligible = !seen[i].named;
         if (eligible && e->has_base_prio && e->base_prio == HEAT_BASE_PRIO_ABOVE_NORMAL && !e->is_main)
             eligible = FALSE;
-        if (eligible && !is_cur && !e->is_main && seen[i].imp_ok && seen[i].imp > 0)
+        if (eligible && (!is_cur || !heat_game_prio_boost) && !e->is_main && seen[i].imp_ok && seen[i].imp > 0)
             eligible = FALSE;
 
         if (!eligible) continue;
@@ -630,7 +640,7 @@ static void heat_game_prio_retarget(void)
 
     if (heat_game_entry != -1 && cur_idx == -1)
     {
-        if (cur_seen) heat_game_prio_restore_locked();
+        if (heat_game_prio_boost && cur_seen) heat_game_prio_restore_locked();
         heat_game_prio_clear_target_locked( &old_port );
     }
 
@@ -640,11 +650,11 @@ static void heat_game_prio_retarget(void)
     }
     else if (best_other_idx != -1 && best_other_d >= HEAT_GAME_PRIO_SWITCH_NS && best_other_d / 2 > cur_d)
     {
-        heat_game_prio_restore_locked();
+        if (heat_game_prio_boost) heat_game_prio_restore_locked();
         heat_game_prio_clear_target_locked( &old_port );
         pick = best_other_idx;
     }
-    else if (cur_idx != -1 && seen[cur_idx].imp_ok && seen[cur_idx].imp < HEAT_GAME_PRIO_IMPORTANCE)
+    else if (heat_game_prio_boost && cur_idx != -1 && seen[cur_idx].imp_ok && seen[cur_idx].imp < HEAT_GAME_PRIO_IMPORTANCE)
     {
         heat_game_prio_apply_locked( FALSE );
     }
@@ -653,18 +663,21 @@ static void heat_game_prio_retarget(void)
     {
         __atomic_store_n( &heat_game_tid, seen[pick].tid, __ATOMIC_RELEASE );
         heat_game_entry = seen[pick].entry;
-        heat_game_port = seen[pick].port;
-        if (heat_game_prio_apply_locked( TRUE ) == KERN_SUCCESS)
+        if (heat_game_prio_boost)
         {
-            seen[pick].port = MACH_PORT_NULL;  /* transferred to heat_game_port */
-        }
-        else
-        {
-            heat_game_port = MACH_PORT_NULL;
-            __atomic_store_n( &heat_game_tid, 0, __ATOMIC_RELEASE );
-            heat_game_entry = -1;
-            heat_game_boosted = FALSE;
-            heat_game_saved_imp = 0;
+            heat_game_port = seen[pick].port;
+            if (heat_game_prio_apply_locked( TRUE ) == KERN_SUCCESS)
+            {
+                seen[pick].port = MACH_PORT_NULL;  /* transferred to heat_game_port */
+            }
+            else
+            {
+                heat_game_port = MACH_PORT_NULL;
+                __atomic_store_n( &heat_game_tid, 0, __ATOMIC_RELEASE );
+                heat_game_entry = -1;
+                heat_game_boosted = FALSE;
+                heat_game_saved_imp = 0;
+            }
         }
     }
     pthread_mutex_unlock( &heat_game_list_mutex );
@@ -783,23 +796,47 @@ static void heat_cpu_read( struct heat_row *row )
 }
 
 /***********************************************************************
- *  call sites (WINE_HEAT_COUNT=1, jdrly/gw2-on-mac#365)
+ *  call sites (WINE_HEAT_COUNT=1, jdrly/gw2-on-mac#365, #483)
  *
- * The site of a lock sleep or an alert's wake call is the first word on the PE stack, from the
- * syscall frame's sp up, that points into the image's executable sections: the return address
- * of the game's call into ntdll.dll. ntdll.dll's own frames, ARM64EC, lie below it. Under FEX the
- * x86 code's stack is that same stack. Only calls outside the emulator have a site.
+ * The site of a lock sleep or an alert's wake call is the first two return addresses on the PE
+ * stack, from the syscall frame's sp up, that point into the image's executable sections and follow
+ * an x86-64 near call instruction (E8 rel32 or FF /2): the immediate return address and the next
+ * valid one above it (0 when there is none), so locks taken through a small helper are told apart
+ * by the helper's caller. Words that fail the call check (leftover code pointers in intermediate
+ * frames) are skipped. Each valid pair is packed into one 64-bit key of two 32-bit image RVAs so
+ * slot insertion stays one atomic CAS, and is counted in the process table and, when the thread is
+ * the active game thread, in the game-thread table as well. Only calls outside the emulator have a
+ * site.
  */
-#define HEAT_SITES      1024  /* addresses of a kind, open addressing */
+#define HEAT_CODE_SECS  32    /* executable sections of the main exe */
+#define HEAT_SITE_BITS  11    /* 2048 site pairs of a kind, open addressing */
+#define HEAT_SITES      (1u << HEAT_SITE_BITS)
 #define HEAT_SITE_TOP   16    /* the log's lines of a kind */
 #define HEAT_SITE_WORDS 512   /* the most words of stack a scan reads */
 #define HEAT_SYSCALL_SP 31    /* struct syscall_frame's sp, by 64-bit word, as heatprof.c reads it */
 
-enum heat_site_kind { HEAT_SITE_LOCK, HEAT_SITE_WAKE, HEAT_SITE_KINDS };
+struct heat_code_sec
+{
+    ULONG_PTR lo;
+    ULONG_PTR hi;
+};
+
+static ULONG_PTR heat_code_base;
+static struct heat_code_sec heat_code_secs[HEAT_CODE_SECS];
+static unsigned int heat_code_nsecs;
+
+enum heat_site_kind
+{
+    HEAT_SITE_LOCK,
+    HEAT_SITE_WAKE,
+    HEAT_SITE_GAME_LOCK,
+    HEAT_SITE_GAME_WAKE,
+    HEAT_SITE_KINDS
+};
 
 struct heat_site
 {
-    ULONG_PTR          addr;  /* 0: free */
+    ULONG64            key;  /* low 32 bits: first RVA (nonzero); high 32 bits: caller RVA (0 if none); 0: free */
     unsigned long long n;
 };
 
@@ -818,42 +855,125 @@ static BOOL heat_in_guest(void)
 #endif
 }
 
-/* counts this thread's site of <kind>; touches no errno */
-static void heat_site( enum heat_site_kind kind )
+/* TRUE when the bytes immediately before <p> (within <avail> bytes of section start) decode as an
+ * x86-64 near call instruction: E8 rel32 (5 bytes), or FF /2 with ModRM, optional SIB and
+ * displacement (2, 3, 4, 6 or 7 bytes from the 0xff opcode; any REX or legacy prefix sits before
+ * 0xff and does not change those bytes). (jdrly/gw2-on-mac#483) */
+static BOOL heat_is_call_bytes( const unsigned char *p, size_t avail )
 {
-    struct thread_data *data = get_thread_data();
-    const ULONG_PTR *sp, *top;
-    const ULONG64 *frame;
-    ULONG_PTR addr = 0, seen;
-    unsigned int i, h;
+    static const unsigned char ff_lens[] = { 2, 3, 4, 6, 7 };
+    unsigned int k;
 
-    if (!heat_code_hi || !data || !data->teb || !(frame = (const ULONG64 *)get_syscall_frame( data ))) return;
-    sp = (const ULONG_PTR *)((frame[HEAT_SYSCALL_SP] + 7) & ~7ull);
-    top = data->teb->Tib.StackBase;
-    if (sp < (const ULONG_PTR *)data->teb->Tib.StackLimit || sp >= top) return;
-    for (i = 0; i < HEAT_SITE_WORDS && sp < top && !addr; i++, sp++)
-        if (*sp >= heat_code_lo && *sp < heat_code_hi) addr = *sp;
-    if (!addr) return;
-    h = (addr * 0x9e3779b97f4a7c15ull) >> 54;  /* 10 bits, HEAT_SITES */
+    if (avail >= 5 && p[-5] == 0xe8) return TRUE;
+    for (k = 0; k < sizeof(ff_lens); k++)
+    {
+        unsigned int len = ff_lens[k], need = 2;
+        unsigned char modrm, mod, rm;
+
+        if (avail < len) break;
+        if (p[-(int)len] != 0xff) continue;
+        modrm = p[-(int)len + 1];
+        if ((modrm & 0x38) != 0x10) continue;  /* /2 only */
+        mod = modrm >> 6;
+        rm = modrm & 7;
+        if (mod != 3)
+        {
+            if (rm == 4)  /* SIB follows */
+            {
+                if (len < 3) continue;
+                need = 3;
+                if (mod == 0)
+                {
+                    if ((p[-(int)len + 2] & 7) == 5) need += 4;
+                }
+                else if (mod == 1) need += 1;
+                else need += 4;
+            }
+            else
+            {
+                if (mod == 0)
+                {
+                    if (rm == 5) need += 4;  /* [rip + disp32] */
+                }
+                else if (mod == 1) need += 1;
+                else need += 4;
+            }
+        }
+        if (need == len) return TRUE;
+    }
+    return FALSE;
+}
+
+/* TRUE when <addr> lies inside an executable section of the main exe right after a call */
+static BOOL heat_is_call( ULONG_PTR addr )
+{
+    unsigned int i;
+
+    if (addr <= heat_code_lo || addr >= heat_code_hi) return FALSE;
+    for (i = 0; i < heat_code_nsecs; i++)
+    {
+        if (addr > heat_code_secs[i].lo && addr < heat_code_secs[i].hi)
+            return heat_is_call_bytes( (const unsigned char *)addr, (size_t)(addr - heat_code_secs[i].lo) );
+    }
+    return FALSE;
+}
+
+static void heat_site_add( struct heat_site *table, ULONG64 key, unsigned int h )
+{
+    ULONG64 seen;
+    unsigned int i;
+
     for (i = 0; i < 32; i++)
     {
-        struct heat_site *e = &heat_sites[kind][(h + i) & (HEAT_SITES - 1)];
+        struct heat_site *e = &table[(h + i) & (HEAT_SITES - 1)];
 
-        if (!(seen = __atomic_load_n( &e->addr, __ATOMIC_ACQUIRE )))
-            __atomic_compare_exchange_n( &e->addr, &seen, addr, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE );
+        if (!(seen = __atomic_load_n( &e->key, __ATOMIC_ACQUIRE )))
+            __atomic_compare_exchange_n( &e->key, &seen, key, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE );
         /* seen stays 0 when this thread took the slot */
-        if (!seen || seen == addr)
+        if (!seen || seen == key)
         {
-            __atomic_fetch_add( &e->n, 1, __ATOMIC_RELEASE );  /* after the address */
+            __atomic_fetch_add( &e->n, 1, __ATOMIC_RELEASE );  /* after the key */
             return;
         }
     }
 }
 
-/* the HEAT_SITE_TOP busiest sites of each kind, a line each: "lock_site <hex> <n>" */
+/* counts this thread's site of <kind> (HEAT_SITE_LOCK or HEAT_SITE_WAKE); touches no errno */
+static void heat_site( enum heat_site_kind kind )
+{
+    struct thread_data *data = get_thread_data();
+    const ULONG_PTR *sp, *top;
+    const ULONG64 *frame;
+    ULONG_PTR addr = 0, caller = 0;
+    ULONG64 key, x;
+    unsigned int i, h;
+
+    if (!heat_code_nsecs || !data || !data->teb || !(frame = (const ULONG64 *)get_syscall_frame( data ))) return;
+    sp = (const ULONG_PTR *)((frame[HEAT_SYSCALL_SP] + 7) & ~7ull);
+    top = data->teb->Tib.StackBase;
+    if (sp < (const ULONG_PTR *)data->teb->Tib.StackLimit || sp >= top) return;
+    for (i = 0; i < HEAT_SITE_WORDS && sp < top; i++, sp++)
+    {
+        if (!heat_is_call( *sp )) continue;
+        if (!addr) addr = *sp;
+        else { caller = *sp; break; }
+    }
+    if (!addr) return;
+    key = (ULONG64)(unsigned int)(addr - heat_code_base);
+    if (caller) key |= (ULONG64)(unsigned int)(caller - heat_code_base) << 32;
+    x = key;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    h = (unsigned int)((x ^ (x >> 31)) >> (64 - HEAT_SITE_BITS));
+    heat_site_add( heat_sites[kind], key, h );
+    if (data->tid && data->tid == __atomic_load_n( &heat_game_tid, __ATOMIC_ACQUIRE ))
+        heat_site_add( heat_sites[kind == HEAT_SITE_LOCK ? HEAT_SITE_GAME_LOCK : HEAT_SITE_GAME_WAKE], key, h );
+}
+
+/* the HEAT_SITE_TOP busiest sites of each kind, a line each: "<kind> <addr> <caller> <n>" */
 static int heat_sites_print( char *buf, size_t size )
 {
-    static const char * const names[HEAT_SITE_KINDS] = { "lock_site", "wake_site" };
+    static const char * const names[HEAT_SITE_KINDS] = { "lock_site", "wake_site", "game_lock_site", "game_wake_site" };
     static unsigned long long n[HEAT_SITES];  /* under heat_dump_mutex */
     unsigned int kind, i, k, best;
     int len = 0;
@@ -863,10 +983,15 @@ static int heat_sites_print( char *buf, size_t size )
         for (i = 0; i < HEAT_SITES; i++) n[i] = __atomic_load_n( &heat_sites[kind][i].n, __ATOMIC_ACQUIRE );
         for (k = 0; k < HEAT_SITE_TOP && len < size; k++)
         {
+            ULONG64 key;
+            unsigned long long addr, caller;
+
             for (best = HEAT_SITES, i = 0; i < HEAT_SITES; i++) if (n[i] && (best == HEAT_SITES || n[i] > n[best])) best = i;
             if (best == HEAT_SITES) break;
-            len += snprintf( buf + len, size - len, "%s %#llx %llu\n", names[kind],
-                             (unsigned long long)__atomic_load_n( &heat_sites[kind][best].addr, __ATOMIC_RELAXED ), n[best] );
+            key = __atomic_load_n( &heat_sites[kind][best].key, __ATOMIC_RELAXED );
+            addr = (unsigned long long)(heat_code_base + (unsigned int)key);
+            caller = (key >> 32) ? (unsigned long long)(heat_code_base + (unsigned int)(key >> 32)) : 0;
+            len += snprintf( buf + len, size - len, "%s %#llx %#llx %llu\n", names[kind], addr, caller, n[best] );
             n[best] = 0;
         }
     }
@@ -879,21 +1004,36 @@ static void heat_code_find(void)
     const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)peb->ImageBaseAddress;
     const IMAGE_NT_HEADERS64 *nt;
     const IMAGE_SECTION_HEADER *sec;
-    ULONG_PTR base = (ULONG_PTR)dos, lo = 0, hi = 0, s, e;
-    unsigned int i;
+    ULONG_PTR base = (ULONG_PTR)dos, lo = 0, hi = 0, img_end, s, e;
+    unsigned int i, n = 0;
 
     if (!dos || dos->e_magic != IMAGE_DOS_SIGNATURE) return;
     nt = (const IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return;
+    img_end = base + nt->OptionalHeader.SizeOfImage;
     sec = IMAGE_FIRST_SECTION( nt );
     for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
     {
+        ULONG size;
+
         if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        size = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
+        if (!size || sec[i].VirtualAddress >= nt->OptionalHeader.SizeOfImage) continue;
         s = base + sec[i].VirtualAddress;
-        e = s + sec[i].Misc.VirtualSize;
+        e = s + size;
+        if (e < s || e > img_end) e = img_end;
+        if (s >= e) continue;
+        if (n < HEAT_CODE_SECS)
+        {
+            heat_code_secs[n].lo = s;
+            heat_code_secs[n].hi = e;
+            n++;
+        }
         if (!hi || s < lo) lo = s;
         if (e > hi) hi = e;
     }
+    heat_code_base = base;
+    heat_code_nsecs = n;
     heat_code_lo = lo;
     heat_code_hi = hi;
 }
@@ -1407,8 +1547,14 @@ void heat_init(void)
     }
     /* jdrly/gw2-on-mac#43: the sampler's thread; its handler comes once FEX is loaded and checked */
     if ((mode & HEAT_PROF) && !heat_prof_init( dir && *dir ? dir : "/tmp" )) mode &= ~HEAT_PROF;
-    /* jdrly/gw2-on-mac#453, #468: watcher thread that promotes the active game thread */
-    if ((mode & HEAT_GAME_PRIO) && !heat_game_prio_init()) mode &= ~HEAT_GAME_PRIO;
+    /* jdrly/gw2-on-mac#453, #468, #483: watcher thread that finds the active game thread
+     * (for game_lock_site/game_wake_site under HEAT_COUNT, and Mach promotion under HEAT_GAME_PRIO) */
+    heat_game_prio_boost = !!(mode & HEAT_GAME_PRIO);
+    if ((mode & (HEAT_COUNT | HEAT_GAME_PRIO)) && !heat_game_prio_init())
+    {
+        heat_game_prio_boost = FALSE;
+        mode &= ~HEAT_GAME_PRIO;
+    }
     heat_mode = mode;
     /* the dumper prints the counters, and with the sampler FEX's counters */
     if (mode & (HEAT_COUNT | HEAT_PROF))
