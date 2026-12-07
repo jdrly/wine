@@ -60,11 +60,13 @@ program.
 ## GW2's two fullscreen modes against the decision
 
 The decision doesn't know the game's mode. It asks two things of the window: does Wine's last
-request make it borderless and cover exactly one screen, and are the displays captured. The Mac
-driver captures them to set a real display mode (`setMode:forDisplay:` in `cocoa_app.m`), and for
-any window covering a screen when its own option `CaptureDisplaysForFullscreen` is set, which is
-off unless set. A captured display logs `skipped (displays captured)` and leaves the window as it
-is today.
+request make it borderless and cover exactly one screen, and are the displays captured. Since
+jdrly/gw2-on-mac#488 (athei's `db6c3d1` / `b603f223093`), `setMode:forDisplay:` changes a display
+mode without capturing the displays, so `areDisplaysCaptured` is true only when the Mac driver's
+own option `CaptureDisplaysForFullscreen` is set (off unless set). A captured display logs
+`skipped (displays captured)` and leaves the window as it is today; a game that sets a real
+display mode without `CaptureDisplaysForFullscreen` is no longer skipped by that check (GW2 isn't
+affected because DXMT sets no mode for it below).
 
 - **Windowed Fullscreen.** The game's own borderless window covers the monitor, and no mode is
   set. It qualifies.
