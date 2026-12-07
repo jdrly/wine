@@ -46,7 +46,7 @@ without its `WINE_HEAT_` or `WINE_MACDRV_` prefix.
 | `dlls/ntdll/unix/signal_arm64.c` | `save_context`, `restore_context`, `NtSetContextThread`, `save_syscall_entry_frame`, `usr2_handler` | Uses `heat_cpsr_user_mask()` and `heat_cpsr_host_mask()` so NZCV bit 27 stays in saved ARM64 flags when on | `APFLG` | #463 |
 | `dlls/ntdll/unix/thread.c` | includes | Includes `heatprof.h` | `PROF` | #43 |
 | `dlls/ntdll/unix/thread.c` | `context_to_server` | Uses `heat_cpsr_user_mask()` on ARM64 `pstate` | `APFLG` | #463 |
-| `dlls/ntdll/unix/thread.c` | `pthread_exit_wrapper`, `spawn_thread` | Keeps the sampler's and game-priority watcher's lists of threads, and drops `game_prio` on target exit | `PROF`, `GAME_PRIO` | #43, #468 |
+| `dlls/ntdll/unix/thread.c` | `pthread_exit_wrapper`, `spawn_thread` | Keeps the sampler's and game-thread watcher's lists of threads, and drops `game_prio` on target exit | `PROF`, `GAME_PRIO`, `COUNT` | #43, #468, #483 |
 | `dlls/ntdll/unix/thread.c` | `abort_thread` | Releases the game-priority mutex if a thread is killed mid-server call | `GAME_PRIO` | #453 |
 | `dlls/ntdll/unix/thread.c` | `set_native_thread_name` | Gives the counters the thread's name | `COUNT` | #99 |
 | `dlls/ntdll/unix/thread.c` | `NtSetInformationThread` | Records the base priority a thread sets for itself, for the spin's scope and `ABOVE_NORMAL` exclusion, and keeps the game thread's Mach precedence across priority and boost changes | `SPIN`, `GAME_PRIO` | #45, #453, #468 |

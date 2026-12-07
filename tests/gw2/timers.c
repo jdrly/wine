@@ -16,8 +16,15 @@
  *    Since jdrly/gw2-on-mac#365 both start in locker(), the only start routine two threads share
  *    (cases 3 and 4 have a start routine per batch),
  *    and each stays after its rounds until two more blocks are in the request log, so a dump has
- *    read its CPU time. The counters file has a lock_site line inside lock_enter() and a wake_site
- *    line inside lock_leave(), the case's two calls into the critical section. On each of the
+ *    read its CPU time. Since jdrly/gw2-on-mac#483 lock_enter() calls EnterCriticalSection through
+ *    an x86-64 stub outside the exe that leaves two stale .text pointers (after NOPs and after an
+ *    FF /4 jmp) below the real return address, and the sleeper alternates sleep_enter_a() and
+ *    sleep_enter_b() into lock_enter(): the counters file has no stale pointer on any site line,
+ *    and has separate lock_site pairs for (lock_enter, sleep_enter_a) and (lock_enter,
+ *    sleep_enter_b), plus wake_site for (lock_leave, hold_leave). The main thread also runs a
+ *    contended lock batch against an ABOVE_NORMAL partner while it is the active game thread, and
+ *    game_lock_site / game_wake_site carry its (lock_enter, game_sleep_enter) and (lock_leave,
+ *    game_wake_leave) pairs without the locker() workers' pairs. On each of the
  *    case's threads lock_wait is at least lock_sleep_guest and cpu_sys_ms is above 0, and the
  *    sleepers' lock_guest_ buckets add up to lock_sleep_guest. Every workers row of the request
  *    log starts at locker(), the last has the case's threads, and the rows' lock_sleep,
@@ -99,6 +106,16 @@ static HANDLE thread( LPTHREAD_START_ROUTINE func, void *arg, DWORD *tid )
     return h;
 }
 
+static HANDLE thread_above_normal( LPTHREAD_START_ROUTINE func, void *arg, DWORD *tid )
+{
+    HANDLE h = CreateThread( NULL, 0, func, arg, CREATE_SUSPENDED, tid );
+    if (!h) FAIL( "CreateThread: error %lu", GetLastError() );
+    if (!SetThreadPriority( h, THREAD_PRIORITY_ABOVE_NORMAL ))
+        FAIL( "SetThreadPriority(ABOVE_NORMAL): error %lu", GetLastError() );
+    if (ResumeThread( h ) == (DWORD)-1) FAIL( "ResumeThread: error %lu", GetLastError() );
+    return h;
+}
+
 static void join( HANDLE h, const char *what )
 {
     DWORD code;
@@ -172,31 +189,149 @@ static void test_requests(void)
 
 /* 2: lock, a batch at a time */
 
-static CRITICAL_SECTION cs;
+static CRITICAL_SECTION cs, game_cs;
 static volatile LONG lock_go, lock_done, lock_finished;
+static volatile LONG game_go, game_done;
 static DWORD lock_holders[BATCHES], lock_sleepers[BATCHES];
-static int lock_batches;
+static int lock_batches, game_lock_batches;
 static HANDLE lock_park;              /* with counting: set once two dumps ran after a batch's rounds */
 static char req_log[MAX_PATH * 2];    /* with counting: heat-requests-<pid>.log */
 
 static void await_dumps( const char *path );
 
-/* Each call into the critical section has a function of its own, so the log's sites can be told
- * apart: a site of the case is a return address inside one of the two (jdrly/gw2-on-mac#365). The
- * empty asm after the call keeps the return address in the function: no tail call. */
-static __attribute__((noinline)) void lock_enter( CRITICAL_SECTION *c )
+/* jdrly/gw2-on-mac#483: pointers into .text whose preceding bytes are NOT an x86-64 call
+ * instruction (8 NOPs, and an FF /4 jmp rax). heat_site() must skip both. */
+static __attribute__((noinline)) const void *stale_nop_ptr(void)
 {
-    EnterCriticalSection( c );
+    const void *p;
+    __asm__(
+        "jmp 1f\n\t"
+        ".byte 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90\n"
+        "0:\n\t"
+        "nop\n"
+        "1:\n\t"
+        "lea 0b(%%rip), %0"
+        : "=r"(p)
+    );
+    return p;
+}
+
+static __attribute__((noinline)) const void *stale_jmp_ptr(void)
+{
+    const void *p;
+    __asm__(
+        "jmp 1f\n\t"
+        ".byte 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xff, 0xe0\n"
+        "0:\n\t"
+        "nop\n"
+        "1:\n\t"
+        "lea 0b(%%rip), %0"
+        : "=r"(p)
+    );
+    return p;
+}
+
+typedef void (WINAPI *enter_cs_fn)( CRITICAL_SECTION * );
+typedef void (*enter_stub_fn)( CRITICAL_SECTION *, enter_cs_fn, const void *, const void * );
+
+/* x86-64 stub copied into a VirtualAlloc'd page (outside the exe's code section, like an addon's
+ * critical-section hook): leaves two stale .text pointers below the real return address before
+ * calling EnterCriticalSection(rcx). Win64 ABI: rcx=cs, rdx=fn, r8=stale1, r9=stale2. */
+static const unsigned char enter_stub_code[] = {
+    0x48, 0x83, 0xec, 0x38,        /* sub rsp, 0x38 (shadow + 2 locals + 16-byte align) */
+    0x4c, 0x89, 0x44, 0x24, 0x20,  /* mov [rsp+0x20], r8  (stale_nop) */
+    0x4c, 0x89, 0x4c, 0x24, 0x28,  /* mov [rsp+0x28], r9  (stale_jmp) */
+    0xff, 0xd2,                    /* call rdx            (EnterCriticalSection) */
+    0x48, 0x83, 0xc4, 0x38,        /* add rsp, 0x38 */
+    0xc3                           /* ret */
+};
+static enter_stub_fn enter_stub;
+static enter_cs_fn pEnterCriticalSection;
+static const void *stale_nop, *stale_jmp;
+
+static void init_enter_stub(void)
+{
+    void *mem = VirtualAlloc( NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE );
+
+    if (!mem) FAIL( "VirtualAlloc: error %lu", GetLastError() );
+    memcpy( mem, enter_stub_code, sizeof(enter_stub_code) );
+    FlushInstructionCache( GetCurrentProcess(), mem, sizeof(enter_stub_code) );
+    enter_stub = (enter_stub_fn)mem;
+    pEnterCriticalSection = (enter_cs_fn)GetProcAddress( GetModuleHandleA( "kernel32.dll" ), "EnterCriticalSection" );
+    if (!pEnterCriticalSection) FAIL( "kernel32 has no EnterCriticalSection" );
+    stale_nop = stale_nop_ptr();
+    stale_jmp = stale_jmp_ptr();
+}
+
+/* Clears 256 bytes of unused stack below the caller's frame so no stale valid return address from
+ * an earlier sibling call sits in lock_enter()'s/lock_leave()'s uninitialized shadow space. */
+static __attribute__((noinline)) void scrub_stack(void)
+{
+    volatile ULONG_PTR buf[32];
+    unsigned int i;
+
+    for (i = 0; i < ARRAYSIZE(buf); i++) buf[i] = 0;
+    __asm__ __volatile__( "" : : "r"(buf) : "memory" );
+}
+
+#define LOCK_FUNC_SIZE 128  /* each aligned(128) site function below fits well within 128 bytes */
+
+static volatile LONG site_tag;
+
+/* Each call into the critical section and each caller wrapper has an aligned(128) function of its
+ * own, so the log's two-address sites can be told apart cleanly (jdrly/gw2-on-mac#365, #483). The
+ * empty asm after each call keeps the return address in the function: no tail call. */
+static __attribute__((noinline, aligned(128))) void lock_enter( CRITICAL_SECTION *c )
+{
+    enter_stub( c, pEnterCriticalSection, stale_nop, stale_jmp );
     __asm__ __volatile__( "" ::: "memory" );
 }
 
-static __attribute__((noinline)) void lock_leave( CRITICAL_SECTION *c )
+static __attribute__((noinline, aligned(128))) void lock_leave( CRITICAL_SECTION *c )
 {
     LeaveCriticalSection( c );
     __asm__ __volatile__( "" ::: "memory" );
 }
 
-#define LOCK_FUNC_SIZE 64  /* more than either function's code */
+static __attribute__((noinline, aligned(128))) void sleep_enter_a( CRITICAL_SECTION *c )
+{
+    InterlockedExchange( &site_tag, 1 );
+    scrub_stack();
+    lock_enter( c );
+    __asm__ __volatile__( "" ::: "memory" );
+}
+
+static __attribute__((noinline, aligned(128))) void sleep_enter_b( CRITICAL_SECTION *c )
+{
+    InterlockedExchange( &site_tag, 2 );
+    scrub_stack();
+    lock_enter( c );
+    __asm__ __volatile__( "" ::: "memory" );
+}
+
+static __attribute__((noinline, aligned(128))) void hold_leave( CRITICAL_SECTION *c )
+{
+    InterlockedExchange( &site_tag, 3 );
+    scrub_stack();
+    lock_leave( c );
+    __asm__ __volatile__( "" ::: "memory" );
+}
+
+static __attribute__((noinline, aligned(128))) void game_sleep_enter( CRITICAL_SECTION *c )
+{
+    InterlockedExchange( &site_tag, 4 );
+    scrub_stack();
+    lock_enter( c );
+    __asm__ __volatile__( "" ::: "memory" );
+}
+
+static __attribute__((noinline, aligned(128))) void game_wake_leave( CRITICAL_SECTION *c )
+{
+    InterlockedExchange( &site_tag, 5 );
+    scrub_stack();
+    lock_leave( c );
+    __asm__ __volatile__( "" ::: "memory" );
+}
 
 static DWORD hold(void)
 {
@@ -214,7 +349,7 @@ static DWORD hold(void)
             if (GetTickCount() - start > LIMIT_MS) return 2;
         }
         yields();
-        lock_leave( &cs );
+        hold_leave( &cs );
         if (!until( &lock_done, r )) return 3;
     }
     return 0;
@@ -227,7 +362,8 @@ static DWORD sleep_on(void)
     for (r = 1; r <= LOCK_ROUNDS; r++)
     {
         if (!until( &lock_go, r )) return 2;
-        lock_enter( &cs );
+        if (r & 1) sleep_enter_a( &cs );
+        else sleep_enter_b( &cs );
         lock_leave( &cs );
         InterlockedExchange( &lock_done, r );
     }
@@ -235,7 +371,9 @@ static DWORD sleep_on(void)
 }
 
 /* The holder (<arg> not NULL) and the sleeper start here, so that the request log's workers row
- * follows the two. With counting each stays after its rounds until a dump has read its CPU time. */
+ * follows the two. Both run at ABOVE_NORMAL (like GW2's job workers) so WINE_HEAT_GAME_PRIO's rule
+ * leaves them out of game_lock_site/game_wake_site. With counting each stays after its rounds
+ * until a dump has read its CPU time. */
 static DWORD WINAPI locker( void *arg )
 {
     DWORD ret = arg ? hold() : sleep_on();
@@ -253,8 +391,8 @@ static void lock_batch(void)
     lock_go = lock_done = lock_finished = 0;
     InitializeCriticalSection( &cs );
     if (lock_park) ResetEvent( lock_park );
-    h = thread( locker, (void *)1, &lock_holders[lock_batches] );
-    s = thread( locker, NULL, &lock_sleepers[lock_batches] );
+    h = thread_above_normal( locker, (void *)1, &lock_holders[lock_batches] );
+    s = thread_above_normal( locker, NULL, &lock_sleepers[lock_batches] );
     if (lock_park)
     {
         for (start = GetTickCount(); lock_finished < 2; Sleep( 1 ))
@@ -266,6 +404,85 @@ static void lock_batch(void)
     join( s, "the sleeper" );
     DeleteCriticalSection( &cs );
     lock_batches++;
+}
+
+/* Partner for the game-thread lock batch: runs at ABOVE_NORMAL with a start routine per batch so
+ * it neither competes for game_tid nor creates a workers row. */
+static DWORD WINAPI game_lock_partner( void *arg )
+{
+    DWORD start;
+    LONG r;
+
+    /* phase 1: partner holds game_cs so the main (game) thread sleeps in game_sleep_enter() */
+    for (r = 1; r <= LOCK_ROUNDS; r++)
+    {
+        EnterCriticalSection( &game_cs );
+        InterlockedExchange( &game_go, r );
+        for (start = GetTickCount(); *(volatile LONG *)&game_cs.LockCount < 1;)
+        {
+            SwitchToThread();
+            if (GetTickCount() - start > LIMIT_MS) return 2;
+        }
+        yields();
+        LeaveCriticalSection( &game_cs );
+        if (!until( &game_done, r )) return 3;
+    }
+    /* phase 2: main (game) thread holds game_cs and wakes partner in game_wake_leave() */
+    for (r = LOCK_ROUNDS + 1; r <= 2 * LOCK_ROUNDS; r++)
+    {
+        if (!until( &game_go, r )) return 4;
+        EnterCriticalSection( &game_cs );
+        LeaveCriticalSection( &game_cs );
+        InterlockedExchange( &game_done, r );
+    }
+    return 0;
+}
+
+BATCH_STARTS(game_lock_partner)
+
+static void game_lock_batch( BOOL counting )
+{
+    DWORD start;
+    HANDLE p;
+    LONG r;
+
+    /* On a retry batch after earlier helper threads exited, burn a short burst of CPU and wait
+     * past one 500 ms watcher tick so main is definitely selected as the active game thread. */
+    if (counting && game_lock_batches > 0)
+    {
+        LARGE_INTEGER freq, t0, t1;
+        QueryPerformanceFrequency( &freq );
+        QueryPerformanceCounter( &t0 );
+        do { QueryPerformanceCounter( &t1 ); } while ((t1.QuadPart - t0.QuadPart) * 1000 < freq.QuadPart * 25);
+        Sleep( 600 );
+    }
+
+    game_go = game_done = 0;
+    InitializeCriticalSection( &game_cs );
+    p = thread_above_normal( game_lock_partner_starts[game_lock_batches], NULL, NULL );
+    for (r = 1; r <= LOCK_ROUNDS; r++)
+    {
+        if (!until( &game_go, r )) FAIL( "game_lock phase 1 timed out at round %ld", r );
+        game_sleep_enter( &game_cs );
+        LeaveCriticalSection( &game_cs );
+        InterlockedExchange( &game_done, r );
+    }
+    for (r = LOCK_ROUNDS + 1; r <= 2 * LOCK_ROUNDS; r++)
+    {
+        EnterCriticalSection( &game_cs );
+        InterlockedExchange( &game_go, r );
+        for (start = GetTickCount(); *(volatile LONG *)&game_cs.LockCount < 1;)
+        {
+            SwitchToThread();
+            if (GetTickCount() - start > LIMIT_MS) FAIL( "game_lock phase 2 timed out waiting for partner at round %ld", r );
+        }
+        yields();
+        game_wake_leave( &game_cs );
+        if (!until( &game_done, r )) FAIL( "game_lock phase 2 timed out waiting for done at round %ld", r );
+    }
+    join( p, "the game-lock partner" );
+    DeleteCriticalSection( &game_cs );
+    game_lock_batches++;
 }
 
 /* 3: events */
@@ -581,11 +798,45 @@ static long long sum_buckets( const DWORD *tids, int n, const char *prefix )
     return total;
 }
 
+/* sum of counts on "<kind> <addr> <caller> <n>" lines whose <addr> is inside <func> and whose
+ * <caller> is inside <caller_func> (any caller when <caller_func> is NULL) */
+static long long site_pair( const char *kind, const void *func, const void *caller_func )
+{
+    ULONG_PTR lo = (ULONG_PTR)func, clo = (ULONG_PTR)caller_func, addr, caller;
+    const char *p = heat_text;
+    char key[32], *end;
+    size_t n = snprintf( key, sizeof(key), "\n%s ", kind );
+    long long total = 0;
+
+    while ((p = strstr( p, key )))
+    {
+        p += n;
+        addr = (ULONG_PTR)_strtoui64( p, &end, 16 );
+        if (end == p || *end != ' ') FAIL( "bad %s line (addr)", kind );
+        p = end + 1;
+        caller = (ULONG_PTR)_strtoui64( p, &end, 16 );
+        if (end == p || *end != ' ') FAIL( "bad %s line (caller)", kind );
+        if (addr >= lo && addr < lo + LOCK_FUNC_SIZE &&
+            (!caller_func || (caller >= clo && caller < clo + LOCK_FUNC_SIZE)))
+            total += _atoi64( end + 1 );
+    }
+    return total;
+}
+
 /* whether the counters show the sleeps and wakes each case needs */
 static BOOL lock_seen(void)
 {
     return sum( lock_sleepers, lock_batches, "lock_sleep" ) > 0 && sum_ms( lock_sleepers, lock_batches, "lock_ms" ) > 0 &&
-           sum( lock_holders, lock_batches, "alert_wake" ) > 0 && sum_ms( lock_holders, lock_batches, "alert_ms" ) > 0;
+           sum( lock_holders, lock_batches, "alert_wake" ) > 0 && sum_ms( lock_holders, lock_batches, "alert_ms" ) > 0 &&
+           site_pair( "lock_site", lock_enter, sleep_enter_a ) > 0 &&
+           site_pair( "lock_site", lock_enter, sleep_enter_b ) > 0 &&
+           site_pair( "wake_site", lock_leave, hold_leave ) > 0;
+}
+
+static BOOL game_lock_seen(void)
+{
+    return site_pair( "game_lock_site", lock_enter, game_sleep_enter ) > 0 &&
+           site_pair( "game_wake_site", lock_leave, game_wake_leave ) > 0;
 }
 
 static BOOL wake_seen(void)
@@ -610,43 +861,83 @@ static void start_and_name( DWORD tid, ULONG_PTR *start, char *name, size_t size
     snprintf( name, size, "%.*s", (int)strcspn( n, " \n" ), n );
 }
 
-/* the count on the "<kind> <hex> <n>" line of the counters file whose address is inside <func>,
- * 0 for none */
-static long long site( const char *kind, const void *func )
+/* Prints every site line, checks its 3-field format, and rejects stale code pointers (#483). */
+static void check_site_lines(void)
 {
-    ULONG_PTR lo = (ULONG_PTR)func, addr;
-    const char *p = heat_text;
-    char key[32], *end;
-    size_t n = snprintf( key, sizeof(key), "\n%s ", kind );
+    static const char * const kinds[] = { "lock_site", "wake_site", "game_lock_site", "game_wake_site" };
+    const char *p;
+    unsigned int k;
 
-    while ((p = strstr( p, key )))
+    for (p = heat_text; (p = strstr( p, "\n" )) && *++p;)
     {
-        p += n;
-        addr = (ULONG_PTR)_strtoui64( p, &end, 16 );
-        if (addr >= lo && addr < lo + LOCK_FUNC_SIZE) return _atoi64( end );
+        for (k = 0; k < ARRAYSIZE(kinds); k++)
+        {
+            size_t kn = strlen( kinds[k] );
+            ULONG_PTR addr, caller;
+            long long count;
+            char *end;
+            const char *q;
+
+            if (strncmp( p, kinds[k], kn ) || p[kn] != ' ') continue;
+            printf( "gw2 test timers: %.*s\n", (int)strcspn( p, "\n" ), p );
+            q = p + kn + 1;
+            addr = (ULONG_PTR)_strtoui64( q, &end, 16 );
+            if (end == q || *end != ' ' || !addr) FAIL( "bad %s addr: %.*s", kinds[k], (int)strcspn( p, "\n" ), p );
+            q = end + 1;
+            caller = (ULONG_PTR)_strtoui64( q, &end, 16 );
+            if (end == q || *end != ' ') FAIL( "bad %s caller: %.*s", kinds[k], (int)strcspn( p, "\n" ), p );
+            q = end + 1;
+            count = strtoll( q, &end, 10 );
+            if (end == q || (*end != '\n' && *end != '\0') || count <= 0)
+                FAIL( "bad %s count: %.*s", kinds[k], (int)strcspn( p, "\n" ), p );
+            if (addr == (ULONG_PTR)stale_nop || caller == (ULONG_PTR)stale_nop ||
+                addr == (ULONG_PTR)stale_jmp || caller == (ULONG_PTR)stale_jmp)
+                FAIL( "%s logged stale code pointer %#llx / %#llx (stale_nop=%p stale_jmp=%p)",
+                      kinds[k], (unsigned long long)addr, (unsigned long long)caller, stale_nop, stale_jmp );
+            break;
+        }
     }
-    return 0;
 }
 
-/* case 2's lines of jdrly/gw2-on-mac#365: the sites, each thread's CPU time, and lock_wait */
+/* case 2's lines of jdrly/gw2-on-mac#365 and #483: sites, game sites, CPU time, and lock_wait */
 static void check_lock_365(void)
 {
-    const char *p;
-    long long lock_sites, wake_sites, wait, guest;
+    long long lock_a, lock_b, lock_game, wake_hold, wake_game;
+    long long game_lock, game_lock_a, game_lock_b, game_wake, game_wake_hold;
+    long long wait, guest;
     double user, sys;
     int i, j;
 
-    for (p = heat_text; (p = strstr( p, "\n" )) && *++p;)
-        if (!strncmp( p, "lock_site ", 10 ) || !strncmp( p, "wake_site ", 10 ))
-            printf( "gw2 test timers: %.*s\n", (int)strcspn( p, "\n" ), p );
-    lock_sites = site( "lock_site", lock_enter );
-    wake_sites = site( "wake_site", lock_leave );
-    printf( "gw2 test timers: lock sites: lock_site in lock_enter() at %p %lld, wake_site in lock_leave() at %p %lld; "
-            "the sleepers' lock_sleep_guest %lld buckets %lld lock_guest_ms %.3f\n", lock_enter, lock_sites, lock_leave,
-            wake_sites, sum( lock_sleepers, lock_batches, "lock_sleep_guest" ), sum_buckets( lock_sleepers, lock_batches, "lock_guest" ),
+    check_site_lines();
+    lock_a = site_pair( "lock_site", lock_enter, sleep_enter_a );
+    lock_b = site_pair( "lock_site", lock_enter, sleep_enter_b );
+    lock_game = site_pair( "lock_site", lock_enter, game_sleep_enter );
+    wake_hold = site_pair( "wake_site", lock_leave, hold_leave );
+    wake_game = site_pair( "wake_site", lock_leave, game_wake_leave );
+    game_lock = site_pair( "game_lock_site", lock_enter, game_sleep_enter );
+    game_lock_a = site_pair( "game_lock_site", lock_enter, sleep_enter_a );
+    game_lock_b = site_pair( "game_lock_site", lock_enter, sleep_enter_b );
+    game_wake = site_pair( "game_wake_site", lock_leave, game_wake_leave );
+    game_wake_hold = site_pair( "game_wake_site", lock_leave, hold_leave );
+    printf( "gw2 test timers: lock sites: lock_enter(%p) from a(%p)=%lld b(%p)=%lld game(%p)=%lld; "
+            "wake_site lock_leave(%p) from hold(%p)=%lld game(%p)=%lld; "
+            "game_lock_site game=%lld a=%lld b=%lld; game_wake_site game=%lld hold=%lld; "
+            "stale_nop=%p stale_jmp=%p; "
+            "the sleepers' lock_sleep_guest %lld buckets %lld lock_guest_ms %.3f\n",
+            lock_enter, sleep_enter_a, lock_a, sleep_enter_b, lock_b, game_sleep_enter, lock_game,
+            lock_leave, hold_leave, wake_hold, game_wake_leave, wake_game,
+            game_lock, game_lock_a, game_lock_b, game_wake, game_wake_hold, stale_nop, stale_jmp,
+            sum( lock_sleepers, lock_batches, "lock_sleep_guest" ), sum_buckets( lock_sleepers, lock_batches, "lock_guest" ),
             sum_ms( lock_sleepers, lock_batches, "lock_guest_ms" ) );
-    if (!lock_sites) FAIL( "no lock_site line inside lock_enter()" );
-    if (!wake_sites) FAIL( "no wake_site line inside lock_leave()" );
+    if (!lock_a) FAIL( "no lock_site pair (lock_enter, sleep_enter_a)" );
+    if (!lock_b) FAIL( "no lock_site pair (lock_enter, sleep_enter_b)" );
+    if (!lock_game) FAIL( "no lock_site pair (lock_enter, game_sleep_enter)" );
+    if (!wake_hold) FAIL( "no wake_site pair (lock_leave, hold_leave)" );
+    if (!wake_game) FAIL( "no wake_site pair (lock_leave, game_wake_leave)" );
+    if (!game_lock) FAIL( "no game_lock_site pair (lock_enter, game_sleep_enter)" );
+    if (game_lock_a || game_lock_b) FAIL( "worker lock_site leaked into game_lock_site (a=%lld b=%lld)", game_lock_a, game_lock_b );
+    if (!game_wake) FAIL( "no game_wake_site pair (lock_leave, game_wake_leave)" );
+    if (game_wake_hold) FAIL( "worker wake_site leaked into game_wake_site (hold=%lld)", game_wake_hold );
     if (sum_buckets( lock_sleepers, lock_batches, "lock_guest" ) != sum( lock_sleepers, lock_batches, "lock_sleep_guest" ))
         FAIL( "the lock_guest buckets don't add up to lock_sleep_guest" );
     for (i = 0; i < lock_batches; i++)
@@ -839,6 +1130,7 @@ int main(void)
     int i;
 
     setvbuf( stdout, NULL, _IONBF, 0 );
+    init_enter_stub();
     if (!(sem = CreateSemaphoreW( NULL, 0, 0x7fffffff, NULL ))) FAIL( "CreateSemaphore: error %lu", GetLastError() );
     for (i = 0; i < RELEASES; i++)
         if (!ReleaseSemaphore( sem, 1, NULL )) FAIL( "ReleaseSemaphore: error %lu", GetLastError() );
@@ -853,6 +1145,7 @@ int main(void)
         if (!(lock_park = CreateEventW( NULL, TRUE, FALSE, NULL ))) FAIL( "CreateEvent: error %lu", GetLastError() );
     }
 
+    game_lock_batch( counting );
     test_requests();
     test_alone();
     test_name();
@@ -866,16 +1159,19 @@ int main(void)
     {
         for (;;)
         {
-            BOOL lock, wake, wait;
+            BOOL lock, game_lock, wake, wait;
 
             await_dumps( path );
             load_heat();
             lock = lock_seen() || lock_batches == BATCHES;
+            game_lock = game_lock_seen() || game_lock_batches == BATCHES;
             wake = wake_seen() || wake_batches == BATCHES;
             wait = wait_seen() || wait_batches == BATCHES;
-            if (lock && wake && wait) break;
-            printf( "gw2 test timers: another batch of%s%s%s\n", lock ? "" : " lock", wake ? "" : " events", wait ? "" : " waits" );
+            if (lock && game_lock && wake && wait) break;
+            printf( "gw2 test timers: another batch of%s%s%s%s\n", lock ? "" : " lock",
+                    game_lock ? "" : " game_lock", wake ? "" : " events", wait ? "" : " waits" );
             if (!lock) lock_batch();
+            if (!game_lock) game_lock_batch( counting );
             if (!wake) wake_batch();
             if (!wait) wait_batch();
         }
