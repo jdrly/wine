@@ -26,8 +26,10 @@
 
 #include "config.h"
 #include "macdrv.h"
+#include "surface_frame.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(bitblt);
+WINE_DECLARE_DEBUG_CHANNEL(macsurface);
 
 static inline int get_dib_stride(int width, int bpp)
 {
@@ -48,6 +50,14 @@ struct macdrv_window_surface
     IOSurfaceRef            front_buffer;
     IOSurfaceRef            back_buffer;
     vImage_Buffer           shape_mask;
+    /* GW2 on Mac, WINE_MACDRV_SURFACE=copy,skip: the copy Cocoa was last given and what came
+       with it. Only the flush and the destroy touch these, under win32u's surface lock. win32u
+       allocates the struct zeroed, so a new surface has shown nothing. */
+    CFDataRef               shown_bits;
+    struct surface_frame    shown;
+    /* the macsurface channel's counts */
+    UINT                    flushes, skipped;
+    DWORD                   counted;    /* when the last 600 flushes started, NtGetTickCount */
 };
 
 static struct macdrv_window_surface *get_mac_surface(struct window_surface *surface);
@@ -154,6 +164,7 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
 {
     struct macdrv_window_surface *surface = get_mac_surface(window_surface);
     IOSurfaceRef io_surface = surface->back_buffer;
+    struct surface_frame frame;
     bool use_alpha = !!window_surface->alpha_mask;
     struct macdrv_win_data *data;
     RECT surface_rect = *rect, dirty_rect = *dirty, view_rect = {0};
@@ -199,9 +210,6 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
     }
     IOSurfaceUnlock(io_surface, 0, NULL);
 
-    surface->back_buffer = surface->front_buffer;
-    surface->front_buffer = io_surface;
-
     if ((data = get_win_data(window_surface->hwnd)))
     {
         have_view_rect = TRUE;
@@ -218,7 +226,39 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
     }
     OffsetRect(&dirty_rect, surface_rect.left, surface_rect.top);
 
-    macdrv_window_set_io_surface(surface->window, io_surface, cgrect_from_rect(surface_rect), cgrect_from_rect(dirty_rect));
+    /* jdrly/gw2-on-mac#57: IOSurface already copies the pixels. Only swap on hand-over. */
+    frame = (struct surface_frame){color_bits, color_info->bmiHeader.biSizeImage, use_alpha,
+                                  surface_rect.left, surface_rect.top, surface_rect.right, surface_rect.bottom};
+    if (surface_skip && surface_frame_is_shown(&surface->shown, &frame, shape_changed))
+        surface->skipped++;
+    else
+    {
+        if (surface_skip)
+        {
+            if (surface->shown_bits) CFRelease(surface->shown_bits);
+            surface->shown_bits = CFDataCreate(kCFAllocatorDefault, color_bits, frame.size);
+            surface->shown = frame;
+            surface->shown.bits = surface->shown_bits ? CFDataGetBytePtr(surface->shown_bits) : NULL;
+        }
+        surface->back_buffer = surface->front_buffer;
+        surface->front_buffer = io_surface;
+        macdrv_window_set_io_surface(surface->window, io_surface, cgrect_from_rect(surface_rect), cgrect_from_rect(dirty_rect));
+    }
+
+    if (TRACE_ON(macsurface))
+    {
+        DWORD now = NtGetTickCount();
+
+        if (!surface->flushes) surface->counted = now;
+        if (!(++surface->flushes % 600))
+        {
+            TRACE_(macsurface)("hwnd %p %dx%d: %u flushes, %u skipped, the last 600 in %u.%03u s\n",
+                               window_surface->hwnd, (int)color_info->bmiHeader.biWidth,
+                               abs(color_info->bmiHeader.biHeight), surface->flushes, surface->skipped,
+                               (now - surface->counted) / 1000, (now - surface->counted) % 1000);
+            surface->counted = now;
+        }
+    }
 
     if (data)
     {
@@ -261,6 +301,7 @@ static void macdrv_surface_destroy(struct window_surface *window_surface)
     struct macdrv_window_surface *surface = get_mac_surface(window_surface);
 
     TRACE("freeing %p\n", surface);
+    if (surface->shown_bits) CFRelease(surface->shown_bits);
     free(surface->shape_mask.data);
     if (surface->back_buffer) CFRelease(surface->back_buffer);
     if (surface->front_buffer) CFRelease(surface->front_buffer);
