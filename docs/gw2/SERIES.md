@@ -19,6 +19,8 @@
 - In `mach-ports` (#513) I keep the startup port pair and `init_process_done` together
   under a per-prefix lock in my `ntdll.so`. I take the same lock for D3DKMT Mach ports.
   I run `startup.exe` once in matrix block 2 against Mach9 0.7.0's wineserver.
+- In `counters` (#483, #484) I use one game thread and epoch for sites and requests.
+  I count semaphore gaps, credits and wake outcomes and separate empty alert wakes.
 
 ## Historical topic decisions on Mach9 0.4.0
 

@@ -3732,11 +3732,11 @@ NTSTATUS WINAPI NtAlertThreadByThreadId( HANDLE tid )
             heat_count( HC_ALERT );
             return STATUS_SUCCESS;
         }
-        /* jdrly/gw2-on-mac#99: the wake call, timed while counting, and since #365 whether it
-         * found the thread asleep */
+        /* jdrly/gw2-on-mac#99: the wake call, timed while counting, and since #484 I separate an
+         * empty wake from other errors */
         start = heat_start();
         ret = futex_wake_one( futex );
-        if (start) heat_alert_woke( ret != -1 || errno != ENOENT, start );
+        if (start) heat_alert_woke( ret == -1 ? errno : 0, start );
         return STATUS_SUCCESS;
     }
 #elif defined(HAVE_KQUEUE)

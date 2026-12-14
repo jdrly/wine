@@ -36,8 +36,8 @@
  *   set_queue_mask poll 0 nopoll 100
  *
  * from and to are seconds since heat_init, time is the end in seconds since 1970. A thread's first
- * block starts at 0. The game thread is the row with the most semaphore releases, the session
- * report's rule, and its block comes first. The hook runs on the row's own thread with the server's signals blocked, so only
+ * block starts at 0. I print the game thread's block first, after the same tid and epoch as
+ * the sites. The hook runs on the row's own thread with the server's signals blocked, so only
  * the dumper reads a row while it changes.
  *
  * Since jdrly/gw2-on-mac#365 a dump ends in one workers row when there are workers:
@@ -258,8 +258,39 @@ static ULONG_PTR heat_workers_start( unsigned int rows, unsigned int game )
     return best;
 }
 
-/* the workers row into <buf>: the counters and timers of the workers' rows that changed since
- * each row's last workers row, added up; returns its length, 0 without workers */
+static int heat_producers( char *buf, size_t size, unsigned int rows, unsigned int game, ULONG_PTR workers )
+{
+    static const char * const groups[] = { "game", "workers", "other" };
+#define HEAT_FIELD(name) #name,
+    static const char * const names[] = { HEAT_PRODUCER_FIELDS(HEAT_FIELD) };
+#undef HEAT_FIELD
+    unsigned long long sums[3][HP_NB] = {0}, delta[HP_NB];
+    unsigned int i, j, group;
+    int len = 0;
+
+    for (i = 0; i < rows; i++)
+    {
+        group = i == game ? 0 : workers && __atomic_load_n( &heat_rows[i].start, __ATOMIC_RELAXED ) == workers ? 1 : 2;
+        heat_req_delta( delta, heat_rows[i].producer, heat_reqs_prev[i].producer, HP_NB );
+        for (j = 0; j < HP_NB; j++) sums[group][j] += delta[j];
+    }
+    for (group = 0; group < ARRAY_SIZE(groups) && len < size; group++)
+    {
+        len += snprintf( buf + len, size - len, "producer %s", groups[group] );
+        for (j = 0; j < ARRAY_SIZE(names) && len < size; j++)
+            len += snprintf( buf + len, size - len, " %s %llu", names[j], sums[group][j] );
+        for (i = HP_release_gap; i <= HP_wake_gap && len < size; i += 8)
+        {
+            len += snprintf( buf + len, size - len, "\n%s_gap_us %s", i == HP_release_gap ? "release" : "wake", groups[group] );
+            for (j = 0; j < 8 && len < size; j++)
+                len += snprintf( buf + len, size - len, " %llu", sums[group][i + j] );
+        }
+        if (len < size) len += snprintf( buf + len, size - len, "\n" );
+    }
+    return len < size ? len : size - 1;
+}
+
+/* I print the producer deltas, then the workers row when I found a shared start. */
 int heat_req_workers( char *buf, size_t size, unsigned int rows, unsigned int game, double now )
 {
     static double printed;  /* the end of the last workers row */
@@ -269,7 +300,8 @@ int heat_req_workers( char *buf, size_t size, unsigned int rows, unsigned int ga
     unsigned int i, k, n = 0;
     int len;
 
-    if (!start) return 0;
+    len = heat_producers( buf, size, rows, game, start );
+    if (!start) return len;
     for (i = 0; i < rows; i++)
     {
         if (__atomic_load_n( &heat_rows[i].start, __ATOMIC_RELAXED ) != start) continue;
@@ -288,7 +320,7 @@ int heat_req_workers( char *buf, size_t size, unsigned int rows, unsigned int ga
         }
         n++;
     }
-    len = snprintf( buf, size, "workers start %#llx threads %u from %.1f to %.1f", (unsigned long long)start, n,
+    len += snprintf( buf + len, size - len, "workers start %#llx threads %u from %.1f to %.1f", (unsigned long long)start, n,
                     printed, now );
     printed = now;
     for (k = 0; k < HC_NB && len < size; k++)

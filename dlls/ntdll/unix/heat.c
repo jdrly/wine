@@ -102,9 +102,25 @@
  *                                       taken through a small helper are told apart by the
  *                                       helper's caller (heat_site())
  *   wake_site <addr> <caller> <n>       an alert's wake call outside the emulator, the same way
- *   game_lock_site <addr> <caller> <n>  lock_site for the game thread only (the thread
- *                                       WINE_HEAT_GAME_PRIO's rule picks)
- *   game_wake_site <addr> <caller> <n>  wake_site for the game thread only
+ *   game_lock_site <addr> <caller> <n>  lock_site for the current game epoch only
+ *   game_wake_site <addr> <caller> <n>  wake_site for the current game epoch only
+ *
+ * I print "game tid <hex> epoch <n>" before the sites and the first requests block. In count
+ * mode alone I pick the unnamed thread with the most releases since the last watcher tick,
+ * breaking ties by CPU time. I keep that producer across quiet ticks. Before any releases I
+ * use CPU activity, leaving out ABOVE_NORMAL workers. With GAME_PRIO I follow its target.
+ * Epoch 0 means I fall back to the first row without sites. I pack the epoch above the low 40
+ * count bits so a late update from the previous thread can't add to the new thread's count.
+ *
+ * In heat-requests (#484) I group each interval's producer deltas by row at the dump (game,
+ * workers as in heatreq.c, other). I count single and larger semaphore posts, credits,
+ * prior count, multiple_waiters (multi) and reference class (ref) at release. I time first
+ * and later calls separately in ns, count wake-one/all successes, empty calls and errors,
+ * and count would_skip_zero when an ordered read just before the call already sees zero.
+ * alert_woke, alert_empty (ENOENT, including pre-park calls) and alert_error cover alerts.
+ * release_gap_us and wake_gap_us count gaps since the preceding release or wake on the same
+ * thread and slot. I keep 32 slots per kind, dropping history on collision. Only a first wake
+ * contributes a gap. The eight bins end at 2, 5, 10, 20, 50, 100, 500 us inclusive and above.
  *
  * Since jdrly/gw2-on-mac#368 a thread's line has "spin 1" or "spin 0" before "start": 1 when the
  * lock spin's scope took the thread at its last lock wait, 0 when it left it out, before its first
@@ -134,6 +150,7 @@
 
 #include "config.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -208,6 +225,8 @@ static __thread BOOL heat_game_prio_locked;
 static __thread DWORD heat_game_prio_target_tid;
 static DWORD heat_main_tid;
 static DWORD heat_game_tid;
+static unsigned long long heat_selection;
+static unsigned int heat_epoch;
 static int heat_game_entry = -1;
 static int heat_game_saved_imp;
 static BOOL heat_game_boosted;
@@ -326,6 +345,7 @@ static void heat_game_prio_clear_target_locked( mach_port_t *out_port )
 {
     *out_port = heat_game_port;
     heat_game_port = MACH_PORT_NULL;
+    if (heat_mode & HEAT_COUNT) __atomic_store_n( &heat_selection, 0, __ATOMIC_RELEASE );
     __atomic_store_n( &heat_game_tid, 0, __ATOMIC_RELEASE );
     heat_game_entry = -1;
     heat_game_boosted = FALSE;
@@ -336,6 +356,7 @@ static void heat_game_prio_clear_target_locked( mach_port_t *out_port )
 static void heat_game_prio_clear_target_locked( unsigned int *out_port )
 {
     *out_port = 0;
+    if (heat_mode & HEAT_COUNT) __atomic_store_n( &heat_selection, 0, __ATOMIC_RELEASE );
     __atomic_store_n( &heat_game_tid, 0, __ATOMIC_RELEASE );
     heat_game_entry = -1;
     heat_game_boosted = FALSE;
@@ -532,6 +553,15 @@ void heat_game_prio_abort(void)
     mutex_unlock( &heat_game_prio_mutex );
 }
 
+static unsigned int heat_port_row( unsigned int port )
+{
+    unsigned int i, rows = __atomic_load_n( &heat_nrows, __ATOMIC_RELAXED );
+
+    for (i = 0; i < rows && i < HEAT_ROWS; i++)
+        if (__atomic_load_n( &heat_rows[i].port, __ATOMIC_ACQUIRE ) == port) return i;
+    return HEAT_ROWS;
+}
+
 static void heat_game_prio_retarget(void)
 {
 #ifdef __APPLE__
@@ -542,6 +572,7 @@ static void heat_game_prio_retarget(void)
         unsigned long long gen, utid, cpu;
         DWORD              tid;
         mach_port_t        port;
+        unsigned int       row;
         int                imp;
         unsigned char      alive, named, imp_ok;
     } seen[HEAT_GAME_THREADS];
@@ -549,7 +580,9 @@ static void heat_game_prio_retarget(void)
     unsigned int n = 0, i;
     int cur_idx = -1, best_idx = -1, best_other_idx = -1, pick = -1;
     unsigned long long cur_d = 0, best_d = 0, best_other_d = 0;
-    BOOL cur_seen = FALSE;
+    BOOL cur_seen = FALSE, cur_producer = FALSE;
+    unsigned long long most = 0, producer_cpu = 0;
+    int producer = -1;
 
     pthread_mutex_lock( &heat_game_list_mutex );
     for (i = 0; i < heat_game_high; i++)
@@ -588,6 +621,7 @@ static void heat_game_prio_retarget(void)
         if (proc_pidinfo( getpid(), PROC_PIDTHREADID64INFO, seen[i].utid, &pti, sizeof(pti) ) != sizeof(pti))
             continue;
         seen[i].alive = 1;
+        if (heat_mode & HEAT_COUNT) seen[i].row = heat_port_row( seen[i].port );
         seen[i].cpu = pti.pth_user_time + pti.pth_system_time;
         seen[i].named = pti.pth_name[0] != 0;
         if (thread_policy_get( seen[i].port, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&prec,
@@ -616,7 +650,26 @@ static void heat_game_prio_retarget(void)
         eligible = !seen[i].named;
         if (eligible && e->has_base_prio && e->base_prio == HEAT_BASE_PRIO_ABOVE_NORMAL && !e->is_main)
             eligible = FALSE;
-        if (eligible && (!is_cur || !heat_game_prio_boost) && !e->is_main && seen[i].imp_ok && seen[i].imp > 0)
+        if (!heat_game_prio_boost)
+        {
+            struct heat_row *row;
+            unsigned long long releases, delta;
+
+            if (seen[i].row == HEAT_ROWS) continue;
+            row = &heat_rows[seen[i].row];
+            releases = __atomic_load_n( &row->c[HC_RELEASE], __ATOMIC_RELAXED );
+            delta = releases - row->sampled_releases;
+            row->sampled_releases = releases;
+            if (!e->is_main && seen[i].imp_ok && seen[i].imp == 5) eligible = FALSE;
+            if (eligible && delta && (delta > most || (delta == most && d > producer_cpu)))
+            {
+                producer = i;
+                most = delta;
+                producer_cpu = d;
+            }
+            if (is_cur && releases) cur_producer = TRUE;
+        }
+        else if (!is_cur && !e->is_main && seen[i].imp_ok && seen[i].imp > 0)
             eligible = FALSE;
 
         if (!eligible) continue;
@@ -643,11 +696,15 @@ static void heat_game_prio_retarget(void)
         heat_game_prio_clear_target_locked( &old_port );
     }
 
-    if (heat_game_entry == -1)
+    if (producer != -1)
+    {
+        if (producer != cur_idx) pick = producer;
+    }
+    else if (heat_game_entry == -1)
     {
         pick = best_idx;
     }
-    else if (best_other_idx != -1 && best_other_d >= HEAT_GAME_PRIO_SWITCH_NS && best_other_d / 2 > cur_d)
+    else if (!cur_producer && best_other_idx != -1 && best_other_d >= HEAT_GAME_PRIO_SWITCH_NS && best_other_d / 2 > cur_d)
     {
         if (heat_game_prio_boost) heat_game_prio_restore_locked();
         heat_game_prio_clear_target_locked( &old_port );
@@ -678,6 +735,15 @@ static void heat_game_prio_retarget(void)
                 heat_game_saved_imp = 0;
             }
         }
+    }
+    if ((heat_mode & HEAT_COUNT) && heat_game_entry != -1)
+    {
+        unsigned int row = seen[pick != -1 ? pick : cur_idx].row;
+        unsigned long long old = __atomic_load_n( &heat_selection, __ATOMIC_RELAXED );
+
+        if (row == HEAT_ROWS) __atomic_store_n( &heat_selection, 0, __ATOMIC_RELEASE );
+        else if (!old || (unsigned int)old != row)
+            __atomic_store_n( &heat_selection, (unsigned long long)++heat_epoch << 32 | row, __ATOMIC_RELEASE );
     }
     pthread_mutex_unlock( &heat_game_list_mutex );
     pthread_mutex_unlock( &heat_game_prio_mutex );
@@ -750,7 +816,7 @@ struct heat_row *heat_row_new(void)
     __atomic_store_n( &heat_self->start, (ULONG_PTR)data->start, __ATOMIC_RELAXED );
     __atomic_store_n( &heat_self->tid, data->tid, __ATOMIC_RELAXED );
     /* jdrly/gw2-on-mac#365: a Mach trap, safe in a signal handler too */
-    __atomic_store_n( &heat_self->port, mach_thread_self(), __ATOMIC_RELAXED );
+    __atomic_store_n( &heat_self->port, mach_thread_self(), __ATOMIC_RELEASE );
     return heat_self;
 }
 
@@ -917,7 +983,7 @@ static BOOL heat_is_call( ULONG_PTR addr )
     return FALSE;
 }
 
-static void heat_site_add( struct heat_site *table, ULONG64 key, unsigned int h )
+static void heat_site_add( struct heat_site *table, ULONG64 key, unsigned int h, unsigned int epoch )
 {
     ULONG64 seen;
     unsigned int i;
@@ -931,7 +997,19 @@ static void heat_site_add( struct heat_site *table, ULONG64 key, unsigned int h 
         /* seen stays 0 when this thread took the slot */
         if (!seen || seen == key)
         {
-            __atomic_fetch_add( &e->n, 1, __ATOMIC_RELEASE );  /* after the key */
+            unsigned long long old, next;
+
+            if (!epoch)
+            {
+                __atomic_fetch_add( &e->n, 1, __ATOMIC_RELEASE );
+                return;
+            }
+            old = __atomic_load_n( &e->n, __ATOMIC_RELAXED );
+            do
+            {
+                if ((old >> 40) > epoch) return;
+                next = (old >> 40) == epoch ? old + 1 : ((unsigned long long)epoch << 40) | 1;
+            } while (!__atomic_compare_exchange_n( &e->n, &old, next, FALSE, __ATOMIC_RELEASE, __ATOMIC_RELAXED ));
             return;
         }
     }
@@ -944,7 +1022,7 @@ static void heat_site( enum heat_site_kind kind )
     const ULONG_PTR *sp, *top;
     const ULONG64 *frame;
     ULONG_PTR addr = 0, caller = 0;
-    ULONG64 key, x;
+    ULONG64 key, x, selection;
     unsigned int i, h;
 
     if (!heat_code_nsecs || !data || !data->teb || !(frame = (const ULONG64 *)get_syscall_frame( data ))) return;
@@ -964,13 +1042,15 @@ static void heat_site( enum heat_site_kind kind )
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
     h = (unsigned int)((x ^ (x >> 31)) >> (64 - HEAT_SITE_BITS));
-    heat_site_add( heat_sites[kind], key, h );
-    if (data->tid && data->tid == __atomic_load_n( &heat_game_tid, __ATOMIC_ACQUIRE ))
-        heat_site_add( heat_sites[kind == HEAT_SITE_LOCK ? HEAT_SITE_GAME_LOCK : HEAT_SITE_GAME_WAKE], key, h );
+    heat_site_add( heat_sites[kind], key, h, 0 );
+    selection = __atomic_load_n( &heat_selection, __ATOMIC_ACQUIRE );
+    if (selection && heat_self == &heat_rows[(unsigned int)selection])
+        heat_site_add( heat_sites[kind == HEAT_SITE_LOCK ? HEAT_SITE_GAME_LOCK : HEAT_SITE_GAME_WAKE],
+                       key, h, selection >> 32 );
 }
 
 /* the HEAT_SITE_TOP busiest sites of each kind, a line each: "<kind> <addr> <caller> <n>" */
-static int heat_sites_print( char *buf, size_t size )
+static int heat_sites_print( char *buf, size_t size, unsigned int epoch )
 {
     static const char * const names[HEAT_SITE_KINDS] = { "lock_site", "wake_site", "game_lock_site", "game_wake_site" };
     static unsigned long long n[HEAT_SITES];  /* under heat_dump_mutex */
@@ -979,7 +1059,12 @@ static int heat_sites_print( char *buf, size_t size )
 
     for (kind = 0; kind < HEAT_SITE_KINDS; kind++)
     {
-        for (i = 0; i < HEAT_SITES; i++) n[i] = __atomic_load_n( &heat_sites[kind][i].n, __ATOMIC_ACQUIRE );
+        for (i = 0; i < HEAT_SITES; i++)
+        {
+            n[i] = __atomic_load_n( &heat_sites[kind][i].n, __ATOMIC_ACQUIRE );
+            if (kind >= HEAT_SITE_GAME_LOCK)
+                n[i] = (n[i] >> 40) == epoch ? n[i] & ((1ull << 40) - 1) : 0;
+        }
         for (k = 0; k < HEAT_SITE_TOP && len < size; k++)
         {
             ULONG64 key;
@@ -1111,9 +1196,9 @@ void heat_lock_called(void)
     if (heat_in_guest()) heat_add( HC_LOCK_WAIT );
 }
 
-/* NtAlertThreadByThreadId's wake call returned, <found> FALSE when no thread slept on the alert
+/* NtAlertThreadByThreadId's wake call returned, <error> ENOENT when no thread slept on the alert
  * (jdrly/gw2-on-mac#365) */
-void heat_alert_woke( BOOL found, unsigned long long start )
+void heat_alert_woke( int error, unsigned long long start )
 {
     struct heat_row *row = heat_row();
 
@@ -1121,7 +1206,8 @@ void heat_alert_woke( BOOL found, unsigned long long start )
     heat_bump( &row->c[HC_ALERT], 1 );
     heat_bump( &row->c[HC_ALERT_WAKE], 1 );
     heat_bump( &row->t[HT_ALERT], heat_now() - start );
-    if (!found) heat_bump( &row->c[HC_ALERT_WAKE_NONE], 1 );
+    if (error == ENOENT) heat_bump( &row->c[HC_ALERT_WAKE_NONE], 1 );
+    heat_bump( &row->producer[!error ? HP_alert_woke : error == ENOENT ? HP_alert_empty : HP_alert_error], 1 );
     if (heat_in_guest()) heat_site( HEAT_SITE_WAKE );
 }
 
@@ -1129,6 +1215,54 @@ void heat_alert_woke( BOOL found, unsigned long long start )
 void heat_wait_slept( unsigned long long start )
 {
     heat_slept( HC_WAIT_SLEEP, HC_WAIT_5US, HT_WAIT, start );
+}
+
+static void heat_gap_record( struct heat_row *row, unsigned int slot, unsigned long long now,
+                             enum heat_producer_field field, BOOL first )
+{
+    static const unsigned int limits[] = {2000, 5000, 10000, 20000, 50000, 100000, 500000};
+    struct heat_gap *gap = &row->gaps[field == HP_wake_gap][slot % 32];
+    unsigned long long prev;
+    unsigned int i, tag;
+
+    tag = __atomic_exchange_n( &gap->slot, ~0u, __ATOMIC_ACQUIRE );
+    if (tag == ~0u) return;
+    prev = gap->time;
+    gap->time = now;
+    __atomic_store_n( &gap->slot, slot + 1, __ATOMIC_RELEASE );
+    if (!first || tag != slot + 1 || now < prev) return;
+    for (i = 0; i < ARRAY_SIZE(limits) && now - prev > limits[i]; i++) ;
+    heat_bump( &row->producer[field + i], 1 );
+}
+
+void heat_sem_release( unsigned int slot, ULONG count, ULONG prior, int multi, unsigned int refs )
+{
+    struct heat_row *row = heat_row();
+
+    if (!row) return;
+    heat_gap_record( row, slot, heat_now(), HP_release_gap, TRUE );
+    heat_bump( &row->c[HC_RELEASE], 1 );
+    heat_bump( &row->producer[count == 1 ? HP_n_one : HP_n_many], 1 );
+    heat_bump( &row->producer[HP_credits], count );
+    heat_bump( &row->producer[prior ? HP_prior_positive : HP_prior_zero], 1 );
+    heat_bump( &row->producer[!multi ? HP_multi_zero : multi == 1 ? HP_multi_one : HP_multi_many], 1 );
+    heat_bump( &row->producer[refs == 1 ? HP_ref_one : refs == 2 ? HP_ref_two : HP_ref_other], 1 );
+}
+
+void heat_sem_woke( unsigned int slot, BOOL first, BOOL one, int remaining, int ret, unsigned long long start )
+{
+    unsigned long long elapsed = heat_now() - start;
+    struct heat_row *row = heat_row();
+
+    if (!row) return;
+    if (one || ret == -ENOENT) heat_bump( &row->c[ret == -ENOENT ? HC_WAKE_NONE : HC_WAKE_ONE], 1 );
+    heat_bump( &row->t[HT_WAKE], elapsed );
+    heat_gap_record( row, slot, start, HP_wake_gap, first );
+    heat_bump( &row->producer[first ? HP_first : HP_later], 1 );
+    heat_bump( &row->producer[first ? HP_first_ns : HP_later_ns], elapsed );
+    if (!remaining) heat_bump( &row->producer[HP_would_skip_zero], 1 );
+    heat_bump( &row->producer[ret == -ENOENT ? HP_wake_none : ret < 0 ? HP_wake_error :
+                              one ? HP_wake_one : HP_wake_all], 1 );
 }
 
 /* signal_all's wake-all call returned: on an event or not, and whether it found a waiter */
@@ -1195,7 +1329,7 @@ static int heat_print_row( char *buf, size_t size, const unsigned long long *c, 
 }
 
 /* the whole file again: a header, the totals, then one line per thread */
-static void heat_dump(void)
+static void heat_dump( const char *game_line, unsigned int epoch )
 {
     static char buf[1 << 20];
     unsigned long long total_c[HC_NB] = {0}, total_t[HT_NB] = {0}, c[HC_NB], t[HT_NB];
@@ -1242,7 +1376,8 @@ static void heat_dump(void)
         len += heat_print_row( buf + len, sizeof(buf) - len, total_c, total_t );
         len += snprintf( buf + len, sizeof(buf) - len, "\n" );
         /* jdrly/gw2-on-mac#365: before the threads, whose lines can fill the buffer */
-        len += heat_sites_print( buf + len, sizeof(buf) - len );
+        len += snprintf( buf + len, sizeof(buf) - len, "%s", game_line );
+        len += heat_sites_print( buf + len, sizeof(buf) - len, epoch );
     }
     for (i = 0; i < n && len < sizeof(buf) - 1; i++)
     {
@@ -1284,11 +1419,11 @@ static BOOL heat_req_fex;                    /* FEX_PROFILESTATS=1 (jdrly/gw2-on
 /* Under heat_dump_mutex. The game thread's block, then those of the two other threads with the
  * most server time since the last dump (jdrly/gw2-on-mac#99), then the workers row
  * (jdrly/gw2-on-mac#365), in one write. */
-static void heat_req_dump(void)
+static void heat_req_dump( const char *game_line, unsigned int game )
 {
     static char buf[4 * 8192];
     unsigned long long server, d, most[2] = {0};
-    unsigned int i, game = 0, rows = __atomic_load_n( &heat_nrows, __ATOMIC_RELAXED ), busy[2];
+    unsigned int i, rows = __atomic_load_n( &heat_nrows, __ATOMIC_RELAXED ), busy[2];
     double now = (heat_now() - heat_started) / 1e9;
     const unsigned char *fex = NULL;
     size_t fex_size = 0;
@@ -1296,10 +1431,6 @@ static void heat_req_dump(void)
 
     if (rows > HEAT_ROWS) rows = HEAT_ROWS;
     if (!rows) return;
-    for (i = 1; i < rows; i++)
-        if (__atomic_load_n( &heat_rows[i].c[HC_RELEASE], __ATOMIC_RELAXED ) >
-            __atomic_load_n( &heat_rows[game].c[HC_RELEASE], __ATOMIC_RELAXED ))
-            game = i;
     busy[0] = busy[1] = rows;
     for (i = 0; i < rows; i++)
     {
@@ -1323,7 +1454,8 @@ static void heat_req_dump(void)
 
     /* jdrly/gw2-on-mac#111: no fex line while FEX hasn't made its stats object, or makes none */
     if (heat_req_fex) fex = heat_prof_fex_map( &fex_size );
-    len = heat_req_block( buf, sizeof(buf), game, now, fex, fex_size );
+    len = snprintf( buf, sizeof(buf), "%s", game_line );
+    len += heat_req_block( buf + len, sizeof(buf) - len, game, now, fex, fex_size );
     for (i = 0; i < 2 && busy[i] < rows; i++)
         len += heat_req_block( buf + len, sizeof(buf) - len, busy[i], now, fex, fex_size );
     if (fex) munmap( (void *)fex, fex_size );
@@ -1338,9 +1470,17 @@ static pthread_mutex_t heat_dump_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static void heat_dump_locked(void)
 {
+    unsigned long long selection;
+    char game_line[64] = "";
+
     pthread_mutex_lock( &heat_dump_mutex );
-    heat_dump();
-    if (heat_mode & HEAT_COUNT) heat_req_dump();  /* jdrly/gw2-on-mac#60 */
+    selection = __atomic_load_n( &heat_selection, __ATOMIC_ACQUIRE );
+    if (heat_mode & HEAT_COUNT)
+        snprintf( game_line, sizeof(game_line), "game tid %04x epoch %u\n",
+                  __atomic_load_n( &heat_rows[(unsigned int)selection].tid, __ATOMIC_RELAXED ),
+                  (unsigned int)(selection >> 32) );
+    heat_dump( game_line, selection >> 32 );
+    if (heat_mode & HEAT_COUNT) heat_req_dump( game_line, (unsigned int)selection );
     pthread_mutex_unlock( &heat_dump_mutex );
 }
 
