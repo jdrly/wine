@@ -129,6 +129,21 @@
 #include "heat.h"
 #include "heat_private.h"
 
+unsigned int heat_sem_one_ns;
+
+unsigned int heat_sem_one_parse( const char *value )
+{
+    unsigned int us = 0;
+
+    while (*value)
+    {
+        if (*value < '0' || *value > '9') return 0;
+        us = us * 10 + *value++ - '0';
+        if (us > 100) return 0;
+    }
+    return us * 1000;
+}
+
 #define HEAT_ALERT_SPIN 4
 #define HEAT_SPIN_MISSES 4
 

@@ -40,6 +40,7 @@
 #define SHARED 10000
 
 static const char *current = "startup";
+static BOOL sem_one;
 
 #define FAIL(...) do { \
         printf( "gw2 test wakes: %s failed, line %d: ", current, __LINE__ ); \
@@ -294,9 +295,10 @@ static int child(void)
          !DuplicateHandle( parent, msg.sem, GetCurrentProcess(), &msg.sem, 0, FALSE, DUPLICATE_SAME_ACCESS )))
         return 3;
     if (!(ready = ready_name( msg.parent, FALSE ))) return 3;
+    if (sem_one && (WaitForSingleObject( msg.sem, INFINITE ) || WaitForSingleObject( msg.sem, INFINITE ))) return 1;
     SetEvent( ready );
     t0 = GetTickCount();
-    if (WaitForSingleObject( msg.sem, 1500 ) != WAIT_OBJECT_0) return 1;
+    if (WaitForSingleObject( msg.sem, sem_one ? INFINITE : 1500 ) != WAIT_OBJECT_0) return 1;
     return GetTickCount() - t0 < 100 ? ASLEEP : 0;
 }
 
@@ -343,6 +345,7 @@ static void test_child( enum dup_how how )
         if (how != DUP_BY_CHILD &&
             !DuplicateHandle( self, sem, pi.hProcess, &msg.sem, 0, FALSE, DUPLICATE_SAME_ACCESS ))
             FAIL( "DuplicateHandle: error %lu", GetLastError() );
+        if (sem_one) release( sem, 2 );
         if (!WriteFile( in_write, &msg, sizeof(msg), &written, NULL )) FAIL( "WriteFile: error %lu", GetLastError() );
         if (WaitForSingleObject( ready, 10000 ) != WAIT_OBJECT_0) FAIL( "the child didn't get to its wait" );
 
@@ -371,7 +374,7 @@ static DWORD WINAPI wait_all( void *arg )
 {
     HANDLE objs[2] = { mix_sem, mix_event };
     SetEvent( all_ready );
-    return WaitForMultipleObjects( 2, objs, TRUE, 5000 ) != WAIT_OBJECT_0;
+    return WaitForMultipleObjects( 2, objs, TRUE, sem_one ? INFINITE : 5000 ) != WAIT_OBJECT_0;
 }
 
 static void test_wait_all(void)
@@ -379,7 +382,7 @@ static void test_wait_all(void)
     struct waiter w;
     HANDLE all, single;
     DWORD code;
-    int i, asleep = 0;
+    int i, asleep = 0, rounds = sem_one ? 10 : ROUNDS;
 
     start( "15 wait-all against a single waiter" );
     mix_sem = private_semaphore( 10 );
@@ -388,7 +391,7 @@ static void test_wait_all(void)
     w.sem = mix_sem;
     w.ready = ready_event();
     w.min_ms = 10;
-    for (i = 0; i < ROUNDS; i++)
+    for (i = 0; i < rounds; i++)
     {
         all = thread( wait_all, NULL );
         single = thread( wait_one, &w );
@@ -406,9 +409,9 @@ static void test_wait_all(void)
         release( mix_sem, 1 );
         join( all, 5000 );
     }
-    if (asleep < ROUNDS / 2) FAIL( "the single waiter was asleep at the release in only %d of %d rounds", asleep, ROUNDS );
+    if (asleep < rounds / 2) FAIL( "the single waiter was asleep at the release in only %d of %d rounds", asleep, rounds );
     if (WaitForSingleObject( mix_sem, 0 ) != WAIT_TIMEOUT) FAIL( "a count was left" );
-    printf( "gw2 test wakes: the single waiter was asleep in %d of %d rounds\n", asleep, ROUNDS );
+    printf( "gw2 test wakes: the single waiter was asleep in %d of %d rounds\n", asleep, rounds );
     CloseHandle( w.ready );
     CloseHandle( all_ready );
     CloseHandle( mix_event );
@@ -585,11 +588,86 @@ static void test_no_waiter(void)
     if (shared.none + shared.one != shared.release) FAIL( "with two handles, every release makes a wake call" );
 }
 
+static DWORD WINAPI burst_worker( void *arg )
+{
+    for (;;)
+    {
+        if (WaitForSingleObject( jobs_sem, INFINITE ) != WAIT_OBJECT_0) return 1;
+        if (jobs_done) return 0;
+        InterlockedIncrement( &jobs_taken );
+    }
+}
+
+static DWORD WINAPI burst_producer( void *arg )
+{
+    LARGE_INTEGER freq, start, taken, now;
+    int i, fast = 0;
+
+    QueryPerformanceFrequency( &freq );
+    QueryPerformanceCounter( &start );
+    for (i = 0; i < JOBS; i++)
+    {
+        release( jobs_sem, 1 );
+        while (jobs_taken < i + 1) YieldProcessor();
+        QueryPerformanceCounter( &taken );
+        do QueryPerformanceCounter( &now );
+        while ((now.QuadPart - taken.QuadPart) * 1000000 < 4 * freq.QuadPart);
+        if ((now.QuadPart - start.QuadPart) * 1000000 <= 10 * freq.QuadPart) fast++;
+        start = now;
+    }
+    printf( "gw2 test wakes: %d gaps up to 10 us\n", fast );
+    return !fast && env_is( "WINE_HEAT_SEM_ONE_SPIN", "40" );
+}
+
+static DWORD WINAPI concurrent_producer( void *arg )
+{
+    int i;
+    for (i = 0; i < JOBS / 2; i++) release( jobs_sem, 1 );
+    return 0;
+}
+
+static void test_sem_one(void)
+{
+    HANDLE workers[4], first, second;
+    unsigned int i;
+
+    start( "single claimant" );
+    jobs_sem = private_semaphore( JOBS + WORKERS );
+    for (i = 0; i < ARRAYSIZE(workers); i++) workers[i] = thread( burst_worker, NULL );
+    Sleep( 20 );
+    join( thread( burst_producer, NULL ), 10000 );
+    await( &jobs_taken, JOBS, 10000 );
+    first = thread( concurrent_producer, NULL );
+    second = thread( concurrent_producer, NULL );
+    join( first, 10000 );
+    join( second, 10000 );
+    await( &jobs_taken, 2 * JOBS, 10000 );
+    InterlockedExchange( &jobs_done, 1 );
+    release( jobs_sem, ARRAYSIZE(workers) );
+    for (i = 0; i < ARRAYSIZE(workers); i++) join( workers[i], 10000 );
+    if (jobs_taken != 2 * JOBS || WaitForSingleObject( jobs_sem, 0 ) != WAIT_TIMEOUT)
+        FAIL( "%ld jobs taken or credits left over", jobs_taken );
+    CloseHandle( jobs_sem );
+    Sleep( dump_wait() );
+}
+
 int main( int argc, char **argv )
 {
+    sem_one = env_is( "GW2_TEST_SEM_ONE", "1" );
     if (argc == 2 && !strcmp( argv[1], "child" )) return child();
     setvbuf( stdout, NULL, _IONBF, 0 );
 
+    if (sem_one)
+    {
+        if (env_is( "WINE_HEAT_SEM_ONE_SPIN", "40" ))
+        {
+            test_child( DUP_PSEUDO );
+            test_wait_all();
+        }
+        test_sem_one();
+        printf( "gw2 test wakes: passed\n" );
+        return 0;
+    }
     test_jobs();
     test_producer();
     test_duplicates();
