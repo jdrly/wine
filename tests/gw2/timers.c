@@ -197,7 +197,7 @@ static int lock_batches, game_lock_batches;
 static HANDLE lock_park;              /* with counting: set once two dumps ran after a batch's rounds */
 static char req_log[MAX_PATH * 2];    /* with counting: heat-requests-<pid>.log */
 
-static void await_dumps( const char *path );
+static void await_dumps( const char *path, int count );
 
 /* jdrly/gw2-on-mac#483: pointers into .text whose preceding bytes are NOT an x86-64 call
  * instruction (8 NOPs, and an FF /4 jmp rax). heat_site() must skip both. */
@@ -397,7 +397,7 @@ static void lock_batch(void)
     {
         for (start = GetTickCount(); lock_finished < 2; Sleep( 1 ))
             if (GetTickCount() - start > 30000) FAIL( "the lock case's threads didn't end their rounds in 30 s" );
-        await_dumps( req_log );
+        await_dumps( req_log, 2 );
         SetEvent( lock_park );
     }
     join( h, "the holder" );
@@ -684,18 +684,18 @@ static DWORD log_size( const char *path )
     return data.nFileSizeLow;
 }
 
-/* two more blocks after now: the second dump began after the first was written, after the cases */
-static void await_dumps( const char *path )
+/* With two blocks I know the second dump began after the cases ended. */
+static void await_dumps( const char *path, int count )
 {
     DWORD size = log_size( path ), start = GetTickCount();
     int n;
 
-    for (n = 0; n < 2; n++)
+    for (n = 0; n < count; n++)
     {
         DWORD before = size;
         while ((size = log_size( path )) == before)
         {
-            if (GetTickCount() - start > 20000) FAIL( "%d new blocks in %s after 20 s, not 2", n, path );
+            if (GetTickCount() - start > 20000) FAIL( "%d new blocks in %s after 20 s, wanted %d", n, path, count );
             Sleep( 20 );
         }
     }
@@ -1140,7 +1140,7 @@ static unsigned int await_game( DWORD tid )
     snprintf( header, sizeof(header), "requests thread %04lx ", tid );
     do
     {
-        await_dumps( req_log );
+        await_dumps( req_log, 2 );
         load_heat();
         if (!(p = strstr( heat_text, marker )) || !(epoch = atoi( p + strlen(marker) ))) continue;
         snprintf( expected, sizeof(expected), "game tid %04lx epoch %u\n", tid, epoch );
@@ -1212,7 +1212,7 @@ int main(void)
         if (!ReleaseSemaphore( sem, 1, NULL )) FAIL( "ReleaseSemaphore: error %lu", GetLastError() );
     if (counting || handoff)
     {
-        for (start = GetTickCount(); !find_log( "heat-requests-*.log", NULL, path, sizeof(path) ); Sleep( 20 ))
+        for (start = GetTickCount(); !find_log( "heat-requests-*.log", NULL, path, sizeof(path) ) || !log_size( path ); Sleep( 20 ))
             if (GetTickCount() - start > 15000) FAIL( "the dumper wrote no heat-requests-*.log in 15 s" );
         /* jdrly/gw2-on-mac#365 */
         snprintf( req_log, sizeof(req_log), "%s", path );
@@ -1228,13 +1228,17 @@ int main(void)
             join( thread( highest, sem, NULL ), "HIGHEST producer" );
             printf( "gw2 test timers: passed\n" );
         }
-        else if (!(lock_park = CreateEventW( NULL, TRUE, FALSE, NULL ))) FAIL( "CreateEvent: error %lu", GetLastError() );
     }
     CloseHandle( sem );
     if (handoff) return 0;
 
-    game_lock_batch( counting );
     test_requests();
+    if (counting)
+    {
+        await_dumps( path, 1 );
+        if (!(lock_park = CreateEventW( NULL, TRUE, FALSE, NULL ))) FAIL( "CreateEvent: error %lu", GetLastError() );
+    }
+    game_lock_batch( counting );
     test_alone();
     test_name();
     lock_batch();
@@ -1249,7 +1253,7 @@ int main(void)
         {
             BOOL lock, game_lock, wake, wait;
 
-            await_dumps( path );
+            await_dumps( path, 2 );
             load_heat();
             lock = lock_seen() || lock_batches == BATCHES;
             game_lock = game_lock_seen() || game_lock_batches == BATCHES;
