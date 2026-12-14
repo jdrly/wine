@@ -86,6 +86,7 @@
 #include "winioctl.h"
 #include "winternl.h"
 #include "unix_private.h"
+#include "heatdl.h"  /* jdrly/gw2-on-mac#304, #367: load_unixlib_by_name */
 #include "msync.h"
 #include "wine/list.h"
 #include "wine/debug.h"
@@ -1533,11 +1534,15 @@ NTSTATUS load_unixlib_by_name( const UNICODE_STRING *nt_name, void **handle_ret 
     const char *so_dir = get_so_dir( current_machine );
     char *ptr = NULL, *file, *ext = NULL;
     void *handle = NULL;
+    sigset_t sigset;
 
     if (!len) return STATUS_DLL_NOT_FOUND;
 
     for (i = 0; i < len; i++) if (nt_name->Buffer[i] == '/' || nt_name->Buffer[i] == '\\') break;
 
+    /* jdrly/gw2-on-mac#304, #367: block the server's signals across the allocations, path lookup
+     * and dlopen calls so a suspend cannot stop this thread holding malloc's or dyld's lock */
+    heat_dl_enter( &sigset );
     if (i < len)  /* explicit path */
     {
         UNICODE_STRING true_nt_name;
@@ -1553,7 +1558,11 @@ NTSTATUS load_unixlib_by_name( const UNICODE_STRING *nt_name, void **handle_ret 
     if (build_dir) maxlen = strlen(build_dir) + sizeof("/dlls/") + len;
     maxlen = max( maxlen, dll_path_maxlen + 1 ) + len + sizeof("/aarch64-unix") + sizeof(".so");
 
-    if (!(file = malloc( maxlen ))) return STATUS_NO_MEMORY;
+    if (!(file = malloc( maxlen )))
+    {
+        heat_dl_leave( &sigset );
+        return STATUS_NO_MEMORY;
+    }
 
     pos = maxlen - len - 4;
     ext = file + pos + len;
@@ -1588,6 +1597,7 @@ NTSTATUS load_unixlib_by_name( const UNICODE_STRING *nt_name, void **handle_ret 
 
  done:
     free( file );
+    heat_dl_leave( &sigset );
     if (!handle) return STATUS_DLL_NOT_FOUND;
     *handle_ret = handle;
     return STATUS_SUCCESS;

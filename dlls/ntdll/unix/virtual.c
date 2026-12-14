@@ -90,6 +90,7 @@
 #include "wine/list.h"
 #include "wine/rbtree.h"
 #include "unix_private.h"
+#include "heatdl.h"  /* jdrly/gw2-on-mac#367: by-name lookup and unload */
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(virtual);
@@ -6608,16 +6609,20 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
                 NTSTATUS (*entry)(void) = NULL;
                 const void *funcs;
                 void *handle;
+                sigset_t sigset;
 
                 if ((status = load_unixlib_by_name( name, &handle ))) return status;
                 res[0] = (UINT_PTR)handle;
-                if (!(status = get_unixlib_funcs( handle, info_class == MemoryWineLoadUnixLibByNameWow64,
-                                                  &funcs, &entry )))
+                heat_dl_enter( &sigset );
+                status = get_unixlib_funcs( handle, info_class == MemoryWineLoadUnixLibByNameWow64,
+                                            &funcs, &entry );
+                heat_dl_leave( &sigset );
+                if (!status)
                 {
                     res[1] = (UINT_PTR)funcs;
                     if (entry) status = entry();
                 }
-                if (status) dlclose( handle );
+                if (status) heat_dlclose( handle );
                 else memcpy( buffer, res, min( len, sizeof(res) ));
                 return status;
             }
@@ -6628,7 +6633,7 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
             {
                 const unixlib_module_t *handle = addr;
 
-                if (!dlclose( (void *)(UINT_PTR)*handle )) return STATUS_SUCCESS;
+                if (!heat_dlclose( (void *)(UINT_PTR)*handle )) return STATUS_SUCCESS;
             }
             return STATUS_INVALID_HANDLE;
 
