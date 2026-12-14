@@ -1,4 +1,4 @@
-# gw2 (jdrly/gw2-on-mac#40, #57, #61, #124, #374, #387): my ntdll.so, winemac.so and mmdevapi.dll
+# gw2 (jdrly/gw2-on-mac#40, #57, #61, #124, #374, #387, #501): my ntdll.so, winemac.so and mmdevapi.dll
 # for Mach9 $MACH9_VERSION's engine, built on GitHub's runner the way Mach9's CI built the
 # engine's, and checked against the engine's files. Nothing here runs on my Mac.
 #
@@ -15,7 +15,9 @@
 #
 # build: one Wine tree configured as Mach9 configures its own (.github/gw2/wine.zsh), in the
 #   engine's paths, with Xcode $XCODE_VERSION, macOS $MACOSX_DEPLOYMENT_TARGET, llvm-mingw
-#   $LLVM_MINGW_VERSION and Homebrew's FreeType headers. Each build makes dlls/ntdll/ntdll.so and
+#   $LLVM_MINGW_VERSION and Homebrew's FreeType headers, compiled through ccache (#501: a pull
+#   request reads the newest cache of its toolchain; a push starts from an empty cache so what
+#   Publish uploads is compiled fresh in its own run, and saves it under its commit). Each build makes dlls/ntdll/ntdll.so and
 #   dlls/winemac.drv/winemac.so, and the dlls/win32u/win32u.so winemac.so links against, which
 #   nothing compares or ships since jdrly/gw2-on-mac#374, and the ARM64X
 #   dlls/mmdevapi/aarch64-windows/mmdevapi.dll, my one PE file (jdrly/gw2-on-mac#387). compare.py
@@ -219,6 +221,7 @@ jobs:
       SRC: /Users/runner/work/mach9/mach9/src
       BUILD: /Users/runner/work/mach9/mach9/build/wine
       MINGW_DIR: ${{ github.workspace }}/toolchains/llvm-mingw
+      CCACHE_MAXSIZE: 1G
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
     steps:
@@ -358,14 +361,14 @@ jobs:
           key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}
           path: toolchains/llvm-mingw
 
-      # Mach9's pins/brew-formulae, as far as Wine's configure looks for them
-      - name: Install Homebrew's bison, freetype, gnutls and SDL
+      # Mach9's pins/brew-formulae, as far as Wine's configure looks for them, plus ccache (#501)
+      - name: Install Homebrew's bison, freetype, gnutls, SDL and ccache
         run: |
-          brew install bison freetype gnutls sdl2-compat pkgconf
+          brew install bison freetype gnutls sdl2-compat pkgconf ccache
           # win32u.so's freetype.c is compiled against these headers; Mach9's v0.4.0 release run had 2.15.0
           FREETYPE_VERSION=$(brew list --versions freetype | cut -d' ' -f2)
           echo "FREETYPE_VERSION=$FREETYPE_VERSION" >>"$GITHUB_ENV"
-          echo "Homebrew's FreeType: $FREETYPE_VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Homebrew's FreeType: $FREETYPE_VERSION, $(ccache --version | sed -n 1p)" | tee -a "$GITHUB_STEP_SUMMARY"
 
       # jdrly/gw2-on-mac#253: configure's answers (config.cache, autoconf's own file for them),
       # kept under a key that names everything they depend on: the image, Xcode and its SDK,
@@ -423,9 +426,42 @@ jobs:
           key: ${{ env.CONFIG_KEY }}
           path: ${{ runner.temp }}/config.cache
 
+      # jdrly/gw2-on-mac#501: compiler cache for wine.zsh build. A pull request reads the newest
+      # cache of its toolchain; a push never reads one, compiles through an empty cache so what
+      # Publish uploads is always built fresh in its own run, and saves it under its commit.
+      - name: The key of the compiler cache
+        id: ccache
+        run: |
+          inputs=$RUNNER_TEMP/ccache-key.txt
+          {
+            xcodebuild -version
+            xcrun -sdk macosx --show-sdk-version
+            /usr/bin/clang --version | sed -n 1p
+            echo "floor $MACOSX_DEPLOYMENT_TARGET"
+            echo "llvm-mingw $LLVM_MINGW_VERSION $("$MINGW_DIR/bin/clang" --version | sed -n 1p)"
+            echo "base $BASE_COMMIT"
+          } >"$inputs"
+          cat "$inputs"
+          id=$(shasum -a 256 <"$inputs" | cut -c1-16)
+          {
+            echo "prefix=wine-ccache-$id-"
+            echo "key=wine-ccache-$id-$COMMIT"
+          } >>"$GITHUB_OUTPUT"
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >>"$GITHUB_ENV"
+          echo "compiler cache key: wine-ccache-$id-$COMMIT"
+      - name: Restore the compiler cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.ccache.outputs.key }}
+          restore-keys: ${{ steps.ccache.outputs.prefix }}
+          path: ${{ runner.temp }}/ccache
+
       - name: Build the engine's commit
         id: base
         run: |
+          mkdir -p "$CCACHE_DIR"
+          ccache --zero-stats
           "$GW2/wine.zsh" build | tee "$RUNNER_TEMP/base-build.log"
           cp -p "$BUILD/dlls/ntdll/ntdll.so" "$RUNNER_TEMP/baseline-ntdll.so"
           cp -p "$BUILD/dlls/winemac.drv/winemac.so" "$RUNNER_TEMP/baseline-winemac.so"
@@ -511,7 +547,7 @@ jobs:
           sed -i '' '/^NTSTATUS WINAPI NtYieldExecution/,/^}/s/^    sched_yield();$/    sched_yield(); sched_yield();/' "$SRC/$f"
           # with "|| exit": macOS's bash 3.2 doesn't stop at a failed [[ ]] under -e
           [[ $(git -C "$SRC" diff --numstat) == $'1\t1\t'"$f" ]] || { echo "::error::the line to change isn't in $f"; exit 1; }
-          "$GW2/wine.zsh" build
+          WINE_NO_CCACHE=1 "$GW2/wine.zsh" build
           status=0
           python3 -I "$GW2/compare.py" baseline ntdll.so "$BUILD/dlls/ntdll/ntdll.so" "$REFERENCE" strict \
             >"$RUNNER_TEMP/broken.md" || status=$?
@@ -530,7 +566,7 @@ jobs:
           f=dlls/winemac.drv/cocoa_window.m
           sed -i '' '/^    - (void) setColorImage:(CGImageRef)image$/,/^    }$/s/^        colorImage = CGImageRetain(image);$/        colorImage = CGImageRetain(CGImageRetain(image));/' "$SRC/$f"
           [[ $(git -C "$SRC" diff --numstat) == $'1\t1\t'"$f" ]] || { echo "::error::the line to change isn't in $f"; exit 1; }
-          "$GW2/wine.zsh" build
+          WINE_NO_CCACHE=1 "$GW2/wine.zsh" build
           status=0
           python3 -I "$GW2/compare.py" baseline winemac.so "$BUILD/dlls/winemac.drv/winemac.so" "$REFERENCE" strict \
             >"$RUNNER_TEMP/broken-winemac.md" || status=$?
@@ -569,6 +605,15 @@ jobs:
           (cd "$BUILD" && find include -type f -print0 | sort -z | xargs -0 shasum -a 256) >"$RUNNER_TEMP/head-headers.txt"
           diff "$RUNNER_TEMP/base-headers.txt" "$RUNNER_TEMP/head-headers.txt" ||
             { echo "::error::config.h or a generated header isn't the base build's"; exit 1; }
+      - name: Compiler cache statistics
+        if: ${{ !cancelled() && steps.base.outcome != 'skipped' }}
+        run: |
+          {
+            echo "### Compiler cache"
+            echo '```'
+            ccache --show-stats
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Compare
         id: compare
         if: ${{ !cancelled() && steps.head.outcome == 'success' }}
@@ -730,6 +775,12 @@ jobs:
             ${{ env.BUILD }}/dlls/winemac.drv/winemac.so
             ${{ runner.temp }}/mmdevapi.dll
           retention-days: 7
+      - name: Save the compiler cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/gw2-on-mac'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.ccache.outputs.key }}
+          path: ${{ runner.temp }}/ccache
 
       # What the tests job owes, as this job's outputs. run_<file>: the file, the tests or the CI
       # changed (jdrly/gw2-on-mac#217, #387); a push sets all three. Up to jdrly/gw2-on-mac#323 a push

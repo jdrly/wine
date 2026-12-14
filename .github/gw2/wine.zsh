@@ -1,5 +1,5 @@
 #!/bin/zsh
-# gw2 (jdrly/gw2-on-mac#40, #57, #61, #387): build dlls/ntdll/ntdll.so, dlls/winemac.drv/winemac.so,
+# gw2 (jdrly/gw2-on-mac#40, #57, #61, #387, #501): build dlls/ntdll/ntdll.so, dlls/winemac.drv/winemac.so,
 # dlls/win32u/win32u.so and the ARM64X dlls/mmdevapi/aarch64-windows/mmdevapi.dll the way Mach9
 # 0.4.0's CI built the engine's (athei/mach9 at v0.4.0: bin/build-wine.sh, bin/lib/profile.sh,
 # .github/workflows/release.yml; Wine's configure there is v0.3.1's).
@@ -8,7 +8,8 @@
 #   wine.zsh checkout <commit>   move $SRC to another commit
 #   wine.zsh configure           configure a tree in $BUILD for $SRC
 #   wine.zsh build               build ntdll.so, winemac.so, win32u.so and mmdevapi.dll in $BUILD
-#                                and check ntdll.so's version string
+#                                and check ntdll.so's version string. Uses ccache via PATH wrapper
+#                                symlinks when ccache is on PATH unless WINE_NO_CCACHE=1
 #
 # $MINGW_DIR is llvm-mingw. $SRC is a clone of this repository with its whole history, as the workflow checks it out. $SRC
 # and $BUILD are the engine's own paths (its debug map names them), since the paths reach the
@@ -86,10 +87,52 @@ configure() {
   done
 }
 
+# Put ccache ahead of PATH through a temporary directory of compiler symlinks (jdrly/gw2-on-mac#501)
+# so Makefile compile commands, config.cache and compare.py's build_commands() stay unchanged.
+# Falls back cleanly when ccache is absent or WINE_NO_CCACHE=1.
+setup_ccache() {
+  if [[ ${WINE_NO_CCACHE:-0} == 1 ]] || (( ! $+commands[ccache] )); then
+    return 0
+  fi
+  local ccache_bin=${commands[ccache]} cc cc_ver sdk_ver mingw_ver
+  export CCACHE_DIR="${CCACHE_DIR:-${GW2_ON_MAC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gw2-on-mac}/ccache}"
+  export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-10G}"
+  export CCACHE_BASEDIR="${CCACHE_BASEDIR:-${SRC:a}}"
+  export CCACHE_NOHASHDIR="${CCACHE_NOHASHDIR:-true}"
+  if [[ -z ${CCACHE_COMPILERCHECK:-} ]]; then
+    # ccache's default mtime check sees Apple's /usr/bin/clang shim and llvm-mingw's wrapper
+    # scripts, never the compilers behind them: hash the compiler, SDK and floor versions instead.
+    cc_ver=$(/usr/bin/clang --version | sed -n 1p)
+    sdk_ver=$(xcrun -sdk macosx --show-sdk-version)
+    mingw_ver=$("$MINGW_DIR/bin/clang" --version | sed -n 1p)
+    export CCACHE_COMPILERCHECK="string:cc=${cc_ver};sdk=${sdk_ver};floor=${MACOSX_DEPLOYMENT_TARGET:-};mingw=${LLVM_MINGW_VERSION:-}:${mingw_ver}"
+  fi
+  ccache_links=$(mktemp -d "${TMPDIR:-/tmp}/wine-ccache.XXXXXX")
+  for cc in clang clang++ \
+      aarch64-w64-mingw32-clang aarch64-w64-mingw32-gcc \
+      arm64ec-w64-mingw32-clang arm64ec-w64-mingw32-gcc \
+      i686-w64-mingw32-clang i686-w64-mingw32-gcc \
+      x86_64-w64-mingw32-clang x86_64-w64-mingw32-gcc; do
+    if (( $+commands[$cc] )); then
+      ln -s "$ccache_bin" "$ccache_links/$cc"
+    fi
+  done
+  path=("$ccache_links" $path)
+  print -u2 "ccache: $CCACHE_DIR (max $CCACHE_MAXSIZE, base $CCACHE_BASEDIR)"
+}
+
 build() {
   local file=$BUILD/dlls/ntdll/ntdll.so commit=$(git -C "$SRC" rev-parse HEAD) version found hash
-  make -C "$BUILD" -j"$(sysctl -n hw.ncpu)" dlls/ntdll/ntdll.so dlls/winemac.drv/winemac.so dlls/win32u/win32u.so \
-    dlls/mmdevapi/aarch64-windows/mmdevapi.dll
+  local ccache_links=""
+  {
+    setup_ccache
+    make -C "$BUILD" -j"$(sysctl -n hw.ncpu)" dlls/ntdll/ntdll.so dlls/winemac.drv/winemac.so dlls/win32u/win32u.so \
+      dlls/mmdevapi/aarch64-windows/mmdevapi.dll
+  } always {
+    if [[ -n $ccache_links ]]; then
+      rm -rf "$ccache_links"
+    fi
+  }
   # wine_build, from git describe (configure.ac's rule for dlls/ntdll/unix/version.c). It follows
   # a 16-byte table without a NUL, so strings prints the two as one.
   version=$(sed -n 's/^Wine version //p' "$SRC/VERSION")

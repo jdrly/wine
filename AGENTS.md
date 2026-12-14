@@ -24,10 +24,19 @@ Mach9 0.3.1's.
 
 A pull request's run costs about 28 macOS minutes, and GitHub disabled this fork's workflows once
 for wasted compute. So: one run at a time, one push per pull request, each push after my go, and
-never a push to find out whether something builds. Locally you can run `actionlint`, `zsh -n` on
-the scripts, `python3 -I -m py_compile` on the Python and `python3 -I .github/gw2/heatreq.py check`.
+never a push to find out whether something builds. Locally you can run `actionlint`, `shellcheck`,
+`zsh -n` on the scripts, `python3 -I -m py_compile` on the Python and
+`python3 -I .github/gw2/heatreq.py check`. `.github/gw2/wine.zsh build` uses `ccache` automatically
+when it is on `PATH` (shared host `CCACHE_DIR`, opt out with `WINE_NO_CCACHE=1`).
 Don't run `tests/gw2/run.zsh` anywhere but the runner. At its end it kills every process it takes
 for the run's leftovers, and on a shared machine that can be another session's.
+
+## Keep verification lean
+
+Fix real review findings directly without padding the pull request with bloated regression tests
+for trivial or obvious fixes — add a test only when it catches a real failure mode the existing
+suite misses. Don't run multi-round benchmarks on trivial or non-performance changes (build, CI,
+cleanup or docs deltas need no benchmark passes).
 
 ## Where my code goes
 
