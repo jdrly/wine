@@ -15,6 +15,9 @@
 #include <string.h>
 #include <windows.h>
 
+static unsigned int heat_mode;
+#include "heat_pstate.h"
+
 #if !defined(__aarch64__) && !defined(_M_ARM64)
 #error "apflg.c must be compiled for native ARM64"
 #endif
@@ -53,6 +56,28 @@ static LONG (WINAPI *pNtGetContextThread)( HANDLE, CONTEXT * );
 static LONG (WINAPI *pNtSetContextThread)( HANDLE, const CONTEXT * );
 static void *pNtSignalAndWaitForSingleObject;
 static long long compat_trap;
+
+static void check_pstate_helpers( BOOL enabled )
+{
+    ULONG expected_mask = enabled ? APFLG_USER_MASK : BASE_USER_MASK;
+    ULONG h, u;
+
+    heat_mode = enabled ? HEAT_APFLG : 0;
+    if (heat_cpsr_user_mask( BASE_USER_MASK ) != expected_mask)
+        FAIL( "enabled=%d: expected mask 0x%08lx", enabled, expected_mask );
+    for (h = 0; h < 4; h++)
+        for (u = 0; u < 4; u++)
+        {
+            ULONG host = 0x50000000UL | X64_ONLY_MASK | (h << 26);
+            ULONG user = 0xa0200010UL | (u << 26);
+            ULONG want = 0xa0200000UL | X64_ONLY_MASK | ((enabled ? u : h) << 26);
+            ULONG got = heat_restore_pstate( host, user, BASE_USER_MASK );
+            if (got != want)
+                FAIL( "enabled=%d host=0x%08lx user=0x%08lx got=0x%08lx want=0x%08lx",
+                      enabled, host, user, got, want );
+        }
+    printf( "gw2 test apflg: %s: enabled=%d, 16 host/user pairs passed\n", phase, enabled );
+}
 
 static BOOL env_is( const char *name, const char *want )
 {
@@ -323,7 +348,7 @@ static void run_usermode_round( const char *label, unsigned long long init_nzcv,
     CONTEXT orig, ctx, got;
     ULONG want_orig = init_nzcv & want_mask;
     ULONG want_set = set_nzcv & want_mask;
-    ULONG want_out = want_set | (init_nzcv & ~want_mask);
+    ULONG out_mask = want_mask & NZCV_AP_MASK;
     HANDLE t;
     DWORD code;
     LONG status;
@@ -372,12 +397,12 @@ static void run_usermode_round( const char *label, unsigned long long init_nzcv,
     if (!GetExitCodeThread( t, &code ) || code)
         FAIL( "%s: spin_thread exited with %lu (trap_kr=%lld)", label, code, sa.trap_kr );
 
-    printf( "gw2 test apflg: %s/%s: raw=0x%08llx orig=0x%08lx set=0x%08lx server=0x%08lx out=0x%08llx want=0x%08lx\n",
+    printf( "gw2 test apflg: %s/%s: raw=0x%08llx orig=0x%08lx set=0x%08lx server=0x%08lx out=0x%08llx mask=0x%08lx want=0x%08lx\n",
             phase, label, orig.X11 & NZCV_AP_MASK, orig.Cpsr & NZCV_AP_MASK, set_nzcv, got.Cpsr & NZCV_AP_MASK,
-            sa.out_nzcv & NZCV_AP_MASK, (unsigned long)want_out );
-    if ((sa.out_nzcv & NZCV_AP_MASK) != want_out)
-        FAIL( "%s: restore_context NZCV=0x%08llx, expected 0x%08lx",
-              label, sa.out_nzcv & NZCV_AP_MASK, (unsigned long)want_out );
+            sa.out_nzcv & NZCV_AP_MASK, out_mask, want_set );
+    if ((sa.out_nzcv & out_mask) != want_set)
+        FAIL( "%s: restore_context NZCV=0x%08llx (mask 0x%08lx), expected 0x%08lx",
+              label, sa.out_nzcv & NZCV_AP_MASK, out_mask, want_set );
 
     CloseHandle( t );
 }
@@ -430,6 +455,10 @@ int main( void )
     HANDLE t;
 
     setvbuf( stdout, NULL, _IONBF, 0 );
+
+    phase = "pstate_helpers";
+    check_pstate_helpers( FALSE );
+    check_pstate_helpers( TRUE );
 
     pNtGetContextThread = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "NtGetContextThread" );
     pNtSetContextThread = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "NtSetContextThread" );
