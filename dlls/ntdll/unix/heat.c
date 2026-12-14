@@ -1,7 +1,8 @@
 /*
  * GW2 on Mac: the WINE_HEAT_* switches of one process, and its counters
  *
- * Everything here is off unless one of these is set and the process's image (the last part of
+ * I read WINE_HEAT_NO_AVX once at prefix boot, before compatdb (#509).
+ * Everything else here is off unless one of these is set and the process's image (the last part of
  * its ImagePathName) is WINE_HEAT_EXE, default Gw2-64.exe. The decision is made once, in
  * heat_init() right after load_compatdb(), since a compatdb rule's env= entries arrive in that
  * call:
@@ -1432,6 +1433,13 @@ static void heat_spin_describe( unsigned int mode )
         snprintf( heat_spin_line + len, sizeof(heat_spin_line) - len, " pause %u\n", heat_spin_pause );
     else
         heat_spin_line[sizeof(heat_spin_line) - 2] = '\n';
+}
+
+BOOL heat_hide_avx(void)
+{
+    const char *value = getenv( "WINE_HEAT_NO_AVX" );
+
+    return value && !strcmp( value, "1" );
 }
 
 /***********************************************************************

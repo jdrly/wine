@@ -1,12 +1,13 @@
 # My switches
 
 A switch is an environment variable that turns one change of mine on. Unset, each file behaves
-as athei's does. Each is read once: the `WINE_HEAT_*` ones in `heat_init()` at process start,
-right after compatdb, so that a compatdb rule's `env=` can set them; the Mac driver's in
+as athei's does. I read `WINE_HEAT_NO_AVX` once at prefix boot, before compatdb. It applies to
+every process sharing that page (ADR 0027). I read the other `WINE_HEAT_*` switches once in `heat_init()` at process start,
+right after compatdb, so that a compatdb rule's `env=` can set them. I read the Mac driver's once in
 `setup_options()` when the driver loads. A value a switch doesn't know counts as unset, and
 the Mac driver logs it. The lists
 (`WINE_HEAT_WAKE`, `WINE_HEAT_SPIN`, `WINE_HEAT_PROF_THREADS`) skip an entry they don't know and
-keep the rest. The `WINE_HEAT_*`
+keep the rest. The per-process `WINE_HEAT_*`
 switches act only in the process `WINE_HEAT_EXE` names. The line `switches: …` of a build's
 `VERSION` names the variables each file reads (`.github/gw2/switches.zsh`), and my app greys a
 switch its file doesn't have. Issue numbers are in jdrly/gw2-on-mac.
@@ -27,7 +28,8 @@ the game's borderless window that covers a screen into a fullscreen Space of its
 
 | Variable | Read in, then used in | Values | When unset | What it does | Issue |
 |---|---|---|---|---|---|
-| `WINE_HEAT_EXE` | `heat.c` | an exe's file name, any case | `Gw2-64.exe` | The one process the `WINE_HEAT_*` switches act in | #40 |
+| `WINE_HEAT_EXE` | `heat.c` | an exe's file name, any case | `Gw2-64.exe` | The process the other heat switches target, except `NO_AVX` | #40 |
+| `WINE_HEAT_NO_AVX` | `heat.c`, `system.c` | `1` | off, Wine 12 advertises AVX | I omit XSAVE, AVX, AVX2 and x86 XState from the shared page. I set this in the Unix environment before starting the prefix | #509 |
 | `WINE_HEAT_LOG` | `heat.c` | a directory | `/tmp` | Where the counters', the requests' and the sampler's files go | #40 |
 | `WINE_HEAT_COUNT` | `heat.c`, `heatreq.c` | `1`, `1,prio` | off | Per-thread counters and validated two-address lock/wake call sites in `heat-<pid>.log`, every 5 s and at exit, plus the server requests of the game thread and two more in `heat-requests-<pid>.log`; also starts the game-thread watcher (without changing priorities) so `game_lock_site`/`game_wake_site` track the active game thread. With `FEX_PROFILESTATS=1` those get FEX's counters too. `1,prio` also reads each thread's Mach `THREAD_PRECEDENCE_POLICY` importance (`prio <n>`) on each dump | #40, #60, #99, #111, #453, #483 |
 | `WINE_HEAT_DUMP_MS` | `heat.c` | 100 to 60000 | 5000 | The counters' dump period in milliseconds. Only the tests set it | #222 |

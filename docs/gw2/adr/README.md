@@ -38,3 +38,4 @@ decision takes the next free number.
 | [0024](0024-win32u-and-the-mac-driver-calls-are-dropped.md) | 2026-11-27 | My `win32u.so` and the Mac driver's four call switches go, code, switches and tests. The `macdrv` archive has `winemac.so` alone. |
 | [0025](0025-mmdevapi-dll-is-a-third-file-and-a-pe-one.md) | 2026-11-27 | My `mmdevapi.dll`, an ARM64X PE file, is a third file: session notifications register instead of failing, for Blish HUD. Checked by `pe.zsh`, published as `mmdevapi-arm64-<commit>`. |
 | [0026](0026-native-fullscreen-is-a-registry-option-ported-from-swtor.md) | 2026-11-30 | SWTOR on Mac's native fullscreen comes over with its registry option `NativeFullscreen`, the one switch of mine that isn't a variable. Windowed Fullscreen qualifies, and Fullscreen when no real mode is set. |
+| [0027](0027-hide-avx-at-prefix-boot.md) | 2026-12-14 | I read `WINE_HEAT_NO_AVX` at prefix boot so I can hide AVX on the shared page and keep its clocks live. |

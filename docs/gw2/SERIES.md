@@ -13,6 +13,9 @@
 - I keep the entire previous line through `c574df23723` under the second parent of the
   engine move (MOVING.md §3b). I skip its 216 non-merge commits, including both
   `upstream-picks` entries. The script skips merges itself.
+- In `avx-hide` (#509) I check `WINE_HEAT_NO_AVX` (off by default) in
+  `system.c`'s `init_shared_data_cpuinfo` through `heat_hide_avx()`. I can leave the
+  prefix's shared page at Wine 11.21's x86 feature set for FEX (ADR 0027).
 
 ## Historical topic decisions on Mach9 0.4.0
 
