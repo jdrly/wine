@@ -995,7 +995,7 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
       # only the scripts and the test programs, not the whole Wine tree; the Mac driver's sources for
       # the headers tests/gw2/native/*.c build, ntdll's unix side for fexstats.c's, and win32u for
-      # ratio.c's make_ratio()
+      # ratio.c's make_ratio() with the server's ratio fields
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.COMMIT }}
@@ -1005,6 +1005,7 @@ jobs:
             dlls/winemac.drv
             dlls/ntdll/unix
             dlls/win32u
+            server
           persist-credentials: false
       - name: zsh syntax
         run: for f in .github/gw2/*.zsh tests/gw2/*.zsh; do zsh -n "$f"; echo "ok $f"; done
@@ -1122,16 +1123,17 @@ jobs:
         run: |
           clang -std=gnu23 -O2 -Wall -Werror -o "$RUNNER_TEMP/fexstats" tests/gw2/native/fexstats.c
           "$RUNNER_TEMP/fexstats"
-      # jdrly/gw2-on-mac#159: make_ratio() and what comes before it (ratio_error(), or the engine's
-      # gcd()) cut out of dlls/win32u/sysparams.c as they are, built natively and run without Wine.
+      # jdrly/gw2-on-mac#159: I build gcd() and make_ratio() from win32u with the ratio
+      # definition from the same commit, natively and without Wine.
       # The code is the engine's, since my win32u.so is gone (jdrly/gw2-on-mac#374), so it runs
       # with every window lane: a new base that brings back the abort shows here.
       - name: The DPI ratio, natively
         if: matrix.lane == 'window'
         run: |
           mkdir "$RUNNER_TEMP/ratio-src"
-          awk '/^static (UINT64 ratio_error|UINT gcd)\(/ { on = 1 } on { print } /^static struct ratio make_ratio\(/ { seen = 1 }
-            on && seen && /^}/ { exit }' dlls/win32u/sysparams.c >"$RUNNER_TEMP/ratio-src/make_ratio.c"
+          sed -n '/^struct ratio$/,/^};$/p' server/protocol.def >"$RUNNER_TEMP/ratio-src/make_ratio.c"
+          awk '/^static UINT gcd\(/ { on = 1 } on { print } /^static struct ratio make_ratio\(/ { seen = 1 }
+            on && seen && /^}/ { exit }' dlls/win32u/sysparams.c >>"$RUNNER_TEMP/ratio-src/make_ratio.c"
           grep -q '^static struct ratio make_ratio(' "$RUNNER_TEMP/ratio-src/make_ratio.c" ||
             { echo "::error::make_ratio() isn't where ratio.c's cut looks for it in dlls/win32u/sysparams.c"; exit 1; }
           clang -std=gnu23 -O2 -Wall -Werror -I"$RUNNER_TEMP/ratio-src" -o "$RUNNER_TEMP/ratio" tests/gw2/native/ratio.c
