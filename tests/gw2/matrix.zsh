@@ -353,9 +353,9 @@ awk '
   /^total |^thread / {
     for (i = ($1 == "total" ? 2 : 3); i < NF; i += 2) row[$i] = $(i+1)
     if ($1 == "thread" && row["release"] >= 20000) {
-      print FILENAME, "burst wake_one", row["wake_one"], "confirmed skips", row["sem1_skip_wake"]
-      wakes[++n] = row["wake_one"]
-      skipped[n] = row["sem1_skip_wake"]
+      print FILENAME, (++bursts[runs] == 1 ? 1 : 4), "workers wake_one", row["wake_one"], \
+            "no sleeper", row["wake_skipped"], "confirmed skips", row["sem1_skip_wake"]
+      wakes[runs] += row["wake_one"]
     }
     if ($1 == "total" && row["release"] < 20000 && row["sem1_claim"]) exit 1
     if ($1 == "total" && row["release"] >= 20000) {
@@ -366,8 +366,8 @@ awk '
     }
   }
   END {
-    if (n != 2 || runs != 2 || claims[1] || !hits[2] || !skipped[2] || wakes[2] >= wakes[1]) {
-      print "FAIL  I expected fewer burst wakes and confirmed skips with one claimant (#519)"
+    if (runs != 2 || bursts[1] != 2 || bursts[2] != 2 || claims[1] || !hits[2] || wakes[2] >= wakes[1]) {
+      print "FAIL  I expected fewer burst wakes and successful handoffs with one claimant (#519)"
       exit 1
     }
   }

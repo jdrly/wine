@@ -76,6 +76,7 @@ static BOOL heat_sem_watch( unsigned int slot, const struct semaphore *sem )
     struct heat_sem_bucket *bucket = heat_sem_bucket( slot );
     struct thread_data *empty = NULL;
     unsigned long long start;
+    unsigned int turn = 0;
 
     if (!heat_sem_history.warm || heat_sem_history.slot != slot || !heat_sem_local( sem )) return FALSE;
     start = heat_now();
@@ -91,11 +92,11 @@ static BOOL heat_sem_watch( unsigned int slot, const struct semaphore *sem )
     bucket->start = start;
     __atomic_store_n( &bucket->watching, slot + 1, __ATOMIC_RELAXED );
     heat_count( HC_SEM1_CLAIM );
-    while (heat_now() - start < heat_sem_one_ns)
+    do
     {
         if (__atomic_load_n( &sem->count, __ATOMIC_ACQUIRE )) return TRUE;
         heat_pause();
-    }
+    } while ((++turn & 15) || heat_now() - start < heat_sem_one_ns);
     heat_sem_finish( slot, FALSE );
     return FALSE;
 }

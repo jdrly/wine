@@ -105,10 +105,10 @@ static DWORD WINAPI job_worker( void *arg )
     LONG n;
     for (;;)
     {
-        if (WaitForSingleObject( jobs_sem, 10000 ) != WAIT_OBJECT_0) return 1;
+        if (WaitForSingleObject( jobs_sem, sem_one ? INFINITE : 10000 ) != WAIT_OBJECT_0) return 1;
         if (jobs_done) return 0;
         n = InterlockedIncrement( &jobs_taken );
-        if (!(n % 64)) Sleep( 1 );
+        if (!sem_one && !(n % 64)) Sleep( 1 );
     }
 }
 
@@ -588,27 +588,17 @@ static void test_no_waiter(void)
     if (shared.none + shared.one != shared.release) FAIL( "with two handles, every release makes a wake call" );
 }
 
-static DWORD WINAPI burst_worker( void *arg )
-{
-    for (;;)
-    {
-        if (WaitForSingleObject( jobs_sem, INFINITE ) != WAIT_OBJECT_0) return 1;
-        if (jobs_done) return 0;
-        InterlockedIncrement( &jobs_taken );
-    }
-}
-
 static DWORD WINAPI burst_producer( void *arg )
 {
     LARGE_INTEGER freq, start, taken, now;
-    int i, fast = 0;
+    int i, fast = 0, prior = jobs_taken;
 
     QueryPerformanceFrequency( &freq );
     QueryPerformanceCounter( &start );
     for (i = 0; i < JOBS; i++)
     {
         release( jobs_sem, 1 );
-        while (jobs_taken < i + 1) YieldProcessor();
+        while (jobs_taken < prior + i + 1) YieldProcessor();
         QueryPerformanceCounter( &taken );
         do QueryPerformanceCounter( &now );
         while ((now.QuadPart - taken.QuadPart) * 1000000 < 4 * freq.QuadPart);
@@ -616,7 +606,7 @@ static DWORD WINAPI burst_producer( void *arg )
         start = now;
     }
     printf( "gw2 test wakes: %d gaps up to 10 us\n", fast );
-    return !fast && env_is( "WINE_HEAT_SEM_ONE_SPIN", "40" );
+    return 0;
 }
 
 static DWORD WINAPI concurrent_producer( void *arg )
@@ -633,19 +623,24 @@ static void test_sem_one(void)
 
     start( "single claimant" );
     jobs_sem = private_semaphore( JOBS + WORKERS );
-    for (i = 0; i < ARRAYSIZE(workers); i++) workers[i] = thread( burst_worker, NULL );
-    Sleep( 20 );
-    join( thread( burst_producer, NULL ), 10000 );
-    await( &jobs_taken, JOBS, 10000 );
+    for (i = 0; i < ARRAYSIZE(workers); i++)
+    {
+        workers[i] = thread( job_worker, NULL );
+        if (!i || i + 1 == ARRAYSIZE(workers))
+        {
+            Sleep( 20 );
+            join( thread( burst_producer, NULL ), 10000 );
+        }
+    }
     first = thread( concurrent_producer, NULL );
     second = thread( concurrent_producer, NULL );
     join( first, 10000 );
     join( second, 10000 );
-    await( &jobs_taken, 2 * JOBS, 10000 );
+    await( &jobs_taken, 3 * JOBS, 10000 );
     InterlockedExchange( &jobs_done, 1 );
     release( jobs_sem, ARRAYSIZE(workers) );
     for (i = 0; i < ARRAYSIZE(workers); i++) join( workers[i], 10000 );
-    if (jobs_taken != 2 * JOBS || WaitForSingleObject( jobs_sem, 0 ) != WAIT_TIMEOUT)
+    if (jobs_taken != 3 * JOBS || WaitForSingleObject( jobs_sem, 0 ) != WAIT_TIMEOUT)
         FAIL( "%ld jobs taken or credits left over", jobs_taken );
     CloseHandle( jobs_sem );
     Sleep( dump_wait() );

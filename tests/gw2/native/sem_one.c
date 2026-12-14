@@ -18,17 +18,17 @@ static unsigned long long heat_now(void) { return now; }
 static void heat_count( int id ) { __atomic_fetch_add( &counters[id], 1, __ATOMIC_RELAXED ); }
 static void heat_time( int id, int timer, unsigned long long start )
 {
-    assert( timer == HT_SEM1 && now - start <= heat_sem_one_ns );
+    assert( timer == HT_SEM1 && (self.stop == 2 || now - start <= heat_sem_one_ns) );
     heat_count( id );
 }
 static void heat_pause(void)
 {
-    if (self.stop)
+    if (self.stop == 1)
     {
         __atomic_store_n( &paused, 1, __ATOMIC_RELEASE );
         for (;;) pthread_testcancel();
     }
-    now += 1000;
+    now += self.stop == 2 ? 100000 : 125;
 }
 
 static struct semaphore { int count, refcount, multiple_waiters; } sem = { 0, 2, 0 };
@@ -101,6 +101,9 @@ int main(void)
         assert( !heat_sem_watch( 7, &sem ) );
     }
     assert( counters[HC_SEM1_CLAIM] == 3 && counters[HC_SEM1_MISS] == 1 );
-    puts( "I checked exclusion, cancellation, reuse, shared waits, the duty cap and idle gaps." );
+    warm();
+    self.stop = 2;
+    assert( !heat_sem_watch( 7, &sem ) && counters[HC_SEM1_MISS] == 2 && !heat_sem_watching( 7 ) );
+    puts( "I checked exclusion, cancellation, reuse, shared waits, duty, idle gaps and preemption." );
     return 0;
 }

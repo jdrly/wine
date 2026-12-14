@@ -855,7 +855,7 @@ void msync_init(void)
 /* returns FALSE if nothing waited on the object. <release> is a semaphore release's count, which
  * WINE_HEAT_WAKE may spend on fewer wake calls; 0 for anything else and for a wait-all's put-back
  * (jdrly/gw2-on-mac#249), which wakes every waiter. */
-static inline BOOL signal_all( void *shm, unsigned int shm_idx, ULONG release )
+static inline BOOL signal_all_watched( void *shm, unsigned int shm_idx, ULONG release, BOOL watched )
 {
     mach_msg_header_t send_header;
     struct event *event_obj = (struct event *)shm;
@@ -863,6 +863,8 @@ static inline BOOL signal_all( void *shm, unsigned int shm_idx, ULONG release )
     int ret, remaining = 0;
 
     if (release && heat_skip_wake( shm_idx, &((struct semaphore *)shm)->refcount ))
+        ret = -ENOENT;
+    else if (watched && heat_sem_consumed( shm ))  /* jdrly/gw2-on-mac#519 */
         ret = -ENOENT;
     else if (release && (heat_mode & HEAT_WAKE_ONE))
     {
@@ -908,6 +910,11 @@ static inline BOOL signal_all( void *shm, unsigned int shm_idx, ULONG release )
     return TRUE;
 }
 
+static inline BOOL signal_all( void *shm, unsigned int shm_idx, ULONG release )
+{
+    return signal_all_watched( shm, shm_idx, release, FALSE );
+}
+
 NTSTATUS msync_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
 {
     struct semaphore *semaphore = get_shm( obj );
@@ -928,8 +935,7 @@ NTSTATUS msync_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
     if (heat_mode & HEAT_COUNT)  /* jdrly/gw2-on-mac#484 */
         heat_sem_release( obj, count, current, __atomic_load_n( &semaphore->multiple_waiters, __ATOMIC_RELAXED ),
                           __atomic_load_n( &semaphore->refcount, __ATOMIC_RELAXED ) );
-    if (watched && heat_sem_consumed( semaphore )) return STATUS_SUCCESS;
-    signal_all( (void *)semaphore, obj, count );
+    signal_all_watched( semaphore, obj, count, watched );
     return STATUS_SUCCESS;
 }
 

@@ -37,7 +37,7 @@
   When on, it replaces only the semaphore spin. I arm it after two successful single,
   non-alertable, infinite waits on the same slot within 250 µs, if the thread comes
   back within 100 µs. I exclude wait-all, shared slots and registered multiple waits.
-  I use 1,024 fixed buckets. Collisions can only deny a spin. I leave a bucket idle
+  I check the clock every 16 polls. I use 1,024 fixed buckets. Collisions can only deny a spin. I leave a bucket idle
   for three times the claim duration (25% duty limit), at least 1 ms after a miss.
   I drop the claim on a lost CAS, timeout of the spin budget, success or thread abort.
   If an abort resumes the interrupted Unix call I let the claimant finish there.
@@ -49,8 +49,10 @@
   still wakes everyone. The producer never waits.
   With `COUNT=1` I compare `sem1_claim`, `sem1_hit` (the CAS won), `sem1_miss`,
   elapsed `sem1_ms` including preemption, and `sem1_skip_wake` (confirmed zero)
-  against #484's wake counts and worker CPU time. I run the cancellation and duty
-  checks and the four-worker burst comparison in matrix block 4.
+  against #484's wake counts and worker CPU time. Counting gives a claimant more
+  time to win before the producer checks for zero. I compare counted runs together.
+  In matrix block 4 I check cancellation and duty, report wakes separately for one
+  and four workers and require fewer wakes across the two bursts together.
 
 ## Historical topic decisions on Mach9 0.4.0
 
