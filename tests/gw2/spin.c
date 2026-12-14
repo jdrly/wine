@@ -623,12 +623,32 @@ static void load_alerts(void)
     if (!pNtWaitForAlertByThreadId || !pNtAlertThreadByThreadId) FAIL( "ntdll has no NtWaitForAlertByThreadId" );
 }
 
+#define EARLY_ALERTS 1024
+static DWORD early_tid;
+
+static DWORD WINAPI early_alerts( void *arg )
+{
+    LARGE_INTEGER poll = { .QuadPart = 0 };
+    int i;
+
+    early_tid = GetCurrentThreadId();
+    for (i = 0; i < EARLY_ALERTS; i++)
+    {
+        if (pNtAlertThreadByThreadId( ULongToHandle( early_tid ) ) ||
+            pNtWaitForAlertByThreadId( &poll, &poll ) != STATUS_ALERTED ||
+            pNtWaitForAlertByThreadId( &poll, &poll ) != STATUS_TIMEOUT)
+            FAIL( "early alert %d lost or repeated", i );
+    }
+    return 0;
+}
+
 static void test_alerts(void)
 {
     HANDLE h, a, s;
 
     start( "alerts" );
     load_alerts();
+    if (counting && !spin[LOCK].on) join( thread( early_alerts, NULL ), 10000 );
     a = start_waiter( &above, alert_waiter );
     h = start_waiter( &high, alert_waiter );
     s = thread( alerter, NULL );
@@ -828,6 +848,17 @@ static void check_counters(void)
     int k, i;
 
     read_log();
+    if (early_tid)
+    {
+        BOOL park = env_is( "WINE_HEAT_ALERT_PARK", "1" );
+        long long calls = counter( early_tid, "alert" ), wakes = counter( early_tid, "alert_wake" );
+        long long empty = counter( early_tid, "alert_wake_none" );
+
+        printf( "gw2 test spin: park %d early alert %lld alert_wake %lld alert_wake_none %lld\n",
+                park, calls, wakes, empty );
+        if (calls < EARLY_ALERTS || (park ? wakes > calls - EARLY_ALERTS || empty >= EARLY_ALERTS : empty < EARLY_ALERTS))
+            FAIL( "unexpected wake count for %d early alerts", EARLY_ALERTS );
+    }
     for (k = 0; k < KINDS; k++)
         if (!spin[k].on && (n = total( hit_names[k] ) + total( miss_names[k] )))
             FAIL( "%s is off, and %lld of its spins were counted", kind_names[k], n );

@@ -1352,6 +1352,7 @@ static NTSTATUS create_server_thread( HANDLE *handle, struct thread_data **data_
 
     data->request_fd = request_pipe[1];
     data->tid        = tid;
+    if (heat_mode & HEAT_ALERT_PARK) heat_alert_reset( tid );  /* jdrly/gw2-on-mac#517 */
     data->start      = start;
     data->param      = param;
 

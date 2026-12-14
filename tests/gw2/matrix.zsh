@@ -135,7 +135,7 @@ quiet() {
   shift 3
   [[ $wine == "$engine" ]] && programs=(${programs:#*/(${(~j:|:)engine_bugs}).exe})
   mkdir -p "$log"
-  env -u WINE_HEAT_NO_AVX -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO -u WINE_HEAT_APFLG -u WINE_HEAT_EXE -u WINE_HEAT_LOG -u WINE_HEAT_DUMP_MS "$@" \
+  env -u WINE_HEAT_ALERT_PARK -u WINE_HEAT_NO_AVX -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO -u WINE_HEAT_APFLG -u WINE_HEAT_EXE -u WINE_HEAT_LOG -u WINE_HEAT_DUMP_MS "$@" \
     GW2_TEST_AVX=visible GW2_TEST_GAMEPRIO=smoke GW2_TEST_APFLG=off GW2_TEST_COMPAT_TRAP=$compat_trap GW2_TEST_PRODUCER_SECONDS=20 GW2_TEST_WAIT_ALLS=20000 GW2_TEST_SECONDS=300 \
     "$run" "$wine" "$work/prefix-$name" $programs
   left=("$log"/*(N) /tmp/heat-*(N))
@@ -197,7 +197,7 @@ if want 2; then
 side engine quiet engine "$engine" "$work/log-engine" WINE_HEAT_LOG=$work/log-engine
 side unset quiet unset "$mine" "$work/log-unset"
 side other quiet other "$mine" "$work/log-other" WINE_HEAT_EXE=other.exe WINE_HEAT_COUNT=1 \
-  WINE_HEAT_WAKE=one,skip WINE_HEAT_EVPOOL=1 WINE_HEAT_SPIN=lock=20,event=30,sem=5 WINE_HEAT_PROF=1 WINE_HEAT_GAME_PRIO=1 WINE_HEAT_APFLG=1 FEX_PROFILESTATS=1 \
+  WINE_HEAT_ALERT_PARK=1 WINE_HEAT_WAKE=one,skip WINE_HEAT_EVPOOL=1 WINE_HEAT_SPIN=lock=20,event=30,sem=5 WINE_HEAT_PROF=1 WINE_HEAT_GAME_PRIO=1 WINE_HEAT_APFLG=1 FEX_PROFILESTATS=1 \
   WINE_HEAT_LOG=$work/log-other WINE_HEAT_NO_AVX=0
 side no-avx env WINE_HEAT_NO_AVX=1 GW2_TEST_AVX=hidden "$run" "$mine" "$work/prefix-no-avx" "$exes/avx.exe"
 side startup env GW2_TEST_SECONDS=60 "$run" "$mine" "$work/prefix-startup" "$exes/startup.exe"
@@ -320,11 +320,13 @@ fi
 # spin <name> <setting> [<wake>]: three runs of spin.exe with counting, WINE_HEAT_SPIN=<setting>
 # (unset if empty) and WINE_HEAT_WAKE=<wake> (unset if not given)
 spin() {
-  local name=$1 v=$2 w=${3:-} n
+  local name=$1 v=$2 w=${3:-} n park
   for n in 1 2 3; do
     print -r -- "run $n"
     mkdir -p "$work/log-spin-$name-$n"
-    env -u WINE_HEAT_WAKE -u WINE_HEAT_SPIN WINE_HEAT_EXE=spin.exe WINE_HEAT_COUNT=1 WINE_HEAT_DUMP_MS=500 \
+    park=
+    if [[ $n == 2 && $name == (off|app) ]]; then park=1; fi
+    env -u WINE_HEAT_ALERT_PARK -u WINE_HEAT_WAKE -u WINE_HEAT_SPIN ${park:+WINE_HEAT_ALERT_PARK=1} WINE_HEAT_EXE=spin.exe WINE_HEAT_COUNT=1 WINE_HEAT_DUMP_MS=500 \
       WINE_HEAT_LOG=$work/log-spin-$name-$n ${v:+WINE_HEAT_SPIN=$v} ${w:+WINE_HEAT_WAKE=$w} GW2_TEST_SECONDS=300 \
       "$run" "$mine" "$work/prefix-spin-$name" "$exes/spin.exe"
   done
@@ -333,6 +335,8 @@ spin() {
 # one mode at a time: a spin hits only when the thread it waits for runs during it, and four
 # programs side by side, each with two busy threads, leave that to chance on 3 CPUs
 if want 4; then
+clang -O2 -Wall -Werror -o "$work/alert" "${0:A:h}/native/alert.c"
+"$work/alert"
 side spin-off spin off ""
 collect
 side spin-app spin app "lock=20:game,event=30:game"
