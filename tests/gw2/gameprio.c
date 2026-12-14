@@ -336,7 +336,7 @@ static void check_gw2_prios( DWORD main_tid, DWORD game_tid, int want_game, BOOL
     printf( "gw2 test gameprio: %s: main=%d game=%d named=%d workers=(%d,%d)\n", phase, mp, gp, np, w0, w1 );
     if (w0 != 5 || w1 != 5) FAIL( "workers prio (%d,%d), expected (5,5)", w0, w1 );
     if (np != 0) FAIL( "named thread prio %d, expected 0", np );
-    if (mp != 0) FAIL( "idle main prio %d, expected 0 (must not hold boost)", mp );
+    if (mp != 5) FAIL( "idle main prio %d, expected 5 (must not hold promotion)", mp );
     if (gp != want_game) FAIL( "spawned game thread prio %d, expected %d", gp, want_game );
     check_header( want_on, want_game, game_tid );
 }
@@ -396,7 +396,7 @@ static void run_gw2_shape( const char *dir, BOOL want_on )
         for (;;)
         {
             wait_fresh_dump( dir );
-            if (row_prio( gw2_game_tid ) == 9 && row_prio( main_tid ) == 0) break;
+            if (row_prio( gw2_game_tid ) == 9 && row_prio( main_tid ) == 5) break;
             if (GetTickCount() - start > 15000)
                 FAIL( "spawned game thread %04lx did not take over prio 9 (game=%d main=%d)",
                       (unsigned long)gw2_game_tid, row_prio( gw2_game_tid ), row_prio( main_tid ) );
@@ -457,7 +457,7 @@ static void run_gw2_shape( const char *dir, BOOL want_on )
         for (;;)
         {
             wait_fresh_dump( dir );
-            if (row_prio( gw2_game_tid ) == 9 && row_prio( main_tid ) == 0) break;
+            if (row_prio( gw2_game_tid ) == 9 && row_prio( main_tid ) == 5) break;
             if (GetTickCount() - start > 15000)
                 FAIL( "game thread %04lx did not re-promote to 9 (game=%d main=%d)",
                       (unsigned long)gw2_game_tid, row_prio( gw2_game_tid ), row_prio( main_tid ) );
@@ -645,7 +645,7 @@ int main( void )
                           (unsigned long)main_tid, row_prio( main_tid ) );
             }
         }
-        check_prios( dir, main_tid, worker_tid, want_on ? 9 : 0, 5, want_on );
+        check_prios( dir, main_tid, worker_tid, want_on ? 9 : 5, 5, want_on );
         check_header( want_on, 9, main_tid );
     }
     else if (check_plain_count)

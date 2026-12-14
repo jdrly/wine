@@ -1058,7 +1058,7 @@ jobs:
             "$RUNNER_TEMP"/{engine,mmdevapi}/wine/lib/wine/aarch64-windows/mmdevapi.dll
           "$RUNNER_TEMP/mine/wine/bin/wine" --version
           ls "$RUNNER_TEMP/tests" "$RUNNER_TEMP/tests/addon"
-      # One booted prefix for each engine tree this lane uses, side by side, with smoke.exe run in
+      # One booted prefix for each engine tree, one at a time in window, with smoke.exe run in
       # each. run.zsh starts every later prefix as a clone of its tree's (GW2_TEST_TEMPLATES), so a
       # lane boots a new prefix once per tree and not once per run (jdrly/gw2-on-mac#239). The
       # matrix lanes use engine and mine; window all three. The smoke lane boots its own two.
@@ -1068,16 +1068,20 @@ jobs:
           trees=(engine mine)
           [[ $LANE == window ]] && trees+=(macdrv)
           pids=()
+          status=0
           for tree in "${trees[@]}"; do
             tests/gw2/run.zsh "$RUNNER_TEMP/$tree/wine" "$RUNNER_TEMP/templates/$tree" "$RUNNER_TEMP/tests/smoke.exe" \
               >"$RUNNER_TEMP/template-$tree.txt" 2>&1 &
-            pids+=($!)
+            if [[ $LANE == window ]]; then
+              wait "$!" || status=1
+            else
+              pids+=($!)
+            fi
           done
-          status=0
-          for i in "${!pids[@]}"; do
-            wait "${pids[$i]}" || status=1
-            echo "== ${trees[$i]}"
-            cat "$RUNNER_TEMP/template-${trees[$i]}.txt"
+          for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+          for tree in "${trees[@]}"; do
+            echo "== $tree"
+            cat "$RUNNER_TEMP/template-$tree.txt"
           done
           echo "GW2_TEST_TEMPLATES=$RUNNER_TEMP/templates" >>"$GITHUB_ENV"
           exit "$status"

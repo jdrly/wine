@@ -280,13 +280,10 @@ static void run_syscall_round( const char *label, unsigned long long init_nzcv,
     CloseHandle( sa.stop );
 }
 
-/* User-mode spin loop that never modifies NZCV between msr and mrs:
- * SIGUSR1 interrupts it in user mode, exercising save_context() and restore_context()
- * with controlled hardware AF/PF in PSTATE_sig. */
+/* I pin NZCV until SIGUSR1, sample it in X11 and resume at the mrs in X12. */
 struct spin_args
 {
     volatile unsigned int entered;
-    volatile unsigned int stop;
     unsigned long long init_nzcv;
     unsigned long long out_nzcv;
     long long trap_kr;
@@ -301,16 +298,17 @@ static DWORD WINAPI spin_thread( void *arg )
     if (a->trap_kr != 0) return 2;
 
     __asm__ volatile(
-        "msr nzcv, %[init]\n\t"
-        "stlr %w[one], [%[entered]]\n\t"
+        "adr x12, 2f\n\t"
         "1:\n\t"
-        "yield\n\t"
-        "ldar w11, [%[stop]]\n\t"
-        "cbz w11, 1b\n\t"
+        "msr nzcv, %[init]\n\t"
+        "mrs x11, nzcv\n\t"
+        "stlr %w[one], [%[entered]]\n\t"
+        "b 1b\n\t"
+        "2:\n\t"
         "mrs %[out], nzcv\n\t"
         : [out] "=&r"(out_nzcv)
-        : [init] "r"(a->init_nzcv), [one] "r"(1u), [entered] "r"(&a->entered), [stop] "r"(&a->stop)
-        : "x11", "cc", "memory"
+        : [init] "r"(a->init_nzcv), [one] "r"(1u), [entered] "r"(&a->entered)
+        : "x11", "x12", "cc", "memory"
     );
 
     a->out_nzcv = out_nzcv;
@@ -319,10 +317,13 @@ static DWORD WINAPI spin_thread( void *arg )
 }
 
 static void run_usermode_round( const char *label, unsigned long long init_nzcv,
-                                ULONG set_nzcv, ULONG want_orig, ULONG want_out )
+                                ULONG set_nzcv, ULONG want_mask )
 {
     struct spin_args sa;
-    CONTEXT orig, ctx;
+    CONTEXT orig, ctx, got;
+    ULONG want_orig = init_nzcv & want_mask;
+    ULONG want_set = set_nzcv & want_mask;
+    ULONG want_out = want_set | (init_nzcv & ~want_mask);
     HANDLE t;
     DWORD code;
     LONG status;
@@ -341,9 +342,11 @@ static void run_usermode_round( const char *label, unsigned long long init_nzcv,
     if (SuspendThread( t ) == (DWORD)-1)
         FAIL( "%s: SuspendThread failed (%lu)", label, GetLastError() );
     memset( &orig, 0xcc, sizeof(orig) );
-    orig.ContextFlags = CONTEXT_CONTROL;
+    orig.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
     if ((status = pNtGetContextThread( t, &orig )))
         FAIL( "%s: NtGetContextThread failed: 0x%08lx", label, (unsigned long)status );
+    if ((orig.X11 & NZCV_AP_MASK) != init_nzcv)
+        FAIL( "%s: raw NZCV=0x%08llx, expected 0x%08llx", label, orig.X11 & NZCV_AP_MASK, init_nzcv );
     if ((orig.Cpsr & NZCV_AP_MASK) != want_orig)
         FAIL( "%s: save_context Cpsr=0x%08lx (bits 31:26=0x%08lx), expected 0x%08lx",
               label, (unsigned long)orig.Cpsr, (unsigned long)(orig.Cpsr & NZCV_AP_MASK),
@@ -351,11 +354,17 @@ static void run_usermode_round( const char *label, unsigned long long init_nzcv,
 
     ctx = orig;
     ctx.ContextFlags = CONTEXT_CONTROL;
+    ctx.Pc = orig.X12;
     ctx.Cpsr = (orig.Cpsr & ~NZCV_AP_MASK) | set_nzcv;
     if ((status = pNtSetContextThread( t, &ctx )))
         FAIL( "%s: NtSetContextThread failed: 0x%08lx", label, (unsigned long)status );
 
-    __atomic_store_n( &sa.stop, 1u, __ATOMIC_RELEASE );
+    got.ContextFlags = CONTEXT_CONTROL;
+    if ((status = pNtGetContextThread( t, &got )))
+        FAIL( "%s: NtGetContextThread after set failed: 0x%08lx", label, (unsigned long)status );
+    if (got.Pc != ctx.Pc || (got.Cpsr & NZCV_AP_MASK) != want_set)
+        FAIL( "%s: suspended PC match=%d, Cpsr=0x%08lx, expected 0x%08lx", label,
+              got.Pc == ctx.Pc, got.Cpsr & NZCV_AP_MASK, want_set );
     if (ResumeThread( t ) == (DWORD)-1)
         FAIL( "%s: ResumeThread failed (%lu)", label, GetLastError() );
     if (WaitForSingleObject( t, 30000 ) != WAIT_OBJECT_0)
@@ -363,8 +372,8 @@ static void run_usermode_round( const char *label, unsigned long long init_nzcv,
     if (!GetExitCodeThread( t, &code ) || code)
         FAIL( "%s: spin_thread exited with %lu (trap_kr=%lld)", label, code, sa.trap_kr );
 
-    printf( "gw2 test apflg: %s/%s: orig=0x%08lx set=0x%08lx out=0x%08llx want=0x%08lx\n",
-            phase, label, (unsigned long)(orig.Cpsr & NZCV_AP_MASK), (unsigned long)set_nzcv,
+    printf( "gw2 test apflg: %s/%s: raw=0x%08llx orig=0x%08lx set=0x%08lx server=0x%08lx out=0x%08llx want=0x%08lx\n",
+            phase, label, orig.X11 & NZCV_AP_MASK, orig.Cpsr & NZCV_AP_MASK, set_nzcv, got.Cpsr & NZCV_AP_MASK,
             sa.out_nzcv & NZCV_AP_MASK, (unsigned long)want_out );
     if ((sa.out_nzcv & NZCV_AP_MASK) != want_out)
         FAIL( "%s: restore_context NZCV=0x%08llx, expected 0x%08lx",
@@ -484,7 +493,7 @@ int main( void )
         phase = "syscall_suspend";
         run_syscall_round( rounds[i].name, init, set, saved, restored );
         phase = "usermode_suspend";
-        run_usermode_round( rounds[i].name, init, set, saved, restored | (init & ~want_mask) );
+        run_usermode_round( rounds[i].name, init, set, want_mask );
     }
 
     phase = "exception_continue";
