@@ -1160,6 +1160,13 @@ static unsigned int await_game( DWORD tid )
 
 static unsigned int first_epoch;
 
+static DWORD WINAPI posting_worker( void *arg )
+{
+    if (!ReleaseSemaphore( arg, 1, NULL )) return 1;
+    Sleep( 650 );
+    return 0;
+}
+
 static DWORD WINAPI highest( void *arg )
 {
     DWORD tid = GetCurrentThreadId();
@@ -1172,6 +1179,8 @@ static DWORD WINAPI highest( void *arg )
     if (epoch <= first_epoch) return 3;
     if (site_pair( "game_lock_site", lock_enter, game_sleep_enter ) ||
         site_pair( "game_wake_site", lock_leave, game_wake_leave )) FAIL( "sites survived handoff" );
+    join( thread_above_normal( posting_worker, arg, NULL ), "ABOVE_NORMAL producer" );
+    if (await_game( tid ) != epoch) FAIL( "a worker took over the game sites" );
     successor = TRUE;
     game_lock_batches = 0;
     do
@@ -1190,6 +1199,7 @@ static DWORD WINAPI highest( void *arg )
 int main(void)
 {
     BOOL counting = env_is( "WINE_HEAT_COUNT", "1" ) && env_is( "WINE_HEAT_EXE", "timers.exe" );
+    BOOL handoff = env_is( "WINE_HEAT_COUNT", "1,prio" ) && env_is( "WINE_HEAT_EXE", "timers.exe" );
     char path[MAX_PATH * 2];
     DWORD start;
     HANDLE sem;
@@ -1200,32 +1210,28 @@ int main(void)
     if (!(sem = CreateSemaphoreW( NULL, 0, 0x7fffffff, NULL ))) FAIL( "CreateSemaphore: error %lu", GetLastError() );
     for (i = 0; i < RELEASES; i++)
         if (!ReleaseSemaphore( sem, 1, NULL )) FAIL( "ReleaseSemaphore: error %lu", GetLastError() );
-    if (env_is( "WINE_HEAT_COUNT", "1,prio" ) && env_is( "WINE_HEAT_EXE", "timers.exe" ))
-    {
-        for (start = GetTickCount(); !find_log( "heat-requests-*.log", NULL, req_log, sizeof(req_log) ); Sleep( 20 ))
-            if (GetTickCount() - start > LIMIT_MS) FAIL( "no request log" );
-        if (!SetThreadPriority( GetCurrentThread(), THREAD_PRIORITY_NORMAL )) FAIL( "main priority" );
-        do
-        {
-            game_lock_batch( FALSE );
-            first_epoch = await_game( GetCurrentThreadId() );
-        } while (!game_lock_seen() && game_lock_batches < BATCHES);
-        if (!game_lock_seen() || counter( GetCurrentThreadId(), "prio" ) != 5) FAIL( "initial game sites or priority" );
-        join( thread( highest, sem, NULL ), "HIGHEST producer" );
-        CloseHandle( sem );
-        printf( "gw2 test timers: passed\n" );
-        return 0;
-    }
-    CloseHandle( sem );
-
-    if (counting)
+    if (counting || handoff)
     {
         for (start = GetTickCount(); !find_log( "heat-requests-*.log", NULL, path, sizeof(path) ); Sleep( 20 ))
             if (GetTickCount() - start > 15000) FAIL( "the dumper wrote no heat-requests-*.log in 15 s" );
         /* jdrly/gw2-on-mac#365 */
         snprintf( req_log, sizeof(req_log), "%s", path );
-        if (!(lock_park = CreateEventW( NULL, TRUE, FALSE, NULL ))) FAIL( "CreateEvent: error %lu", GetLastError() );
+        if (handoff)
+        {
+            if (!SetThreadPriority( GetCurrentThread(), THREAD_PRIORITY_NORMAL )) FAIL( "main priority" );
+            do
+            {
+                game_lock_batch( FALSE );
+                first_epoch = await_game( GetCurrentThreadId() );
+            } while (!game_lock_seen() && game_lock_batches < BATCHES);
+            if (!game_lock_seen() || counter( GetCurrentThreadId(), "prio" ) != 5) FAIL( "initial game sites or priority" );
+            join( thread( highest, sem, NULL ), "HIGHEST producer" );
+            printf( "gw2 test timers: passed\n" );
+        }
+        else if (!(lock_park = CreateEventW( NULL, TRUE, FALSE, NULL ))) FAIL( "CreateEvent: error %lu", GetLastError() );
     }
+    CloseHandle( sem );
+    if (handoff) return 0;
 
     game_lock_batch( counting );
     test_requests();

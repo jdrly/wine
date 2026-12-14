@@ -870,8 +870,8 @@ static inline BOOL signal_all( void *shm, unsigned int shm_idx, ULONG release )
         {
             if (heat_mode & HEAT_COUNT)
             {
-                start = heat_now();
                 remaining = __atomic_load_n( &((struct semaphore *)shm)->count, __ATOMIC_SEQ_CST );
+                start = heat_now();
             }
             ret = __ulock_wake( UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, shm, 0 );
             if (start) heat_sem_woke( shm_idx, left == release, TRUE, remaining, ret, start );
@@ -881,8 +881,8 @@ static inline BOOL signal_all( void *shm, unsigned int shm_idx, ULONG release )
     {
         if (heat_mode & HEAT_COUNT)
         {
-            start = heat_now();
             if (release) remaining = __atomic_load_n( &((struct semaphore *)shm)->count, __ATOMIC_SEQ_CST );
+            start = heat_now();
         }
         ret = __ulock_wake( (is_event( shm ) ? UL_COMPARE_AND_WAIT64_SHARED : UL_COMPARE_AND_WAIT_SHARED) |
                             ULF_WAKE_ALL | ULF_NO_ERRNO, shm, 0 );

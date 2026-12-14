@@ -109,7 +109,7 @@
  * mode alone I pick the unnamed thread with the most releases since the last watcher tick,
  * breaking ties by CPU time. I keep that producer across quiet ticks. Before any releases I
  * use CPU activity, leaving out ABOVE_NORMAL workers. With GAME_PRIO I follow its target.
- * Epoch 0 means the first row at startup. I pack the epoch above each game site's low 40
+ * Epoch 0 means I fall back to the first row without sites. I pack the epoch above the low 40
  * count bits so a late update from the previous thread can't add to the new thread's count.
  *
  * In heat-requests (#484) I group each interval's producer deltas by row at the dump (game,
@@ -226,6 +226,7 @@ static __thread DWORD heat_game_prio_target_tid;
 static DWORD heat_main_tid;
 static DWORD heat_game_tid;
 static unsigned long long heat_selection;
+static unsigned int heat_epoch;
 static int heat_game_entry = -1;
 static int heat_game_saved_imp;
 static BOOL heat_game_boosted;
@@ -344,6 +345,7 @@ static void heat_game_prio_clear_target_locked( mach_port_t *out_port )
 {
     *out_port = heat_game_port;
     heat_game_port = MACH_PORT_NULL;
+    if (heat_mode & HEAT_COUNT) __atomic_store_n( &heat_selection, 0, __ATOMIC_RELEASE );
     __atomic_store_n( &heat_game_tid, 0, __ATOMIC_RELEASE );
     heat_game_entry = -1;
     heat_game_boosted = FALSE;
@@ -354,6 +356,7 @@ static void heat_game_prio_clear_target_locked( mach_port_t *out_port )
 static void heat_game_prio_clear_target_locked( unsigned int *out_port )
 {
     *out_port = 0;
+    if (heat_mode & HEAT_COUNT) __atomic_store_n( &heat_selection, 0, __ATOMIC_RELEASE );
     __atomic_store_n( &heat_game_tid, 0, __ATOMIC_RELEASE );
     heat_game_entry = -1;
     heat_game_boosted = FALSE;
@@ -657,6 +660,7 @@ static void heat_game_prio_retarget(void)
             releases = __atomic_load_n( &row->c[HC_RELEASE], __ATOMIC_RELAXED );
             delta = releases - row->sampled_releases;
             row->sampled_releases = releases;
+            if (!e->is_main && seen[i].imp_ok && seen[i].imp == 5) eligible = FALSE;
             if (eligible && delta && (delta > most || (delta == most && d > producer_cpu)))
             {
                 producer = i;
@@ -664,7 +668,6 @@ static void heat_game_prio_retarget(void)
                 producer_cpu = d;
             }
             if (is_cur && releases) cur_producer = TRUE;
-            if (!e->is_main && !releases && seen[i].imp_ok && seen[i].imp == 5) eligible = FALSE;
         }
         else if (!is_cur && !e->is_main && seen[i].imp_ok && seen[i].imp > 0)
             eligible = FALSE;
@@ -738,8 +741,9 @@ static void heat_game_prio_retarget(void)
         unsigned int row = seen[pick != -1 ? pick : cur_idx].row;
         unsigned long long old = __atomic_load_n( &heat_selection, __ATOMIC_RELAXED );
 
-        if (row < HEAT_ROWS && (!old || (unsigned int)old != row))
-            __atomic_store_n( &heat_selection, ((old >> 32) + 1) << 32 | row, __ATOMIC_RELEASE );
+        if (row == HEAT_ROWS) __atomic_store_n( &heat_selection, 0, __ATOMIC_RELEASE );
+        else if (!old || (unsigned int)old != row)
+            __atomic_store_n( &heat_selection, (unsigned long long)++heat_epoch << 32 | row, __ATOMIC_RELEASE );
     }
     pthread_mutex_unlock( &heat_game_list_mutex );
     pthread_mutex_unlock( &heat_game_prio_mutex );
