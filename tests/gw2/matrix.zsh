@@ -162,6 +162,17 @@ for m in off one skip one,skip; do
   side "wake=$m" mode $m
 done
 collect
+awk '
+  /^producer / { for (i = 3; i < NF; i += 2) total[$i] += $(i+1) }
+  /^release_gap_us |^wake_gap_us / { for (i = 3; i <= NF; i++) gaps[$1] += $i }
+  END {
+    if (!total["n_many"] || !total["would_skip_zero"] || !total["later"] ||
+        !gaps["release_gap_us"] || !gaps["wake_gap_us"]) {
+      print "FAIL  missing multi-credit, consumed credit, later wake or same-slot gaps (#484)"
+      exit 1
+    }
+  }
+' "$work/log-one"/heat-requests-*.log
 fi
 
 if want 1b; then
@@ -507,6 +518,10 @@ apflg() {
 
 if want 6; then
 side requests requests
+mkdir -p "$work/log-handoff"
+side handoff env -u WINE_HEAT_GAME_PRIO -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF \
+  WINE_HEAT_EXE=timers.exe WINE_HEAT_COUNT=1,prio WINE_HEAT_DUMP_MS=200 WINE_HEAT_LOG=$work/log-handoff \
+  GW2_TEST_SECONDS=300 "$run" "$mine" "$work/prefix-handoff" "$exes/timers.exe"
 for n in 1 2 3; do
   side timers-$n timers $n
 done

@@ -35,12 +35,12 @@ without its `WINE_HEAT_` or `WINE_MACDRV_` prefix.
 | `dlls/ntdll/unix/sync.c` | `NtPulseEvent` | The pool forgets an event that may keep an untaken pulse | `EVPOOL` | #42 |
 | `dlls/ntdll/unix/sync.c` | `NtYieldExecution` | Times the yield, the `swtch()` call of WineHQ's `53ba24d` (ADR 0022) | `COUNT` | #40, #342 |
 | `dlls/ntdll/unix/sync.c` | `NtQueryPerformanceCounter` | Counts calls | `COUNT` | #40 |
-| `dlls/ntdll/unix/sync.c` | `NtAlertThreadByThreadId` | Counts alerts, times the wake call, and passes on whether the call returned `ENOENT`. Outside FEX, `heat.c` also records the call's site | `COUNT` | #99, #365 |
+| `dlls/ntdll/unix/sync.c` | `NtAlertThreadByThreadId` | Counts alerts, times the wake call, and passes on the wake error so I can separate empty calls from other failures. Outside FEX, `heat.c` also records the call's site | `COUNT` | #99, #365, #484 |
 | `dlls/ntdll/unix/sync.c` | `NtWaitForAlertByThreadId` | Counts each call on entry, spins before the first sleep, outside the emulator, and times the sleeps. `heat.c` leaves FEX's own waits out of the entry count, the guest sleeps and their sites | `SPIN=lock`, `COUNT` | #45, #99, #365 |
 | `dlls/ntdll/unix/msync.c` | `msync_wait_single` | Times the sleep, and counts the sleepers on a semaphore | `COUNT`, `WAKE=skip` | #40, #99 |
 | `dlls/ntdll/unix/msync.c` | `msync_wait_multiple` | Times the sleep, and counts the contention bailout's unregister, which athei's msync makes since Mach9 0.4.0 | `COUNT` | #44, #99 |
-| `dlls/ntdll/unix/msync.c` | `signal_all` | Takes a semaphore release's count for `one` and `skip`, and times each wake call. `skip` decides by msync's reference count and this process's sleepers | `WAKE`, `COUNT` | #40, #99, #249 |
-| `dlls/ntdll/unix/msync.c` | `msync_release_semaphore_obj`, `msync_set_event_obj`, `msync_release_mutex_obj` | Pass `signal_all` its count (0 for an event or a mutex), and count releases and sets | `WAKE`, `COUNT` | #40, #99 |
+| `dlls/ntdll/unix/msync.c` | `signal_all` | Takes a semaphore release's count for `one` and `skip`, and times each wake call. I sample remaining credits before each semaphore wake. `skip` decides by msync's reference count and this process's sleepers | `WAKE`, `COUNT` | #40, #99, #249, #484 |
+| `dlls/ntdll/unix/msync.c` | `msync_release_semaphore_obj`, `msync_set_event_obj`, `msync_release_mutex_obj` | Pass `signal_all` its count (0 for an event or a mutex), and count releases and sets. I record credits, prior count, multiple waiters and references | `WAKE`, `COUNT` | #40, #99, #484 |
 | `dlls/ntdll/unix/msync.c` | `msync_pulse_event_obj` | Keeps a pulse that a spinner may take | `SPIN=event` | #45 |
 | `dlls/ntdll/unix/msync.c` | `heat_spin_objs` (new) | The spin on events and on a semaphore | `SPIN=event`, `SPIN=sem` | #45 |
 | `dlls/ntdll/unix/msync.c` | `msync_wait_objs` | Counts waits and wakeups, spins once before the first sleep, and with `one` a wait-all woken on a semaphore passes the wake on. Its three fixes are in the second table | `COUNT`, `SPIN`, `WAKE=one` | #40, #45, #99 |

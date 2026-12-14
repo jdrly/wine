@@ -440,6 +440,8 @@ static DWORD WINAPI game_lock_partner( void *arg )
 
 BATCH_STARTS(game_lock_partner)
 
+static BOOL successor;
+
 static void game_lock_batch( BOOL counting )
 {
     DWORD start;
@@ -463,7 +465,8 @@ static void game_lock_batch( BOOL counting )
     for (r = 1; r <= LOCK_ROUNDS; r++)
     {
         if (!until( &game_go, r )) FAIL( "game_lock phase 1 timed out at round %ld", r );
-        game_sleep_enter( &game_cs );
+        if (successor) sleep_enter_a( &game_cs );
+        else game_sleep_enter( &game_cs );
         LeaveCriticalSection( &game_cs );
         InterlockedExchange( &game_done, r );
     }
@@ -477,7 +480,8 @@ static void game_lock_batch( BOOL counting )
             if (GetTickCount() - start > LIMIT_MS) FAIL( "game_lock phase 2 timed out waiting for partner at round %ld", r );
         }
         yields();
-        game_wake_leave( &game_cs );
+        if (successor) hold_leave( &game_cs );
+        else game_wake_leave( &game_cs );
         if (!until( &game_done, r )) FAIL( "game_lock phase 2 timed out waiting for done at round %ld", r );
     }
     join( p, "the game-lock partner" );
@@ -1081,7 +1085,7 @@ static void check_requests( const char *path )
     static char line[16384];
     DWORD tids[3] = { GetCurrentThreadId(), req_a, req_b };
     const long long want[3] = { REQ_GAME, REQ_A, REQ_B };
-    long long blocks[3] = {0}, asked[3] = {0}, released = 0, server_a = 0;
+    long long blocks[3] = {0}, asked[3] = {0}, released = 0, server_a = 0, worker_alerts = 0;
     char head[64];
     int who = -1, i;
     FILE *f;
@@ -1099,6 +1103,8 @@ static void check_requests( const char *path )
             if (who >= 0) blocks[who]++;
             continue;
         }
+        if (!strncmp( line, "producer workers ", 17 ))
+            worker_alerts += field( line, "alert_woke" ) + field( line, "alert_empty" ) + field( line, "alert_error" );
         if (who < 0) continue;
         if (!strncmp( line, "req get_thread_info ", 20 )) asked[who] += _atoi64( line + 20 );
         else if (!strncmp( line, "counters", 8 ))
@@ -1118,7 +1124,67 @@ static void check_requests( const char *path )
         if (asked[i] < want[i]) FAIL( "thread %04lx: %lld get_thread_info, not %lld or more", tids[i], asked[i], want[i] );
     }
     if (released != RELEASES) FAIL( "the game thread's counters lines add up to %lld releases, not %d", released, RELEASES );
+    if (!worker_alerts) FAIL( "no worker alert outcomes" );
     if (server_a < REQ_A) FAIL( "A's counters lines add up to %lld server calls, not %d or more", server_a, REQ_A );
+}
+
+static unsigned int await_game( DWORD tid )
+{
+    char marker[80], header[64], expected[80], line[4096];
+    DWORD start = GetTickCount();
+    unsigned int epoch;
+    const char *p;
+    FILE *f;
+
+    snprintf( marker, sizeof(marker), "\ngame tid %04lx epoch ", tid );
+    snprintf( header, sizeof(header), "requests thread %04lx ", tid );
+    do
+    {
+        await_dumps( req_log );
+        load_heat();
+        if (!(p = strstr( heat_text, marker )) || !(epoch = atoi( p + strlen(marker) ))) continue;
+        snprintf( expected, sizeof(expected), "game tid %04lx epoch %u\n", tid, epoch );
+        if (!(f = fopen( req_log, "r" ))) FAIL( "can't open %s", req_log );
+        while (fgets( line, sizeof(line), f ))
+        {
+            if (strcmp( expected, line )) continue;
+            if (!fgets( line, sizeof(line), f ) || strncmp( line, header, strlen(header) ))
+                FAIL( "wrong first request block for %s", line );
+            fclose( f );
+            return epoch;
+        }
+        fclose( f );
+    } while (GetTickCount() - start < LIMIT_MS);
+    FAIL( "no matching game epoch for %04lx", tid );
+}
+
+static unsigned int first_epoch;
+
+static DWORD WINAPI highest( void *arg )
+{
+    DWORD tid = GetCurrentThreadId();
+    unsigned int epoch;
+    int i;
+
+    if (!SetThreadPriority( GetCurrentThread(), THREAD_PRIORITY_HIGHEST )) return 1;
+    for (i = 0; i < 1000; i++) if (!ReleaseSemaphore( arg, 2, NULL )) return 2;
+    epoch = await_game( tid );
+    if (epoch <= first_epoch) return 3;
+    if (site_pair( "game_lock_site", lock_enter, game_sleep_enter ) ||
+        site_pair( "game_wake_site", lock_leave, game_wake_leave )) FAIL( "sites survived handoff" );
+    successor = TRUE;
+    game_lock_batches = 0;
+    do
+    {
+        game_lock_batch( FALSE );
+        if (await_game( tid ) != epoch) FAIL( "lost the active producer" );
+        check_site_lines();
+        if (counter( tid, "prio" ) != 9 || GetThreadPriority( GetCurrentThread() ) != THREAD_PRIORITY_HIGHEST)
+            FAIL( "the producer lost HIGHEST" );
+        if (site_pair( "game_lock_site", lock_enter, sleep_enter_a ) &&
+            site_pair( "game_wake_site", lock_leave, hold_leave )) return 0;
+    } while (game_lock_batches < BATCHES);
+    return 4;
 }
 
 int main(void)
@@ -1134,6 +1200,22 @@ int main(void)
     if (!(sem = CreateSemaphoreW( NULL, 0, 0x7fffffff, NULL ))) FAIL( "CreateSemaphore: error %lu", GetLastError() );
     for (i = 0; i < RELEASES; i++)
         if (!ReleaseSemaphore( sem, 1, NULL )) FAIL( "ReleaseSemaphore: error %lu", GetLastError() );
+    if (env_is( "WINE_HEAT_COUNT", "1,prio" ) && env_is( "WINE_HEAT_EXE", "timers.exe" ))
+    {
+        for (start = GetTickCount(); !find_log( "heat-requests-*.log", NULL, req_log, sizeof(req_log) ); Sleep( 20 ))
+            if (GetTickCount() - start > LIMIT_MS) FAIL( "no request log" );
+        if (!SetThreadPriority( GetCurrentThread(), THREAD_PRIORITY_NORMAL )) FAIL( "main priority" );
+        do
+        {
+            game_lock_batch( FALSE );
+            first_epoch = await_game( GetCurrentThreadId() );
+        } while (!game_lock_seen() && game_lock_batches < BATCHES);
+        if (!game_lock_seen() || counter( GetCurrentThreadId(), "prio" ) != 5) FAIL( "initial game sites or priority" );
+        join( thread( highest, sem, NULL ), "HIGHEST producer" );
+        CloseHandle( sem );
+        printf( "gw2 test timers: passed\n" );
+        return 0;
+    }
     CloseHandle( sem );
 
     if (counting)

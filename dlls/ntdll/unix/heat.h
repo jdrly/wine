@@ -146,10 +146,12 @@ extern void heat_time( enum heat_counter c, enum heat_timer t, unsigned long lon
 extern void heat_yield_done( unsigned long long start );
 /* jdrly/gw2-on-mac#99 */
 extern void heat_lock_slept( unsigned long long start );
-extern void heat_alert_woke( BOOL found, unsigned long long start );  /* jdrly/gw2-on-mac#365 */
+extern void heat_alert_woke( int error, unsigned long long start );  /* jdrly/gw2-on-mac#365 */
 extern void heat_lock_called(void);
 extern void heat_wait_slept( unsigned long long start );
 extern void heat_wake_done( BOOL event, BOOL found, unsigned long long start );
+extern void heat_sem_release( unsigned int slot, ULONG count, ULONG prior, int multi, unsigned int refs );
+extern void heat_sem_woke( unsigned int slot, BOOL first, BOOL one, int remaining, int ret, unsigned long long start );
 extern void heat_add_time( enum heat_timer t, unsigned long long start );
 extern void heat_wait_counted( const LARGE_INTEGER *timeout );
 extern void heat_named( const char *name );

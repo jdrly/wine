@@ -57,6 +57,26 @@ extern unsigned int heat_mode HEAT_HIDDEN;
  */
 #define HEAT_ROWS 4096
 
+#define HEAT_PRODUCER_FIELDS(X) \
+    X(n_one) X(n_many) X(credits) X(prior_zero) X(prior_positive) \
+    X(multi_zero) X(multi_one) X(multi_many) X(ref_one) X(ref_two) X(ref_other) \
+    X(first) X(later) X(first_ns) X(later_ns) X(would_skip_zero) \
+    X(wake_one) X(wake_all) X(wake_none) X(wake_error) X(alert_woke) X(alert_empty) X(alert_error)
+
+#define HEAT_FIELD(name) HP_##name,
+enum heat_producer_field
+{
+    HEAT_PRODUCER_FIELDS(HEAT_FIELD)
+    HP_release_gap, HP_wake_gap = HP_release_gap + 8, HP_NB = HP_wake_gap + 8
+};
+#undef HEAT_FIELD
+
+struct heat_gap
+{
+    unsigned int slot;
+    unsigned long long time;
+};
+
 struct heat_row
 {
     unsigned int       tid;
@@ -76,6 +96,9 @@ struct heat_row
     int                prio;
     int                prio_ok;
     int                prio_err;
+    unsigned long long sampled_releases;
+    unsigned long long producer[HP_NB];
+    struct heat_gap    gaps[2][32];
 };
 
 #define HEAT_NAME(id, name) #name,
@@ -147,6 +170,7 @@ struct heat_req_row
     unsigned int       msg[HEAT_MSGS];
     unsigned long long msg_n[HEAT_MSGS];
     /* heat_reqs_prev only */
+    unsigned long long producer[HP_NB];
     double             printed;             /* the end of the thread's last block */
     unsigned long long hc[HC_NB], ht[HT_NB];  /* its heat_row at its last block (jdrly/gw2-on-mac#99) */
     unsigned long long server;              /* its HT_SERVER at the last dump */

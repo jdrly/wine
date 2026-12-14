@@ -856,28 +856,42 @@ static inline BOOL signal_all( void *shm, unsigned int shm_idx, ULONG release )
 {
     mach_msg_header_t send_header;
     struct event *event_obj = (struct event *)shm;
-    unsigned long long start;  /* jdrly/gw2-on-mac#99: each wake call timed while counting */
-    int ret;
+    unsigned long long start = 0;  /* jdrly/gw2-on-mac#99: each wake call timed while counting */
+    int ret, remaining = 0;
 
     if (release && heat_skip_wake( shm_idx, &((struct semaphore *)shm)->refcount ))
         ret = -ENOENT;
     else if (release && (heat_mode & HEAT_WAKE_ONE))
     {
-        /* at most one thread for each count released, until a call finds no waiter */
+        ULONG left = release;
+
+        /* jdrly/gw2-on-mac#484: I sample the credits just before each wake, including later ones. */
         do
         {
-            start = heat_start();
+            if (heat_mode & HEAT_COUNT)
+            {
+                start = heat_now();
+                remaining = __atomic_load_n( &((struct semaphore *)shm)->count, __ATOMIC_SEQ_CST );
+            }
             ret = __ulock_wake( UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, shm, 0 );
-            if (start) heat_time( ret == -ENOENT ? HC_WAKE_NONE : HC_WAKE_ONE, HT_WAKE, start );
-        } while (--release && ret != -ENOENT);
+            if (start) heat_sem_woke( shm_idx, left == release, TRUE, remaining, ret, start );
+        } while (--left && ret != -ENOENT);
     }
     else
     {
-        start = heat_start();
+        if (heat_mode & HEAT_COUNT)
+        {
+            start = heat_now();
+            if (release) remaining = __atomic_load_n( &((struct semaphore *)shm)->count, __ATOMIC_SEQ_CST );
+        }
         ret = __ulock_wake( (is_event( shm ) ? UL_COMPARE_AND_WAIT64_SHARED : UL_COMPARE_AND_WAIT_SHARED) |
                             ULF_WAKE_ALL | ULF_NO_ERRNO, shm, 0 );
         /* events apart from wake_none, which counts semaphores and mutexes */
-        if (start) heat_wake_done( is_event( shm ), ret != -ENOENT, start );
+        if (start)
+        {
+            if (release) heat_sem_woke( shm_idx, TRUE, FALSE, remaining, ret, start );
+            else heat_wake_done( is_event( shm ), ret != -ENOENT, start );
+        }
     }
 
     if (!__atomic_load_n( &event_obj->multiple_waiters, __ATOMIC_SEQ_CST ))
@@ -906,7 +920,9 @@ NTSTATUS msync_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
 
     if (prev_count) *prev_count = current;
 
-    heat_count( HC_RELEASE );
+    if (heat_mode & HEAT_COUNT)  /* jdrly/gw2-on-mac#484 */
+        heat_sem_release( obj, count, current, __atomic_load_n( &semaphore->multiple_waiters, __ATOMIC_RELAXED ),
+                          __atomic_load_n( &semaphore->refcount, __ATOMIC_RELAXED ) );
     signal_all( (void *)semaphore, obj, count );
     return STATUS_SUCCESS;
 }
