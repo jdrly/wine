@@ -32,6 +32,27 @@
   starting it. A late exit handler could otherwise erase the new thread's alert.
   In matrix block 4 I compare `alert_wake_none` for 1,024 early alerts with and
   without the switch, and run the alert races both with and without a lock spin.
+- In `spins` (#519) I read `WINE_HEAT_SEM_ONE_SPIN` once for the game. I accept 1 to
+  100 µs in decimal. Anything else leaves it off and keeps `WINE_HEAT_SPIN` intact.
+  When on, it replaces only the semaphore spin. I arm it after two successful single,
+  non-alertable, infinite waits on the same slot within 250 µs, if the thread comes
+  back within 100 µs. I exclude wait-all, shared slots and registered multiple waits.
+  I check the clock every 16 polls. I use 1,024 fixed buckets. Collisions can only deny a spin. I leave a bucket idle
+  for three times the claim duration (25% duty limit), at least 1 ms after a miss.
+  I drop the claim on a lost CAS, timeout of the spin budget, success or thread abort.
+  If an abort resumes the interrupted Unix call I let the claimant finish there.
+  The claimant takes no credit until the usual CAS wins. If it sleeps, it joins
+  `WAKE=skip`'s sleeper count with the usual barrier and kernel comparison.
+  With `WAKE=one` I sample the claimant before posting one credit. I omit the wake
+  only if the slot still looks local, has no registered multiple waiters and the
+  count after posting is zero. Another post has its own wake and a wait-all rollback
+  still wakes everyone. The producer never waits.
+  With `COUNT=1` I compare `sem1_claim`, `sem1_hit` (the CAS won), `sem1_miss`,
+  elapsed `sem1_ms` including preemption, and `sem1_skip_wake` (confirmed zero)
+  against #484's wake counts and worker CPU time. Counting gives a claimant more
+  time to win before the producer checks for zero. I compare counted runs together.
+  In matrix block 4 I check cancellation and duty, report wakes separately for one
+  and four workers and require fewer wakes across the two bursts together.
 
 ## Historical topic decisions on Mach9 0.4.0
 
@@ -425,6 +446,7 @@ dlls/ntdll/unix/heatwake.c job-wakes
 dlls/ntdll/unix/heatpool.c event-pool
 dlls/ntdll/unix/heatspin.c spins
 dlls/ntdll/unix/heatalert.h spins
+dlls/ntdll/unix/heatsem.h spins
 dlls/ntdll/unix/heatprof.[ch] sampler
 dlls/ntdll/unix/heatfex.h sampler
 dlls/ntdll/unix/heatreq.[ch] counters

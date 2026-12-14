@@ -39,9 +39,14 @@ enum heat_mode_bit
     HEAT_BIT_COUNT_PRIO,   /* 0x1000 WINE_HEAT_COUNT=1,prio, jdrly/gw2-on-mac#453 */
     HEAT_BIT_APFLG,        /* 0x2000 WINE_HEAT_APFLG=1, jdrly/gw2-on-mac#463 */
     HEAT_BIT_ALERT_PARK,
+    HEAT_BIT_SEM_ONE_SPIN,
     HEAT_BITS
 };
 C_ASSERT( HEAT_BITS <= 32 );  /* heat_mode is an unsigned int */
+
+#define HEAT_SEM_ONE_SPIN (1u << HEAT_BIT_SEM_ONE_SPIN)
+extern unsigned int heat_sem_one_ns;
+extern unsigned int heat_sem_one_parse( const char *value );
 
 #define HEAT_ALERT_PARK  (1u << HEAT_BIT_ALERT_PARK)
 extern void heat_alert_reset( DWORD tid );
@@ -123,14 +128,15 @@ extern void heat_alert_reset( DWORD tid );
     C(ALERT_WAKE_NONE, alert_wake_none) /* alert wake calls that returned ENOENT: no thread waited */ \
     C(LOCK_SLEEP_GUEST, lock_sleep_guest) /* LOCK_WAIT calls that slept, with HT_LOCK_GUEST, and by their first sleep's length: */ \
     C(LOCK_GUEST_5US, lock_guest_5us) C(LOCK_GUEST_20US, lock_guest_20us) C(LOCK_GUEST_100US, lock_guest_100us) \
-    C(LOCK_GUEST_1MS, lock_guest_1ms) C(LOCK_GUEST_LONG, lock_guest_long)
+    C(LOCK_GUEST_1MS, lock_guest_1ms) C(LOCK_GUEST_LONG, lock_guest_long) \
+    C(SEM1_CLAIM, sem1_claim) C(SEM1_HIT, sem1_hit) C(SEM1_MISS, sem1_miss) C(SEM1_SKIP_WAKE, sem1_skip_wake)
 
 #define HEAT_TIMERS(C) \
     C(SERVER, server_ms) C(YIELD, yield_ms) \
     C(SPIN, spin_ms) /* jdrly/gw2-on-mac#45 */ \
     C(LOCK, lock_ms) C(WAIT, wait_ms) C(WAKE, wake_ms) C(ALERT, alert_ms) /* jdrly/gw2-on-mac#99 */ \
     /* jdrly/gw2-on-mac#365: the guest's lock sleeps, and the thread's CPU time, which the dumper reads */ \
-    C(LOCK_GUEST, lock_guest_ms) C(CPU_USER, cpu_user_ms) C(CPU_SYS, cpu_sys_ms)
+    C(LOCK_GUEST, lock_guest_ms) C(CPU_USER, cpu_user_ms) C(CPU_SYS, cpu_sys_ms) C(SEM1, sem1_ms)
 
 #define HEAT_COUNTER_ID(id, name) HC_##id,
 enum heat_counter { HEAT_COUNTERS(HEAT_COUNTER_ID) HC_NB };

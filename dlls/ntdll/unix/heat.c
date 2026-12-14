@@ -1359,7 +1359,7 @@ static void heat_dump( const char *game_line, unsigned int epoch )
         for (j = 0; j < HC_NB; j++) total_c[j] += __atomic_load_n( &heat_rows[i].c[j], __ATOMIC_RELAXED );
         for (j = 0; j < HT_NB; j++) total_t[j] += __atomic_load_n( &heat_rows[i].t[j], __ATOMIC_RELAXED );
     }
-    len = snprintf( buf, sizeof(buf), "heat pid %d exe %s mode%s%s%s%s%s%s%s%s seconds %.1f threads %u%s\n%s",
+    len = snprintf( buf, sizeof(buf), "heat pid %d exe %s mode%s%s%s%s%s%s%s%s%s seconds %.1f threads %u%s\n%s",
                     getpid(), heat_exe,
                     heat_mode & HEAT_COUNT_PRIO ? " count,prio" : heat_mode & HEAT_COUNT ? " count" : "",
                     heat_mode & HEAT_WAKE_ONE ? " one" : "", heat_mode & HEAT_WAKE_SKIP ? " skip" : "",
@@ -1368,6 +1368,7 @@ static void heat_dump( const char *game_line, unsigned int epoch )
                     heat_mode & HEAT_GAME_PRIO ? " game_prio" : "",
                     heat_mode & HEAT_APFLG ? " apflg" : "",
                     heat_mode & HEAT_ALERT_PARK ? " alert_park" : "",
+                    heat_mode & HEAT_SEM_ONE_SPIN ? " sem_one_spin" : "",
                     (heat_now() - heat_started) / 1e9, n, game_prio, heat_spin_line );
     /* jdrly/gw2-on-mac#43: FEX's counters of the game thread, when FEX keeps them */
     if (heat_mode & HEAT_PROF) len += heat_prof_fex_stats( buf + len, sizeof(buf) - len );
@@ -1631,6 +1632,8 @@ void heat_init(void)
     else if (evpool && !strcmp( evpool, "1,mask" )) mode |= HEAT_EVPOOL | HEAT_EVPOOL_MASK;
     /* jdrly/gw2-on-mac#45 */
     if ((p = getenv( "WINE_HEAT_SPIN" ))) mode |= heat_spin_parse( p );
+    if ((p = getenv( "WINE_HEAT_SEM_ONE_SPIN" )) && (heat_sem_one_ns = heat_sem_one_parse( p )))
+        mode = (mode & ~HEAT_SPIN_SEM) | HEAT_SEM_ONE_SPIN;
     if ((p = getenv( "WINE_HEAT_SPIN_PAUSE" )) && *p)
     {
         char *end;
@@ -1662,7 +1665,7 @@ void heat_init(void)
         mode &= ~(HEAT_COUNT | HEAT_COUNT_PRIO);
     if ((mode & HEAT_EVPOOL) && !(heat_pools = heat_map( 2 * sizeof(*heat_pools) )))
         mode &= ~(HEAT_EVPOOL | HEAT_EVPOOL_MASK);
-    if (mode & HEAT_EVPOOL) mach_timebase_info( &heat_timebase );  /* heat_now() */
+    if (mode & (HEAT_EVPOOL | HEAT_SEM_ONE_SPIN)) mach_timebase_info( &heat_timebase );  /* heat_now() */
     /* jdrly/gw2-on-mac#45 */
     if ((mode & HEAT_SPIN_EVENT) && !(heat_spinners = heat_map( HEAT_SLOTS * sizeof(*heat_spinners) )))
         mode &= ~HEAT_SPIN_EVENT;
