@@ -16,8 +16,10 @@
 # build: one Wine tree configured as Mach9 configures its own (.github/gw2/wine.zsh), in the
 #   engine's paths, with Xcode $XCODE_VERSION, macOS $MACOSX_DEPLOYMENT_TARGET, llvm-mingw
 #   $LLVM_MINGW_VERSION and Homebrew's FreeType headers, compiled through ccache (#501: a pull
-#   request reads the newest cache of its toolchain; a push starts from an empty cache so what
-#   Publish uploads is compiled fresh in its own run, and saves it under its commit). Each build makes dlls/ntdll/ntdll.so and
+#   request reads the newest cache of its toolchain for the base build; a push starts from an empty
+#   cache so what Publish uploads is compiled fresh in its own run, and saves it under its commit;
+#   broken, fork and head builds pass CCACHE_RECACHE=1 so every compared object is compiled again
+#   with the same CCACHE_BASEDIR relative source paths as Mach9's engine). Each build makes dlls/ntdll/ntdll.so and
 #   dlls/winemac.drv/winemac.so, and the dlls/win32u/win32u.so winemac.so links against, which
 #   nothing compares or ships since jdrly/gw2-on-mac#374, and the ARM64X
 #   dlls/mmdevapi/aarch64-windows/mmdevapi.dll, my one PE file (jdrly/gw2-on-mac#387). compare.py
@@ -438,7 +440,8 @@ jobs:
             xcrun -sdk macosx --show-sdk-version
             /usr/bin/clang --version | sed -n 1p
             echo "floor $MACOSX_DEPLOYMENT_TARGET"
-            echo "llvm-mingw $LLVM_MINGW_VERSION $("$MINGW_DIR/bin/clang" --version | sed -n 1p)"
+            echo "llvm-mingw $LLVM_MINGW_VERSION"
+            "$MINGW_DIR/bin/clang" --version | sed -n 1p
             echo "base $BASE_COMMIT"
           } >"$inputs"
           cat "$inputs"
@@ -547,7 +550,7 @@ jobs:
           sed -i '' '/^NTSTATUS WINAPI NtYieldExecution/,/^}/s/^    sched_yield();$/    sched_yield(); sched_yield();/' "$SRC/$f"
           # with "|| exit": macOS's bash 3.2 doesn't stop at a failed [[ ]] under -e
           [[ $(git -C "$SRC" diff --numstat) == $'1\t1\t'"$f" ]] || { echo "::error::the line to change isn't in $f"; exit 1; }
-          WINE_NO_CCACHE=1 "$GW2/wine.zsh" build
+          CCACHE_RECACHE=1 "$GW2/wine.zsh" build
           status=0
           python3 -I "$GW2/compare.py" baseline ntdll.so "$BUILD/dlls/ntdll/ntdll.so" "$REFERENCE" strict \
             >"$RUNNER_TEMP/broken.md" || status=$?
@@ -566,7 +569,7 @@ jobs:
           f=dlls/winemac.drv/cocoa_window.m
           sed -i '' '/^    - (void) setColorImage:(CGImageRef)image$/,/^    }$/s/^        colorImage = CGImageRetain(image);$/        colorImage = CGImageRetain(CGImageRetain(image));/' "$SRC/$f"
           [[ $(git -C "$SRC" diff --numstat) == $'1\t1\t'"$f" ]] || { echo "::error::the line to change isn't in $f"; exit 1; }
-          WINE_NO_CCACHE=1 "$GW2/wine.zsh" build
+          CCACHE_RECACHE=1 "$GW2/wine.zsh" build
           status=0
           python3 -I "$GW2/compare.py" baseline winemac.so "$BUILD/dlls/winemac.drv/winemac.so" "$REFERENCE" strict \
             >"$RUNNER_TEMP/broken-winemac.md" || status=$?
@@ -588,7 +591,7 @@ jobs:
           fork=$(git -C "$SRC" merge-base "$COMMIT" "$PR_BASE")
           "$GW2/wine.zsh" checkout "$fork"
           rm -f "$BUILD"/dlls/ntdll/unix/*.o "$BUILD"/dlls/winemac.drv/*.o
-          "$GW2/wine.zsh" build
+          CCACHE_RECACHE=1 "$GW2/wine.zsh" build
           mkdir -p "$RUNNER_TEMP/fork-objects/ntdll" "$RUNNER_TEMP/fork-objects/winemac"
           cp -p "$BUILD"/dlls/ntdll/unix/*.o "$RUNNER_TEMP/fork-objects/ntdll/"
           cp -p "$BUILD"/dlls/winemac.drv/*.o "$RUNNER_TEMP/fork-objects/winemac/"
@@ -601,7 +604,7 @@ jobs:
           # every object compiled again, so none compared is one the base build left behind
           date +%s >"$RUNNER_TEMP/checkout-time"
           rm -f "$BUILD"/dlls/ntdll/unix/*.o "$BUILD"/dlls/winemac.drv/*.o "$BUILD"/dlls/mmdevapi/{aarch64,arm64ec}-windows/*.{o,res}
-          "$GW2/wine.zsh" build | tee "$RUNNER_TEMP/head-build.log"
+          CCACHE_RECACHE=1 "$GW2/wine.zsh" build | tee "$RUNNER_TEMP/head-build.log"
           (cd "$BUILD" && find include -type f -print0 | sort -z | xargs -0 shasum -a 256) >"$RUNNER_TEMP/head-headers.txt"
           diff "$RUNNER_TEMP/base-headers.txt" "$RUNNER_TEMP/head-headers.txt" ||
             { echo "::error::config.h or a generated header isn't the base build's"; exit 1; }

@@ -9,7 +9,11 @@
 #   wine.zsh configure           configure a tree in $BUILD for $SRC
 #   wine.zsh build               build ntdll.so, winemac.so, win32u.so and mmdevapi.dll in $BUILD
 #                                and check ntdll.so's version string. Uses ccache via PATH wrapper
-#                                symlinks when ccache is on PATH unless WINE_NO_CCACHE=1
+#                                symlinks when ccache is on PATH unless WINE_NO_CCACHE=1.
+#                                CCACHE_BASEDIR rewrites source paths relative to $BUILD
+#                                (../../src/..., matching Mach9's ccache build), so a
+#                                WINE_NO_CCACHE=1 build keeps absolute paths and differs in DWARF
+#                                N_SO directories (and __FILE__ strings)
 #
 # $MINGW_DIR is llvm-mingw. $SRC is a clone of this repository with its whole history, as the workflow checks it out. $SRC
 # and $BUILD are the engine's own paths (its debug map names them), since the paths reach the
@@ -98,6 +102,8 @@ setup_ccache() {
   export CCACHE_DIR="${CCACHE_DIR:-${GW2_ON_MAC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gw2-on-mac}/ccache}"
   export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-10G}"
   export CCACHE_BASEDIR="${CCACHE_BASEDIR:-${SRC:a}}"
+  # Share hits across fresh local worktrees (DWARF DW_AT_comp_dir may then name the first
+  # checkout's build directory locally; CI paths are fixed; override with CCACHE_NOHASHDIR=false).
   export CCACHE_NOHASHDIR="${CCACHE_NOHASHDIR:-true}"
   if [[ -z ${CCACHE_COMPILERCHECK:-} ]]; then
     # ccache's default mtime check sees Apple's /usr/bin/clang shim and llvm-mingw's wrapper
@@ -123,16 +129,17 @@ setup_ccache() {
 
 build() {
   local file=$BUILD/dlls/ntdll/ntdll.so commit=$(git -C "$SRC" rev-parse HEAD) version found hash
-  local ccache_links=""
+  local ccache_links="" rc=0
   {
     setup_ccache
     make -C "$BUILD" -j"$(sysctl -n hw.ncpu)" dlls/ntdll/ntdll.so dlls/winemac.drv/winemac.so dlls/win32u/win32u.so \
-      dlls/mmdevapi/aarch64-windows/mmdevapi.dll
+      dlls/mmdevapi/aarch64-windows/mmdevapi.dll || rc=$?
   } always {
     if [[ -n $ccache_links ]]; then
       rm -rf "$ccache_links"
     fi
   }
+  (( rc == 0 )) || return $rc
   # wine_build, from git describe (configure.ac's rule for dlls/ntdll/unix/version.c). It follows
   # a 16-byte table without a NUL, so strings prints the two as one.
   version=$(sed -n 's/^Wine version //p' "$SRC/VERSION")
