@@ -38,9 +38,13 @@ enum heat_mode_bit
     HEAT_BIT_GAME_PRIO,    /* 0x800  WINE_HEAT_GAME_PRIO=1, jdrly/gw2-on-mac#453 */
     HEAT_BIT_COUNT_PRIO,   /* 0x1000 WINE_HEAT_COUNT=1,prio, jdrly/gw2-on-mac#453 */
     HEAT_BIT_APFLG,        /* 0x2000 WINE_HEAT_APFLG=1, jdrly/gw2-on-mac#463 */
+    HEAT_BIT_ALERT_PARK,
     HEAT_BITS
 };
 C_ASSERT( HEAT_BITS <= 32 );  /* heat_mode is an unsigned int */
+
+#define HEAT_ALERT_PARK  (1u << HEAT_BIT_ALERT_PARK)
+extern void heat_alert_reset( DWORD tid );
 
 #define HEAT_COUNT       (1u << HEAT_BIT_COUNT)
 #define HEAT_WAKE_ONE    (1u << HEAT_BIT_WAKE_ONE)

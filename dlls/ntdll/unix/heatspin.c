@@ -45,13 +45,14 @@
  *
  * The lock's protocol. A thread's alert word (sync.c) holds the sources of its pending alerts as
  * bits 1 and 2. NtAlertThreadByThreadId ORs its bit in and makes the wake call only when the word
- * was 0. A spinner sets a third bit, HEAT_ALERT_SPIN, by compare-and-swap from 0, spins while the
- * word is exactly that bit, and then exchanges the word with 0: alert bits in what it took are the
+ * was 0 (with WINE_HEAT_ALERT_PARK I require PARKING instead, #517).
+ * A spinner sets HEAT_ALERT_SPIN by compare-and-swap from 0, spins while the word is exactly
+ * that bit, and then exchanges the word with 0: alert bits in what it took are the
  * alerts that came, and NtWaitForAlertByThreadId returns STATUS_ALERTED; without any it sleeps as
  * before, on a word that is 0 again. An alerter that found the bit made no wake call, and its bit
- * is in the word until the spinner's exchange takes it. One that comes after the exchange finds 0
- * and wakes the sleeper as before. Every access to the word is an atomic read-modify-write on that
- * one word (the spin's plain loads only decide when to stop), so the order of the two sides'
+ * is in the word until the spinner's exchange takes it. After the exchange I can take an alert
+ * before sleeping even when I skip the wake. Every access to the word is an atomic read-modify-write
+ * on that one word (the spin's plain loads only decide when to stop), so the order of the two sides'
  * accesses is the word's own order, and no other memory is part of the protocol: arm64's weaker
  * ordering has nothing to reorder here. The exchange is seq_cst, an acquire of what the alerter
  * wrote before its OR, as the sleeper's exchange is.
@@ -59,8 +60,8 @@
  * Taking the alerts at sync.c's sleeper defers the program's alert when the wait is inside the
  * emulator; the spin never runs there, so that rule has nothing to do. A wait inside the emulator
  * on this thread's word can only start in a signal handler that interrupts the spin. It finds the
- * bit, takes it with whatever alerts are in the word and returns, as after any spurious wakeup;
- * the spin then sees the word changed, takes what is left, and sleeps if that is no alert. With
+ * bit and takes it. With ALERT_PARK I wait for a source, otherwise the bit alone ends the wait.
+ * The spin then sees the word changed, takes what is left, and sleeps if that is no alert. With
  * WINE_HEAT_SPIN unset nothing here runs and the bit is never written.
  *
  * A pulse during an event spin. msync takes back an auto-reset event's pulse when its wake call

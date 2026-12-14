@@ -21,6 +21,17 @@
   I run `startup.exe` once in matrix block 2 against Mach9 0.7.0's wineserver.
 - In `counters` (#483, #484) I use one game thread and epoch for sites and requests.
   I count semaphore gaps, credits and wake outcomes and separate empty alert wakes.
+- In `spins` (#517) I read `WINE_HEAT_ALERT_PARK=1` once for the game, off by default.
+  After the spin I change an idle alert word to PARKING (8) and wait on that value.
+  An earlier source prevents the change. A later one changes the kernel comparison
+  and only the first calls wake. On timeout I clear just PARKING so a late alert stays
+  pending. On interruption I drain the sources and retry against the same deadline.
+  An inner FEX wait takes the outer marker too. I check for a deferred guest alert
+  after arming so an inner wait either leaves that alert or breaks the comparison.
+  I reclaim the word after exit or abort when I get the ID for a new thread, before
+  starting it. A late exit handler could otherwise erase the new thread's alert.
+  In matrix block 4 I compare `alert_wake_none` for 1,024 early alerts with and
+  without the switch, and run the alert races both with and without a lock spin.
 
 ## Historical topic decisions on Mach9 0.4.0
 
@@ -413,6 +424,7 @@ dlls/ntdll/Makefile.in heat-core
 dlls/ntdll/unix/heatwake.c job-wakes
 dlls/ntdll/unix/heatpool.c event-pool
 dlls/ntdll/unix/heatspin.c spins
+dlls/ntdll/unix/heatalert.h spins
 dlls/ntdll/unix/heatprof.[ch] sampler
 dlls/ntdll/unix/heatfex.h sampler
 dlls/ntdll/unix/heatreq.[ch] counters
