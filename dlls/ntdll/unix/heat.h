@@ -138,6 +138,7 @@ enum heat_timer { HEAT_TIMERS(HEAT_TIMER_ID) HT_NB };
  * branch. */
 extern unsigned int heat_mode;
 
+extern BOOL heat_hide_avx(void);
 extern void heat_init(void);
 extern void heat_add( enum heat_counter c );
 extern unsigned long long heat_now(void);
