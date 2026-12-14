@@ -348,7 +348,7 @@ other_fex=$work/fexid/${mine:t}
 named=$(python3 -I - "$other_fex/lib/wine/aarch64-windows" <<'EOF'
 import os, struct, sys
 d = os.path.realpath(sys.argv[1])
-old = bytes.fromhex("8607b03e5057dd524c4c44205044422e")  # heatprof.h's HEAT_FEX_PIN_GUID
+old = bytes.fromhex("f6e151f9457500394c4c44205044422e")  # heatprof.h's HEAT_FEX_PIN_GUID
 new = bytes([old[0] ^ 0xff]) + old[1:]
 done, out = set(), None
 for name in ("xtajit64.dll", "libarm64ecfex.dll"):
@@ -461,7 +461,7 @@ gameprio() {
 }
 
 # jdrly/gw2-on-mac#463: WINE_HEAT_APFLG=1 keeps NZCV bit 27 (Apple hardware AF) alongside bit 26
-# (PF) in saved ARM64 flags; unset, invalid or set for another exe keeps upstream 0xf620fc30.
+# (PF) in saved ARM64 flags; unset, invalid or set for another exe keeps Wine 12’s 0xf0200000 hardware mask.
 apflg() {
   local mode log
   local -a left

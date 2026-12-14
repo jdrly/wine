@@ -75,15 +75,6 @@ WINE_DEFAULT_DEBUG_CHANNEL(process);
 
 static ULONG execute_flags = MEM_EXECUTE_OPTION_DISABLE;
 
-/* When compatdb.so asks for it, no-execute is permanently on: the process
- * cannot turn it off, whatever its modules say. Otherwise Wine's behavior is
- * unchanged. */
-static ULONG get_execute_flags(void)
-{
-    if (get_compat_force_nx() == 1) return execute_flags | MEM_EXECUTE_OPTION_PERMANENT;
-    return execute_flags;
-}
-
 static UINT process_error_mode;
 ULONG process_cookie = 0xdeadbeef;
 
@@ -988,8 +979,13 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
     SERVER_END_REQ;
     if (self)
     {
+        if (!process_exiting && !handle)
+        {
+            process_exiting = TRUE;
+            return ret;
+        }
+        server_linger_at_exit();
         if (process_exiting) exit_process( exit_code );
-        else if (!handle) process_exiting = TRUE;
         else abort_process( exit_code );
     }
     return ret;
@@ -1488,7 +1484,7 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
                              MEM_EXECUTE_OPTION_DISABLE_THUNK_EMULATION |
                              MEM_EXECUTE_OPTION_PERMANENT;
         else
-            *(ULONG *)info = get_execute_flags();
+            *(ULONG *)info = execute_flags;
         break;
 
     case ProcessPriorityClass:
@@ -1790,11 +1786,6 @@ NTSTATUS WINAPI NtSetInformationProcess( HANDLE handle, PROCESSINFOCLASS class, 
     case ProcessExecuteFlags:
         if ((is_win64 && !is_wow64()) || size != sizeof(ULONG)) return STATUS_INVALID_PARAMETER;
         if (execute_flags & MEM_EXECUTE_OPTION_PERMANENT) return STATUS_ACCESS_DENIED;
-        if (get_execute_flags() & MEM_EXECUTE_OPTION_PERMANENT)
-        {
-            WARN( "no-exec stays on because compatdb.so keeps it permanently on\n" );
-            return STATUS_ACCESS_DENIED;
-        }
         else
         {
             BOOL enable;

@@ -1529,46 +1529,6 @@ static void wined3d_context_vk_destroy_graphics_pipeline(struct wine_rb_entry *e
     free(pipeline_vk);
 }
 
-/* Pipelines are looked up by the handles of their shader modules. Once a
- * module is destroyed its handle may be handed out again for a different
- * module, so the pipelines created from it have to go with it. */
-void wined3d_context_vk_remove_pipelines_for_module(struct wined3d_context_vk *context_vk, VkShaderModule vk_module)
-{
-    struct wined3d_graphics_pipeline_vk *pipeline_vk, **stale = NULL;
-    SIZE_T stale_size = 0, stale_count = 0, j;
-    unsigned int i;
-
-    /* Removing entries rebalances the tree, so collect them first. */
-    WINE_RB_FOR_EACH_ENTRY(pipeline_vk, &context_vk->graphics_pipelines, struct wined3d_graphics_pipeline_vk, entry)
-    {
-        for (i = 0; i < pipeline_vk->key.pipeline_desc.stageCount; ++i)
-        {
-            if (pipeline_vk->key.stages[i].module == vk_module)
-                break;
-        }
-        if (i == pipeline_vk->key.pipeline_desc.stageCount)
-            continue;
-        if (!wined3d_array_reserve((void **)&stale, &stale_size, stale_count + 1, sizeof(*stale)))
-        {
-            ERR("Failed to allocate memory.\n");
-            break;
-        }
-        stale[stale_count++] = pipeline_vk;
-    }
-
-    for (j = 0; j < stale_count; ++j)
-    {
-        pipeline_vk = stale[j];
-        wine_rb_remove(&context_vk->graphics_pipelines, &pipeline_vk->entry);
-        if (context_vk->graphics.vk_pipeline == pipeline_vk->vk_pipeline)
-            context_vk->graphics.vk_pipeline = VK_NULL_HANDLE;
-        wined3d_context_vk_destroy_vk_pipeline(context_vk, pipeline_vk->vk_pipeline,
-                context_vk->current_command_buffer.id);
-        free(pipeline_vk);
-    }
-    free(stale);
-}
-
 static void wined3d_context_vk_destroy_pipeline_layout(struct wine_rb_entry *entry, void *ctx)
 {
     struct wined3d_pipeline_layout_vk *layout = WINE_RB_ENTRY_VALUE(entry,
@@ -2445,7 +2405,7 @@ static void wined3d_context_vk_init_graphics_pipeline_key(struct wined3d_context
     if (vk_info->dynamic_state2)
     {
         dynamic_states[dynamic_state_count++] = VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY_EXT;
-        if (!(context_vk->c.d3d_info->wined3d_creation_flags & WINED3D_NO_PRIMITIVE_RESTART))
+        if (!(context_vk->c.d3d_info->wined3d_creation_flags & WINED3D_LEGACY))
             dynamic_states[dynamic_state_count++] = VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE_EXT;
     }
     if (vk_info->dynamic_patch_vertex_count)
@@ -2906,7 +2866,7 @@ static bool wined3d_context_vk_update_graphics_pipeline_key(struct wined3d_conte
         if (key->ia_desc.topology != vk_topology)
         {
             key->ia_desc.topology = vk_topology;
-            key->ia_desc.primitiveRestartEnable = !(d3d_info->wined3d_creation_flags & WINED3D_NO_PRIMITIVE_RESTART)
+            key->ia_desc.primitiveRestartEnable = !(d3d_info->wined3d_creation_flags & WINED3D_LEGACY)
                     && !wined3d_primitive_type_is_list(state->primitive_type);
 
             update = true;
@@ -3011,7 +2971,8 @@ static bool wined3d_context_vk_update_graphics_pipeline_key(struct wined3d_conte
 }
 
 static bool wined3d_context_vk_begin_render_pass(struct wined3d_context_vk *context_vk,
-        const struct wined3d_state *state, const struct wined3d_vk_info *vk_info)
+        const struct wined3d_state *state, struct wined3d_rendertarget_view *dsv,
+        const struct wined3d_vk_info *vk_info)
 {
     struct wined3d_device_vk *device_vk = wined3d_device_vk(context_vk->c.device);
     VkClearValue clear_values[WINED3D_MAX_RENDER_TARGETS + 1];
@@ -3110,7 +3071,7 @@ static bool wined3d_context_vk_begin_render_pass(struct wined3d_context_vk *cont
         ++attachment_count;
     }
 
-    if ((view = state->fb.depth_stencil))
+    if ((view = dsv))
     {
         rtv_vk = wined3d_rendertarget_view_vk(view);
 
@@ -3159,7 +3120,7 @@ static bool wined3d_context_vk_begin_render_pass(struct wined3d_context_vk *cont
     }
 
     if (!(context_vk->vk_render_pass = wined3d_context_vk_get_render_pass(context_vk, &state->fb,
-            ARRAY_SIZE(state->fb.render_targets), !!state->fb.depth_stencil, 0)))
+            ARRAY_SIZE(state->fb.render_targets), !!dsv, 0)))
     {
         ERR("Failed to get render pass.\n");
         return false;
@@ -3543,16 +3504,7 @@ static bool wined3d_shader_descriptor_writes_vk_add_srv_write(struct wined3d_sha
     }
     else
     {
-        struct wined3d_texture_vk *texture_vk = wined3d_texture_vk(texture_from_resource(resource));
-
-        if (view_vk->u.vk_image_info.imageView)
-        {
-            image_info = &view_vk->u.vk_image_info;
-            if (image_info->imageLayout != texture_vk->layout)
-                wined3d_shader_resource_view_vk_update_layout(srv_vk, texture_vk->layout);
-        }
-        else
-            image_info = wined3d_texture_vk_get_default_image_info(texture_vk, context_vk);
+        image_info = wined3d_shader_resource_view_vk_get_image_info(srv_vk, context_vk);
         buffer_view = NULL;
         type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     }
@@ -3821,6 +3773,42 @@ fail:
     free(layout->key.bindings);
     free(layout);
     return NULL;
+}
+
+static bool wined3d_graphics_pipeline_vk_uses_module(const struct wined3d_graphics_pipeline_vk *pipeline_vk,
+        VkShaderModule vk_module)
+{
+    unsigned int i;
+
+    for (i = 0; i < pipeline_vk->key.pipeline_desc.stageCount; ++i)
+    {
+        if (pipeline_vk->key.stages[i].module == vk_module)
+            return true;
+    }
+
+    return false;
+}
+
+void wined3d_context_vk_remove_graphics_pipelines(struct wined3d_context_vk *context_vk, VkShaderModule vk_module)
+{
+    struct wined3d_graphics_pipeline_vk *pipeline_vk;
+    struct wine_rb_entry *entry, *next;
+
+    for (entry = rb_head(context_vk->graphics_pipelines.root); entry; entry = next)
+    {
+        next = rb_next(entry);
+        pipeline_vk = WINE_RB_ENTRY_VALUE(entry, struct wined3d_graphics_pipeline_vk, entry);
+
+        if (!wined3d_graphics_pipeline_vk_uses_module(pipeline_vk, vk_module))
+            continue;
+
+        if (context_vk->graphics.vk_pipeline == pipeline_vk->vk_pipeline)
+            context_vk->graphics.vk_pipeline = VK_NULL_HANDLE;
+        wine_rb_remove(&context_vk->graphics_pipelines, entry);
+        wined3d_context_vk_destroy_vk_pipeline(context_vk, pipeline_vk->vk_pipeline,
+                context_vk->current_command_buffer.id);
+        free(pipeline_vk);
+    }
 }
 
 static VkPipeline wined3d_context_vk_get_graphics_pipeline(struct wined3d_context_vk *context_vk)
@@ -4099,6 +4087,21 @@ VkCommandBuffer wined3d_context_vk_apply_draw_state(struct wined3d_context_vk *c
 
     if ((dsv = state->fb.depth_stencil))
     {
+        sample_count = max(1, wined3d_resource_get_sample_count(dsv->resource));
+        if (!context_vk->sample_count)
+        {
+            context_vk->sample_count = sample_count;
+        }
+        else if (context_vk->sample_count != sample_count)
+        {
+            WARN("Colour buffers have %u samples, depth stencil has %u samples, disabling ds buffer.\n",
+                    context_vk->sample_count, sample_count);
+            dsv = NULL;
+        }
+    }
+
+    if (dsv)
+    {
         if (wined3d_state_uses_depth_buffer(state))
             wined3d_context_vk_prepare_used_rtv(context_vk, dsv);
         else
@@ -4106,12 +4109,6 @@ VkCommandBuffer wined3d_context_vk_apply_draw_state(struct wined3d_context_vk *c
 
         if (!state->depth_stencil_state || state->depth_stencil_state->writes_ds)
             invalidate_ds = true;
-
-        sample_count = max(1, wined3d_resource_get_sample_count(dsv->resource));
-        if (!context_vk->sample_count)
-            context_vk->sample_count = sample_count;
-        else if (context_vk->sample_count != sample_count)
-            FIXME("Inconsistent sample counts (%u != %u).\n", context_vk->sample_count, sample_count);
     }
 
     if (!context_vk->sample_count)
@@ -4139,7 +4136,7 @@ VkCommandBuffer wined3d_context_vk_apply_draw_state(struct wined3d_context_vk *c
     if (wined3d_context_is_graphics_state_dirty(&context_vk->c, STATE_FRAMEBUFFER))
         wined3d_context_vk_end_current_render_pass(context_vk);
 
-    if (!wined3d_context_vk_begin_render_pass(context_vk, state, vk_info))
+    if (!wined3d_context_vk_begin_render_pass(context_vk, state, dsv, vk_info))
     {
         ERR("Failed to begin render pass.\n");
         return VK_NULL_HANDLE;
@@ -4319,7 +4316,7 @@ VkCommandBuffer wined3d_context_vk_apply_draw_state(struct wined3d_context_vk *c
     if (vk_info->dynamic_state2 && context_vk->c.update_primitive_type)
     {
         VK_CALL(vkCmdSetPrimitiveTopologyEXT(vk_command_buffer, vk_topology_from_wined3d(state->primitive_type)));
-        if (!(d3d_info->wined3d_creation_flags & WINED3D_NO_PRIMITIVE_RESTART))
+        if (!(d3d_info->wined3d_creation_flags & WINED3D_LEGACY))
             VK_CALL(vkCmdSetPrimitiveRestartEnableEXT(vk_command_buffer,
                     !wined3d_primitive_type_is_list(state->primitive_type)));
         context_vk->c.update_primitive_type = 0;

@@ -69,9 +69,6 @@
 #   ntdll.so, and with mine in each WINE_HEAT_WAKE mode, with no WINE_HEAT_* variable and with
 #   them set for another program. My win32u.so's tests and those of WINE_MACDRV_VIEW, _CLIP,
 #   _CALL and _DRAIN went with them (jdrly/gw2-on-mac#374, docs/gw2/adr/0024).
-#   restore.exe minimizes its window and has tests/gw2/native/reopen bring it back with the reopen
-#   Apple event, as a click on the Dock icon does, under the engine with my winemac.so and under
-#   the engine's own, and checks which WM_NCACTIVATE each sends (jdrly/gw2-on-mac#160).
 #   tests/gw2/native/nativefs.zsh tests the native fullscreen decision, dlls/winemac.drv/nativefs.h,
 #   natively, with three broken stubs that have to fail it, and fullscreen.exe under the engine with
 #   my winemac.so has the driver take a popup covering the monitor into a Space of its own and out
@@ -143,8 +140,8 @@ env:
   # GitHub's merge commit (github.sha), so the workflow and the scripts it calls always agree,
   # whether or not the PR's head is behind gw2-on-mac. The source under test stays $COMMIT.
   GW2: ${{ github.workspace }}/gw2-ci/.github/gw2
-  # athei/wine's commit Mach9 0.4.0 was built from (wine-11.21-54-g501796b0ed), where gw2-on-mac starts
-  BASE_COMMIT: 501796b0ed15759127c2a5f415d31570cdee34f3
+  # athei/wine's commit Mach9 0.7.0 was built from (wine-12.0-rc1-76-gaf7a71d352), where gw2-on-mac starts
+  BASE_COMMIT: af7a71d3524c7187ea1896216c6a1602ef9c52bd
   # The runner and Xcode my build and tests use; their runs-on read the anchor, since runs-on can't
   # read env. With the engine's two below, my build of the engine's commit gets the strict gate; with
   # any other, the structural one. xcode-27 has Xcode 27.0 and 27.1 (macOS SDK 27.0) and 27.2 (SDK
@@ -152,15 +149,14 @@ env:
   # my DXMT fork build with.
   RUNNER: &runner xcode-27
   XCODE_VERSION: "27.2"
-  # What Mach9's release run of v0.4.0 used (athei/mach9 run 44031759609): Xcode 26.6 (SDK 26.5,
-  # clang-2100.1.1.101) on the macos-26 image (macos-26-arm64 20261102.0473.1), and its
-  # pins/redist.env and bin/lib/profile.sh. v0.3.1's run 42769825957 had the same.
-  ENGINE_RUNNER: macos-26
-  ENGINE_XCODE_VERSION: "26.6"
-  LLVM_MINGW_VERSION: "20261104"
-  LLVM_MINGW_SHA256: 66cbd5178c4a71b0d473e68ede172f8eb7d15d023e67f39201d0a69e21f6bf3c
-  MACH9_VERSION: v0.4.0
-  MACH9_SHA256: 3b81aac9b93d5652872673b400769ec525f3bc2f1f7e2ec82c9f851d0a0db05d
+  # I matched Mach9 v0.7.0's release run 47876076680 (xcode-27-arm64 20261123.0387,
+  # Xcode 27.2, clang-2100.4.1.1), pins/redist.env and bin/lib/profile.sh.
+  ENGINE_RUNNER: xcode-27
+  ENGINE_XCODE_VERSION: "27.2"
+  LLVM_MINGW_VERSION: "20261117"
+  LLVM_MINGW_SHA256: 98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa
+  MACH9_VERSION: v0.7.0
+  MACH9_SHA256: b161147e6e01605fc6245657f7b8875d249e3a03c0676191186a72c6a51a5fe9
 
 defaults:
   run:
@@ -219,7 +215,7 @@ jobs:
       engine_bugs: ${{ steps.owes.outputs.engine_bugs }}
       lanes: ${{ steps.owes.outputs.lanes }}
     env:
-      MACOSX_DEPLOYMENT_TARGET: "26.4"
+      MACOSX_DEPLOYMENT_TARGET: "27.0"
       SRC: /Users/runner/work/mach9/mach9/src
       BUILD: /Users/runner/work/mach9/mach9/build/wine
       MINGW_DIR: ${{ github.workspace }}/toolchains/llvm-mingw
@@ -367,7 +363,7 @@ jobs:
       - name: Install Homebrew's bison, freetype, gnutls, SDL and ccache
         run: |
           brew install bison freetype gnutls sdl2-compat pkgconf ccache
-          # win32u.so's freetype.c is compiled against these headers; Mach9's v0.4.0 release run had 2.15.0
+          # win32u.so's freetype.c is compiled against these headers; Mach9's v0.7.0 release run had 2.15.0
           FREETYPE_VERSION=$(brew list --versions freetype | cut -d' ' -f2)
           echo "FREETYPE_VERSION=$FREETYPE_VERSION" >>"$GITHUB_ENV"
           echo "Homebrew's FreeType: $FREETYPE_VERSION, $(ccache --version | sed -n 1p)" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -539,7 +535,7 @@ jobs:
             ${{ runner.temp }}/baseline-mmdevapi.dll
           retention-days: 7
 
-      # One line of NtYieldExecution changed: a second sched_yield call, which also moves every
+      # One line of NtYieldExecution changed: a second swtch call, which also moves every
       # function the linker puts after it. The byte gate against $REFERENCE (the engine's file, or
       # with another toolchain my base build) has to fail, and its listing has to name
       # NtYieldExecution and nothing outside sync.c, where NtDelayExecution may have it inlined.
@@ -547,7 +543,7 @@ jobs:
         if: ${{ !cancelled() && steps.base.outcome == 'success' && steps.gates.outputs.run == '1' }}
         run: |
           f=dlls/ntdll/unix/sync.c
-          sed -i '' '/^NTSTATUS WINAPI NtYieldExecution/,/^}/s/^    sched_yield();$/    sched_yield(); sched_yield();/' "$SRC/$f"
+          sed -i '' '/^NTSTATUS WINAPI NtYieldExecution/,/^}/s/^    return swtch()/    swtch(); return swtch()/' "$SRC/$f"
           # with "|| exit": macOS's bash 3.2 doesn't stop at a failed [[ ]] under -e
           [[ $(git -C "$SRC" diff --numstat) == $'1\t1\t'"$f" ]] || { echo "::error::the line to change isn't in $f"; exit 1; }
           CCACHE_RECACHE=1 "$GW2/wine.zsh" build
@@ -559,15 +555,15 @@ jobs:
           # shellcheck disable=SC2016 # the backticks are the report's
           [[ $status == 1 ]] && grep -qF '`sync.c: NtYieldExecution`' "$RUNNER_TEMP/broken.md" &&
             ! grep '^  - `' "$RUNNER_TEMP/broken.md" | grep -v '^  - `sync\.c: '
-      # One line of an Objective-C method changed: -[WineContentView setColorImage:] retains the
-      # image twice. No selector or string is added, so only __text changes, and every function
+      # One line of an Objective-C method changed: -[WineContentView setIOSurface:] retains the
+      # surface twice. No selector or string is added, so only __text changes, and every function
       # after it moves. The byte gate against $REFERENCE has to fail on winemac.so, and its listing
       # has to name the method and nothing outside cocoa_window.m.
       - name: The baseline compare fails on a broken Objective-C method
         if: ${{ !cancelled() && steps.base.outcome == 'success' && steps.gates.outputs.run == '1' }}
         run: |
           f=dlls/winemac.drv/cocoa_window.m
-          sed -i '' '/^    - (void) setColorImage:(CGImageRef)image$/,/^    }$/s/^        colorImage = CGImageRetain(image);$/        colorImage = CGImageRetain(CGImageRetain(image));/' "$SRC/$f"
+          sed -i '' '/^    - (void) setIOSurface:(IOSurface[*])surface$/,/^    }$/s/^        \[surface retain\];$/        [surface retain]; [surface retain];/' "$SRC/$f"
           [[ $(git -C "$SRC" diff --numstat) == $'1\t1\t'"$f" ]] || { echo "::error::the line to change isn't in $f"; exit 1; }
           CCACHE_RECACHE=1 "$GW2/wine.zsh" build
           status=0
@@ -576,7 +572,7 @@ jobs:
           git -C "$SRC" checkout -- "$f"
           cat "$RUNNER_TEMP/broken-winemac.md"
           # shellcheck disable=SC2016 # the backticks are the report's
-          [[ $status == 1 ]] && grep -qF '`cocoa_window.m: -[WineContentView setColorImage:]`' "$RUNNER_TEMP/broken-winemac.md" &&
+          [[ $status == 1 ]] && grep -qF '`cocoa_window.m: -[WineContentView setIOSurface:]`' "$RUNNER_TEMP/broken-winemac.md" &&
             ! grep '^  - `' "$RUNNER_TEMP/broken-winemac.md" | grep -v '^  - `cocoa_window\.m: '
 
       # My build of the commit this branch forked from, for compare.py fork (jdrly/gw2-on-mac#106):
@@ -589,7 +585,7 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           fork=$(git -C "$SRC" merge-base "$COMMIT" "$PR_BASE")
-          "$GW2/wine.zsh" checkout "$fork"
+          "$GW2/wine.zsh" prepare "$fork"
           rm -f "$BUILD"/dlls/ntdll/unix/*.o "$BUILD"/dlls/winemac.drv/*.o
           CCACHE_RECACHE=1 "$GW2/wine.zsh" build
           mkdir -p "$RUNNER_TEMP/fork-objects/ntdll" "$RUNNER_TEMP/fork-objects/winemac"
@@ -859,8 +855,11 @@ jobs:
             "$MINGW_DIR/bin/x86_64-w64-mingw32-clang" -O2 -Wall -Werror -o "$out/tests/$(basename "$c" .c).exe" "$c" -lgdi32 -lole32 -luuid
           done
           # native ARM64 test programs (jdrly/gw2-on-mac#463), which inspect ARM64 CONTEXT.Cpsr directly
+          sed -n -e '/^enum heat_mode_bit$/,/^};$/p' -e '/^#define HEAT_APFLG /p' -e '/^#define HEAT_CPSR_APFLG /p' \
+            -e '/^static inline ULONG heat_cpsr_user_mask(/,/^}/p' -e '/^static inline ULONG heat_restore_pstate(/,/^}/p' \
+            "$SRC/dlls/ntdll/unix/heat.h" >"$RUNNER_TEMP/heat_pstate.h"
           for c in "$SRC"/tests/gw2/arm64/*.c; do
-            "$MINGW_DIR/bin/aarch64-w64-mingw32-clang" -O2 -Wall -Werror -o "$out/tests/$(basename "$c" .c).exe" "$c"
+            "$MINGW_DIR/bin/aarch64-w64-mingw32-clang" -O2 -Wall -Werror -iquote "$RUNNER_TEMP" -o "$out/tests/$(basename "$c" .c).exe" "$c"
           done
           # rundll.exe's stand-in for arcdps, in a folder of its own next to it (jdrly/gw2-on-mac#155)
           "$MINGW_DIR/bin/x86_64-w64-mingw32-windres" -O coff -o "$RUNNER_TEMP/addon.res" "$SRC/tests/gw2/addon/d3d11.rc"
@@ -896,7 +895,7 @@ jobs:
               switches+=(${line#switches: })
             done
             {
-              strings -a dist/ntdll/ntdll.so | grep -oE 'wine-[0-9]+\.[0-9]+-[0-9]+-g[0-9a-f]+'
+              strings -a dist/ntdll/ntdll.so | grep -oE 'wine-[0-9]+\.[0-9]+(-rc[0-9]+)?-[0-9]+-g[0-9a-f]+'
               echo "commit: $COMMIT"
               echo "switches: ${switches[*]}"
               for lib in "${libs[@]}"; do
@@ -922,7 +921,7 @@ jobs:
           mkdir -p "$dir"
           cp "$RUNNER_TEMP/mmdevapi.dll" "$SRC/COPYING.LIB" "$SRC/LICENSE" "$dir/"
           {
-            strings -a dist/ntdll/ntdll.so | grep -oE 'wine-[0-9]+\.[0-9]+-[0-9]+-g[0-9a-f]+'
+            strings -a dist/ntdll/ntdll.so | grep -oE 'wine-[0-9]+\.[0-9]+(-rc[0-9]+)?-[0-9]+-g[0-9a-f]+'
             echo "commit: $COMMIT"
             echo "file: lib/wine/aarch64-windows/mmdevapi.dll (ARM64X), the engine's own replaced"
             echo "base: $BASE_COMMIT ($(git -C "$SRC" describe "$BASE_COMMIT"))"
@@ -999,7 +998,7 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
       # only the scripts and the test programs, not the whole Wine tree; the Mac driver's sources for
       # the headers tests/gw2/native/*.c build, ntdll's unix side for fexstats.c's, and win32u for
-      # ratio.c's make_ratio()
+      # ratio.c's make_ratio() with the server's ratio fields
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.COMMIT }}
@@ -1009,6 +1008,7 @@ jobs:
             dlls/winemac.drv
             dlls/ntdll/unix
             dlls/win32u
+            server
           persist-credentials: false
       - name: zsh syntax
         run: for f in .github/gw2/*.zsh tests/gw2/*.zsh; do zsh -n "$f"; echo "ok $f"; done
@@ -1062,7 +1062,7 @@ jobs:
             "$RUNNER_TEMP"/{engine,mmdevapi}/wine/lib/wine/aarch64-windows/mmdevapi.dll
           "$RUNNER_TEMP/mine/wine/bin/wine" --version
           ls "$RUNNER_TEMP/tests" "$RUNNER_TEMP/tests/addon"
-      # One booted prefix for each engine tree this lane uses, side by side, with smoke.exe run in
+      # One booted prefix for each engine tree, one at a time in window, with smoke.exe run in
       # each. run.zsh starts every later prefix as a clone of its tree's (GW2_TEST_TEMPLATES), so a
       # lane boots a new prefix once per tree and not once per run (jdrly/gw2-on-mac#239). The
       # matrix lanes use engine and mine; window all three. The smoke lane boots its own two.
@@ -1072,16 +1072,20 @@ jobs:
           trees=(engine mine)
           [[ $LANE == window ]] && trees+=(macdrv)
           pids=()
+          status=0
           for tree in "${trees[@]}"; do
             tests/gw2/run.zsh "$RUNNER_TEMP/$tree/wine" "$RUNNER_TEMP/templates/$tree" "$RUNNER_TEMP/tests/smoke.exe" \
               >"$RUNNER_TEMP/template-$tree.txt" 2>&1 &
-            pids+=($!)
+            if [[ $LANE == window ]]; then
+              wait "$!" || status=1
+            else
+              pids+=($!)
+            fi
           done
-          status=0
-          for i in "${!pids[@]}"; do
-            wait "${pids[$i]}" || status=1
-            echo "== ${trees[$i]}"
-            cat "$RUNNER_TEMP/template-${trees[$i]}.txt"
+          for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+          for tree in "${trees[@]}"; do
+            echo "== $tree"
+            cat "$RUNNER_TEMP/template-$tree.txt"
           done
           echo "GW2_TEST_TEMPLATES=$RUNNER_TEMP/templates" >>"$GITHUB_ENV"
           exit "$status"
@@ -1122,16 +1126,17 @@ jobs:
         run: |
           clang -std=gnu23 -O2 -Wall -Werror -o "$RUNNER_TEMP/fexstats" tests/gw2/native/fexstats.c
           "$RUNNER_TEMP/fexstats"
-      # jdrly/gw2-on-mac#159: make_ratio() and what comes before it (ratio_error(), or the engine's
-      # gcd()) cut out of dlls/win32u/sysparams.c as they are, built natively and run without Wine.
+      # jdrly/gw2-on-mac#159: I build gcd() and make_ratio() from win32u with the ratio
+      # definition from the same commit, natively and without Wine.
       # The code is the engine's, since my win32u.so is gone (jdrly/gw2-on-mac#374), so it runs
       # with every window lane: a new base that brings back the abort shows here.
       - name: The DPI ratio, natively
         if: matrix.lane == 'window'
         run: |
           mkdir "$RUNNER_TEMP/ratio-src"
-          awk '/^static (UINT64 ratio_error|UINT gcd)\(/ { on = 1 } on { print } /^static struct ratio make_ratio\(/ { seen = 1 }
-            on && seen && /^}/ { exit }' dlls/win32u/sysparams.c >"$RUNNER_TEMP/ratio-src/make_ratio.c"
+          sed -n '/^struct ratio$/,/^};$/p' server/protocol.def >"$RUNNER_TEMP/ratio-src/make_ratio.c"
+          awk '/^static UINT gcd\(/ { on = 1 } on { print } /^static struct ratio make_ratio\(/ { seen = 1 }
+            on && seen && /^}/ { exit }' dlls/win32u/sysparams.c >>"$RUNNER_TEMP/ratio-src/make_ratio.c"
           grep -q '^static struct ratio make_ratio(' "$RUNNER_TEMP/ratio-src/make_ratio.c" ||
             { echo "::error::make_ratio() isn't where ratio.c's cut looks for it in dlls/win32u/sysparams.c"; exit 1; }
           clang -std=gnu23 -O2 -Wall -Werror -I"$RUNNER_TEMP/ratio-src" -o "$RUNNER_TEMP/ratio" tests/gw2/native/ratio.c
@@ -1278,47 +1283,6 @@ jobs:
             status=1
           fi
           exit "$status"
-      # jdrly/gw2-on-mac#160: restore.exe minimizes its window, makes the desktop the foreground
-      # window and runs tests/gw2/native/reopen, which sends the process the reopen Apple event, as a
-      # click on the Dock icon does. Under the engine with my winemac.so the window has to be the
-      # foreground window, with a nonzero WM_NCACTIVATE, before SC_RESTORE. Under the engine's own,
-      # without WineHQ's ede017e2b24, it has to get 0 while it isn't: the bug, so the test sees it.
-      # Only where the Mac driver starts and the Dock runs, which AppKit needs to minimize a window.
-      # If the system refuses the Apple event, restore.exe says inconclusive and the step warns.
-      - name: The restore from the Dock
-        if: matrix.lane == 'window' && env.RUN_WINEMAC == '1'
-        run: |
-          if ! grep -qF 'gw2 test window: the Mac driver started' "$RUNNER_TEMP/window.txt"; then
-            echo "::warning::the Mac driver doesn't start on this runner, so restore.exe needs the Mac run" |
-              tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if ! pgrep -x Dock >/dev/null; then
-            echo "::warning::no Dock runs on this runner, so restore.exe needs the Mac run" | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          # a later SDK may deprecate CGWindowListCopyWindowInfo; that warns and doesn't fail the step
-          clang -O2 -Wall -Werror -Wno-error=deprecated-declarations -o "$RUNNER_TEMP/reopen" tests/gw2/native/reopen.c \
-            -framework CoreServices -framework CoreGraphics
-          for wine in macdrv engine; do
-            want=foreground who="my winemac.so"
-            [[ $wine == engine ]] && want=background who="the engine's winemac.so"
-            status=0
-            GW2_TEST_REOPEN=$RUNNER_TEMP/reopen GW2_TEST_RESTORE=$want GW2_TEST_SECONDS=300 \
-              tests/gw2/run.zsh "$RUNNER_TEMP/$wine/wine" "$RUNNER_TEMP/restore-$wine" "$RUNNER_TEMP/tests/restore.exe" \
-              >"$RUNNER_TEMP/restore-$wine.txt" || status=1
-            {
-              echo "### restore.exe under $who, expecting $want"
-              echo '```'
-              cat "$RUNNER_TEMP/restore-$wine.txt"
-              echo '```'
-            } | tee -a "$GITHUB_STEP_SUMMARY"
-            (( status == 0 )) || { echo "::error::restore.exe failed under $who"; exit 1; }
-            if grep -qF 'gw2 test restore: inconclusive' "$RUNNER_TEMP/restore-$wine.txt"; then
-              echo "::warning::$who: the system refused reopen's Apple event, so restore.exe needs the Mac run" |
-                tee -a "$GITHUB_STEP_SUMMARY"
-            fi
-          done
       # jdrly/gw2-on-mac#128: run.zsh's check for processes left behind. leftover.exe starts a Unix
       # process the wineserver doesn't know, without run.zsh's variable in its environment, and
       # exits. The run has to fail, name the process, and kill it. If run.zsh didn't, the step kills

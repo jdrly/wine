@@ -5,7 +5,7 @@
  * and on GitHub's runner nothing makes a Wine process active: Finder stays frontmost. So this
  * sends the parent the activate Apple event (kAEMiscStandards, kAEActivate), which AppleScript's
  * "activate" sends, and waits up to 3 s for the parent to be the frontmost application. The reopen
- * Apple event of tests/gw2/native/reopen.c gets through on the runner, so this one may too.
+ * Apple event in #160 got through on the runner, so this one may too.
  *
  * Prints what it does on lines fullscreen.exe's log shows ("gw2 test fullscreen: activate: ...").
  * Exits 0 when the parent is frontmost, 2 when the system refuses the Apple event, and 1 when the

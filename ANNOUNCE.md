@@ -1,12 +1,17 @@
-The Wine development release 11.21 is now available.
+The Wine development release 12.0-rc1 is now available.
+
+This is the first release candidate for the upcoming Wine 12.0. It
+marks the beginning of the yearly code freeze period. Please give this
+release a good testing and report any issue that you find, to help us
+make the final 12.0 as good as possible.
 
 What's new in this release:
-  - Better WoW64 OpenGL performance with `map_buffer_client_pointer` extension.
-  - Initial version of the Voice Capture DSP library.
-  - Improved support for user accounts.
+  - Cross-process rendering on macOS OpenGL.
+  - Performance improvements in GdiPlus.
+  - Support for TCP/IP congestion notifications.
   - Various bug fixes.
 
-The source is available at <https://dl.winehq.org/wine/source/11.x/wine-11.21.tar.xz>
+The source is available at <https://dl.winehq.org/wine/source/12.0/wine-12.0-rc1.tar.xz>
 
 Binary packages for various distributions will be available
 from the respective [download sites][1].
@@ -18,372 +23,256 @@ See the file [AUTHORS][3] for the complete list.
 
 [1]: https://gitlab.winehq.org/wine/wine/-/wikis/Download
 [2]: https://gitlab.winehq.org/wine/wine/-/wikis/Documentation
-[3]: https://gitlab.winehq.org/wine/wine/-/raw/wine-11.21/AUTHORS
+[3]: https://gitlab.winehq.org/wine/wine/-/raw/wine-12.0-rc1/AUTHORS
 
 ----------------------------------------------------------------
 
-### Bugs fixed in 11.21 (total 20):
+### Bugs fixed in 12.0-rc1 (total 15):
 
- - #23766  (Shift) Ctrl + Tab isn't handled
- - #30969  Tron 2.0 - No music while playing game and in menu
- - #31283  I Love Science! cannot detect its CD
- - #59821  World of Tanks: Certain keys are not registered in chat (Enter, Delete...)
- - #59946  Skyrim (2011): crashes due to "rawinput... unhandled flags 0x230" with >=11.11
- - #60273  crypt32: signature verification re-sorts PKCS#7 authenticated attributes, breaking valid signatures whose SignedAttrs are not in DER order (FL Studio 26.1.5 fails to start)
- - #60283  Fate/stay night REMASTERED only shows a black screen when using EGL
- - #60314  Cinebench 2026 crashes on unimplemented function d3d12.dll.D3D12GetInterface
- - #60433  crypt32: SSL chain policy rejects certificates with an iPAddress subject alternative name
- - #60467  BioShock 2 Remastered crashes when applying display settings: NULL output in D3D11 FinishCommandList
- - #60495  NULL pointer crash in COMBOEX_NotifyEndEdit() when a ComboBoxEx item has empty/callback text
- - #60528  Wine 11.20 compiles fine but gives segmentation fault
- - #60534  Skyrim SE: Assertion `view->protect & VPROT_SYSTEM' failed.
- - #60545  Zeus: Master of Olympus reports a system-thread access violation on exit
- - #60553  .NET Framework 4.8 : Rounding error when casting a nullable float variable (0.001) to a decimal
- - #60562  winhttp silently truncates response header lines longer than 1459 bytes (breaks pre-signed S3 redirects)
- - #60575  libs/jxr: memory bugs on damaged JPEG XR files, fixed in mircomir/jxrlib 1.4.4
- - #60580  No One Lives Forever 2 has no music (64-byte wave-item headers rejected)
- - #60593  ELF builds fail after "makefiles: Use -noentry instead of data-only modules for DLLs that should be ARM64X."
- - #60601  i386 SEH unwinding broken by "ntdll: Allocate the initial thread data with mmap."
+ - #16096  Background music doesn't work in Anno 1503
+ - #40446  WinSCP is missing text in the "About" window
+ - #45868  Multiple .NET 4.x applications crash due to shell32.SHGetStockIconInfo lacking support for SHGSI_ICON flag (Windower 5 beta/FF XI tool, Affinity Designer 1.x)
+ - #52012  MeshroomCL crashes on unimplemented function vcomp140.dll._vcomp_for_dynamic_init_i8
+ - #53155  msys2 cannot be installed under wine
+ - #57507  XCOM 2: unable to move soldiers with builtin vcomp120 (unsupported scheduling flags 0x62)
+ - #60052  World of Warcraft (WoW, retail) launches with an invisible window when using winewayland
+ - #60546  Ys Origin: AVI videos are displayed as four horizontally compressed, grayscale copies
+ - #60549  Game (2011) Rage/Rage64.exe fails to launch
+ - #60723  LAS X Office 1.4.11 exits at startup: unimplemented function fwpuclnt.dll.WSASetSocketSecurity
+ - #60866  Wrong behavior of StrCmpLogicalW()
+ - #60880  Unigine Heaven 4.0: severe DX11 performance regression with the Vulkan renderer in new WoW64 on NVIDIA
+ - #60883  Several Artifex Mundi games launched through Steam render with shifted and clipped output with EmulateModeset=Y
+ - #60903  Guild Wars 2 in-game store crashes in dwrite: NULL dereference in init_font_data() for fonts with zero-length subfamily name records
+ - #60912  make install fails to build dlls/msvcr70/libmsvcr70.a
 
-### Changes since 11.20:
+### Changes since 11.23:
 ```
-Abdullah Ahmed (2):
-      user32/tests: Test that DialogBoxParam returns a 64-bit value.
-      user32: Avoid 64-bit value truncation of dialog return values.
+Adam Bużko (2):
+      vcomp: Implement _vcomp_for_dynamic_{init,next}_i8.
+      vcomp: Support dynamic scheduling in _vcomp_for_dynamic_init.
 
-Aleksei Arsenev (2):
-      wbemprox: Use TRACE instead of FIXME in client_security AddRef/Release.
-      comdlg32: Remove noisy FIXME in IServiceProvider QueryInterface/AddRef/Release.
+Adam Markowski (1):
+      po: Update Polish translation.
 
-Alex Henrie (3):
-      dplayx: Pass bAnsi=FALSE from IDirectPlay4Impl_GetSessionDesc.
-      win32u: Don't return a void expression from void loaderdrv functions.
-      mmdevapi: Fix error check in MMDevCol_Create.
+Aida Jonikienė (1):
+      ntdll: Fix wrong loop bound size in version_heuristics().
 
-Alexandre Julliard (23):
-      ntdll: Always use MAP_FIXED_NOREPLACE on Linux.
-      ntdll: Don't bother to free thread data at process exit.
-      server: Don't leave space between dll mappings.
-      winebuild: Error out on thiscall in non-i386 build.
-      jxr: Import upstream release 1.4.4.
-      winebuild: Generate the CHPE metadata structure.
-      winegcc: Add necessary variables for ARM64EC link checks.
-      makedep: Replace fake dll by real module for noentry dlls.
-      msvcrt: Remove non-i386 entry point in dlls that are only built for i386.
-      ntdll: Make sure that the address still fits in the reserved area after alignment.
-      ntdll: Allocate the initial thread data with mmap.
-      ntdll: Reserve the 64-bit top-down area after the main exe is loaded.
-      msvcrt: Remove architecture flags in dlls that are only built for i386.
-      ntdll: Add a helper to allocate an aligned block with mmap.
-      ntdll: Only set WINEPRELOADRESERVE for 32-bit binaries.
-      wow64: Avoid crashing on optional parameters in NtCreateToken.
-      kernelbase: Directly handle process attributes in create_nt_process().
-      include: Add some mitigation policy definitions.
-      include: Fix IMAGE_DOS_HEADER definition.
-      dmime: Use the correct COM macros for the interface type.
-      dmloader: Use the correct COM macros for the interface type.
-      dmusic: Use the correct COM macros for the interface type.
-      dmsynth/tests: Use the correct COM macros for the interface type.
+Akihiro Sagawa (3):
+      winegstreamer: Return S_OK from IAMStreamSelect::Enable().
+      comctl32/tests: Test size grip visibility in different status bar styles.
+      comctl32: Show the size grip when no CCS positions are set for the status bar.
 
-Ali Milhim (4):
-      d3d12: Add a D3D12GetInterface() stub.
-      wined3d: Reset the Vulkan swapchain handles after destroying them.
-      d3d9/tests: Test presenting after the device window is destroyed.
-      d3d11: Return E_UNEXPECTED from FinishCommandList() with a NULL command list.
+Alex Henrie (6):
+      wined3d: Add device information for the RTX PRO 4500 Server Edition.
+      include: Remove duplicate ComboBox_LimitText definition.
+      include: Remove duplicate IDirectPlay8Peer_EnumHosts definitions.
+      mlang: Call ConvertJISJapaneseToUnicode instead of reimplementing it.
+      msacm32.drv: Introduce a helper for wodGetPosition and widGetPosition.
+      winemac: Print the TRACE only once in macdrv_create_win_data.
 
-Alistair Leslie-Hughes (37):
-      winhttp: Query_option correct sizeof usage.
-      include: Correct PMEMORY_RESERVE_OBJECT_TYPE type.
-      include: Add RegSetKeyValue define.
-      include: Correct GetAddrInfoExW define.
-      include: Correct HID_USAGE_LED_GENERIC_INDICATOR value.
-      include: Correct CALG_RC5 define.
-      include: Correct HANDLE_WM_DEVICECHANGE define.
-      include: Add missing GetCurrentProcessId to IDebugSystemObjects.
-      include: Correct IDirectMusicScript_ defines.
-      include: Correct IDXCoreAdapterList_GetAdapter define.
-      include: Add IsValidDevmode define.
-      mfplat: Fake success in IMFPluginControl::SetDisabled.
-      include: Fix attributes for IMFByteStream interface.
-      include: Add missing unique attribute.
-      kernelbase: Improve support for null parameters in SHRegGetUSValueW.
-      rpcrt4: Correct CHAR types in NdrRangeUnmarshall.
-      include: Fix PSYSTEM_ALARM_OBJECT_ACE spelling.
-      include: Correct LPXACT_NOTIFICATION_WAVE spelling.
-      include: Remove duplicate function prototypes.
-      include: Add IRegisterServiceProvider interface.
-      wmp: Avoid casting of COM pointers.
-      wmp: AddRef returned object in IOleObject::GetClientSite.
-      wmp: Support IUnknown in IWMPNetwork::QueryInterface.
-      d3d11: Fake success in ID3D10Device1::SetExceptionMode.
-      comsvcs: Correct checking a hex value in guid_from_string.
-      comsvcs: AddRef for the driver reference in create_holder.
-      infosoft: Correct reference count for IWordBreaker object.
-      winex11/wintab: Remove duplicate assignment.
-      wintab32: UnregisterClass with the instance it was created with.
-      winex11/wintab: Correct copying the BTNAMES value.
-      wininet: Correct sizeof usage in HttpSendRequestExA.
-      wininet: Store sync time in correct field.
-      advapi32: Correct debugstr_sid when SID has a count of 6.
-      dplayx: Call correct interface in IDirectPlayLobby3::Connect.
-      hhctrl.ocx: Correct pszIndex assignment in wintypeWtoA.
-      mfplat: Correct X1R5G5B5 debug string.
-      infosoft: Don't return early in QueryInterface.
+Alexandre Julliard (6):
+      server: Add a helper function to complete a console ioctl.
+      server: Add an ioctl to signal read completion from conhost.
+      server: Add an ioctl to retrieve the next console request from conhost.
+      server: Use a pseudo-device to open a handle to the device manager.
+      conhost: Use the correct size in the read console ioctl.
+      makedep: Disable native modules if the native PE arch is disabled.
+
+Alistair Leslie-Hughes (2):
+      include: Add WSASetSocketSecurity prototype.
+      fwpuclnt: Add WSASetSocketSecurity stub.
+
+Andrey Gusev (1):
+      d3drm: Remove redundant NULL check in d3drm_animation2_GetKeys().
 
 Anton Baskanov (5):
-      dmusic/tests: Test loading a DLS with a compressed wave.
-      dmusic: Support compressed waves.
-      dmusic: Free the old format in parse_wave_chunk.
-      dmusic: Allocate enough space for WAVEFORMATEX in parse_wave_chunk.
-      dmusic: Check the fmt chunk size in parse_wave_chunk.
+      dmime/tests: Add tests for IDirectMusicPerformance::IsPlaying.
+      dmime: Implement IDirectMusicPerformance::IsPlaying.
+      dmime: Partially implement IDirectMusicPerformance::StopEx.
+      dmime: Stop the buffers in wave_track_EndPlay.
+      dmime: Reset wave buffer current position before playing it.
 
-Bernhard Kölbl (4):
-      mf/tests: Test which source streams the session selects.
-      mfsrcsnk/tests: Check if selected streams are persistent.
-      winegstreamer: Don't select streams which are inactive.
-      mf: Deselect source streams not covered by the topology in the session.
+Arkadiusz Hiler (2):
+      msvcp140_2: Bump the version number to 14.51.
+      vcruntime140_1: Bump the version number to 14.51.
 
-Bernhard Übelacker (2):
-      comctl32/tests: Add test for LM_GETIDEALSIZE for syslink with empty text.
-      comctl32_v6: Don't skip BreakChar in SYSLINK_Render.
+Aurimas Fišeras (1):
+      po: Update Lithuanian translation.
 
-Brendan Shanks (2):
-      ntdll: Remove pre-macOS 10.15 workarounds.
-      ntdll: Remove macOS i386-specific code.
+Brendan McGrath (5):
+      quartz/tests: Test source media types when vfw driver returns RGB24.
+      quartz: Fix returned media type when vfw driver returns BI_RGB.
+      quartz: Use FFmpeg allocated buffers and blit to/from them when needed.
+      quartz/tests: Fix copy and paste error.
+      quartz: Log a warning rather than error when a buffer is copied.
 
-Daniel Lehman (2):
-      msxml3/tests: Add tests for cloneNode with namespace.
-      msxml3: Pass qualified name to helper when cloning node.
+Brendan Shanks (7):
+      winemac: Prefix MetalViewSwapChain and CAContextSwapChain with "Wine".
+      winemac: Have macdrv_start_cocoa_app() return a bool.
+      winemac: Use a dispatch_semaphore_t rather than NSConditionLock in macdrv_start_cocoa_app().
+      winemac: Use a block instead of a runloop source to call run_cocoa_app().
+      winemac: Remove traces from CreateDC/CreateCompatibleDC/DeleteDC().
+      winemac: Add log traces in WineApplicationController.
+      winemac: Add log traces in WineContentView and WineWindow.
 
-David Schornsheim (2):
-      user32/tests: Add tests for invalidated menu bar via WM_INITMENU.
-      user32/tests: Add test for misplaced popup menu.
+Dmitry Timoshkov (6):
+      include/msvcrt: Use the legacy null termination behavior in vswprintf() and swprintf() family functions.
+      include: Add some compatibility macros.
+      include: Add some compatibility macros.
+      include: Avoid dependency on __TEXT() macro.
+      include: Add __TEXT() macro.
+      include: Remove winnt.h dependency on winnt.rh.
 
-Derek Lesho (1):
-      opengl32: Implement wow64 buffer mapping on MESA_map_buffer_client_pointer.
+Elizabeth Figura (7):
+      wined3d: Fix checking for a partial update in wined3d_texture_update_sub_resource().
+      wined3d: Read queue->head from the CS with acquire semantics.
+      wined3d: Read queue->tail from outside the CS with acquire semantics.
+      Revert "ddraw: Only perform the screen resolution changing tests in interactive mode.".
+      d3d11/tests: Add many more tests for shared resources.
+      d3d10core/tests: Test shared resources.
+      d3d9/tests: Add preliminary tests for shared resources.
 
-Elizabeth Figura (1):
-      ntdll: Increase the threadpool worker timeout to 60 seconds.
+Elvin Hayatov (1):
+      winemac.drv: Add GCMouse raw input support.
 
-Eric Pouech (4):
-      cmd: Use word_iterator for GOTO builtin command.
-      cmd: Clean-up DIR builtin command by removing useless code.
-      cmd: Use word iterator for DIR builtin command.
-      cmd: Fix UAF in HELP builtin command.
+Farzam Fallahy (1):
+      setupapi: Don't retry missing source files forever in SetupCopyOEMInf().
 
-Fabien Romano (2):
-      winebus: Preserve signal handlers when initializing SDL.
-      dwmapi/tests: Handle missing display refresh rate information.
+Georg Lehmann (1):
+      winevulkan: Update to VK spec version 1.4.370.
 
-Gabriel Ivăncescu (3):
-      jscript: Pass thread_data directly to gc_run.
-      mshtml: Make Collection Enumerators part of the Cycle Collection graph.
-      jscript: Traverse the enumerator in gc_traverse.
+Géza Búza (2):
+      shell32/tests: Test the attributes of drives in My Computer.
+      shell32: Report SFGAO_CANRENAME for drives.
 
-Hans Leidekker (15):
-      bcrypt: Add support for DES/3DES encryption.
-      wbemprox: Implement more Win32_Service properties.
-      wbemprox: Implement Win32_Service.ChangeStartMode().
-      ncrypt: Support NCRYPT_NO_PADDING_FLAG and NCRYPT_PAD_OAEP_FLAG in NCryptEncrypt().
-      ncrypt: Implement NCryptDecrypt().
-      ncrypt/tests: Clean up persisted keys.
-      winhttp: Increase reply buffer size to 64KB.
-      ncrypt: Add ECDSA_P256/P384/P521 support.
-      ncrypt: Use a common object header in key and provider structures.
-      widl: Reset state between parsing files.
-      wbemprox: Return appropriate error on invalid service start mode.
-      wbemprox: Fix "Automatic" start mode.
-      ncrypt: Set algorithm group property for ECDSA keys.
-      ncrypt: Don't fail on unhandled parameters in NCryptImportKey().
-      widl: Strip any path from the module name.
+Hans Leidekker (3):
+      kernelbase: Add a message string for WSAEWOULDBLOCK.
+      comdlg32: Clear filename field before sending CDN_FOLDERCHANGE notification.
+      winhttp: Also remove Content-Length from raw headers when starting a compressed stream.
 
-Harrison Short (1):
-      dbghelp: Write minidump on the calling thread.
-
-Herman Semenoff (3):
-      wbemprox: Use wcschr() instead of wcsstr() for single-character lookup.
-      oledb32: Use wcschr() instead of wcsstr() for single-character lookup.
-      wusa: Use wcschr() instead of wcsstr() for single-character lookup.
-
-Huw D. M. Davies (1):
-      mmdevapi: Retrieve the period from the device.
+Henri Verbeet (2):
+      d3d10/tests: Allow create_device() to fail in test_stateblock().
+      d3d11/tests: Skip test_video_support() when no device can be created.
 
 Ivan Ivlev (3):
-      user32: Set control state flags after SetCapture().
-      comctl32: Set control state flags after SetCapture().
-      comctl32_v6: Set control state flags after SetCapture().
+      user32/tests: Test invalid bitmap handles in SetMenuItemBitmaps.
+      user32/tests: Test invalid checkmark handles in SetMenuItemInfo.
+      win32u: Validate checkmark bitmap handles in NtUserSetMenuItemInfo.
 
-Jacek Caban (5):
-      winegcc: Add support for building DLLs without an entry point.
-      makefiles: Use -noentry instead of data-only modules for DLLs that should be ARM64X.
-      ntdll: Fix NULL process handle support in NtTerminateProcess.
-      winegcc: Always use -mlong-double-64 on x86 mingw targets.
-      windowscodecs/tests: Use unsigned char for test data.
+Jacek Caban (1):
+      ntdll: Factor out set_frame_pc.
 
-James Hawkins (9):
-      crypt32: Increase the size variance from 8 to 16.
-      wininet: Delete uncommitted cache file after closing its handle.
-      wininet: Stop caching on cache file write error.
-      configure: Report missing Wayland dependencies individually.
-      setupapi: Clean up and return FALSE on failure in SetupCopyOEMInf.
-      setupapi: Handle SetupCopyOEMInfW failure in SetupDiInstallDevice.
-      win32u: Call cleanup_devices() before releasing display_device_init_mutex.
-      appwiz.cpl: Close installer dialog on all addon download failures.
-      appwiz.cpl: Delete downloaded MSI file after binding finishes.
+Jeff Smith (2):
+      include: Add d2d1svg.idl (Document and Element).
+      d2d1: Add basic CreateSvgDocument implementation.
 
-Jason A. Donenfeld (1):
-      cmd: Link against kernel32 for CreateProcessW.
+Johann Frei (2):
+      d2d1/tests: Add test for unit mode on DIPS and PIXELS.
+      d2d1: Check unit mode for brush type image and bitmap.
 
-Marc-Aurel Zent (1):
-      winemac: Use NSTextInput instead of NSTextInputClient.
+Marc-Aurel Zent (7):
+      win32u: Don't iterate over devices_egl if EGL is not supported.
+      winemac: Copy monitor EDID only in macdrv_UpdateDisplayDevices.
+      start: Delay import of shell32 and user32.
+      plugplay: Delay import of user32.
+      hidclass.sys: Do not call GetProcessWindowStation().
+      win32u: Load fonts via CTFontManagerCopyAvailableFontURLs() on macOS.
+      win32u: Map font data only once for all unix faces.
 
-Michael Nelson (2):
-      crypt32: Preserve authenticated attribute order when verifying signatures.
-      crypt32/tests: Test signature verification with unsorted authenticated attributes.
+Matteo Bruni (4):
+      winex11: Print the error code in the synchronous error trace.
+      win32u: Get rid of redundant hkl variable.
+      winex11: Fix entry order in the layout_ids[] table.
+      winex11: Assign an entry to XK_Sys_Req in init_default_keyc2scan.
 
-Michael Stefaniuc (1):
-      dmime: Support DX8 wave item chunks.
+Michele Dionisio (3):
+      ntdll: Accept interface indices in multicast socket options.
+      ntdll: Allow querying IPV6_V6ONLY on IPv4 sockets.
+      ws2_32: Implement SIO_TCP_INITIAL_RTO.
 
-Nikolay Sivov (32):
-      msxml3: Add a DTD validation check for required attributes.
-      msxml6/tests: Add a test for validateNode() on a fragment node.
-      msxml6: Explicitly fail validateNode() on document fragments.
-      msxml3: Implement nextNode() for PI "attributes".
-      msxml3/tests: Add a bit more tests for notation node attributes.
-      msxml3: Implement xml() property for notation nodes.
-      msxml3/tests: Add some tests for notation node child properties.
-      msxml3: Implement child list related properties for notation nodes.
-      dwrite/layout: Partially implement HitTestPoint().
-      mfsrcsnk/tests: Test for stream refcount change instead of it being fully released.
-      d2d1: Fix texture object leak on failure path during WIC target initialization.
-      d2d1: Remove duplicated assignment.
-      d2d1: Avoid accessing potentially reallocated memory.
-      d2d1/effect: Remove duplicated property value clearing.
-      d2d1/tests: Add some tests for GetPropertyNameLength() with invalid property index.
-      d2d1/effect: Fix GetPropertyNameLength() for invalid property index.
-      d2d1/effect: Fix inconsistent cleanup on failure path to create an effect instance.
-      dwrite: Remove duplicated assignment.
-      dwrite/bidi: Fix copy-paste issue in a class test.
-      dwrite: Make sure property value pointer is always initialized.
-      dwrite: Fix variation axis HIDDEN flag check.
-      dwrite: Remove duplicated axis value data.
-      include: Fix XML_ERROR structure definition.
-      msxml3/xpath: Fix failure condition in the id() function stub.
-      msxml3/xpath: Fix argument count check in sum().
-      msxml3/xpath: Fix argument count check in string-length().
-      msxml3/xpath: Fix early return condition in concat().
-      msxml3/sax: Fix copy-paste typo in xmldecl-standalone getter.
-      msxml3/sax: Fix xmldecl-* property values leak.
-      msxml3/sax: Fix a DOCTYPE node name leak.
-      msxml3/sax: Fix parsed data leak on malformed PI nodes.
-      msxml3: Make string buffer cleanup safer on resize failure.
+Nikolay Sivov (10):
+      d3d11: Fix array size normalization for 1D arrays.
+      d3d11: Fix a typo in a message format.
+      d3d11: Return correct device pointer from ID3D11VideoDecoder::GetDevice().
+      dwrite/shape: Make sure script and language indices are always initialized.
+      dwrite/opentype: Do not attempt to access null-length name records.
+      dwrite: Use name ID 1 in case of missing subfamily names.
+      dwrite: Simplify stretch value names array initialization.
+      dwrite: Simplify GetRenderingMode().
+      d2d1: Render with original geometry in DrawGeometryRealization().
+      winhttp/tests: Fix raw headers check.
 
-Owen Rudge (1):
-      winemac.drv: Advertise PFD_SUPPORT_GDI support.
+Paul Gofman (7):
+      server: Use TCP_USER_TIMEOUT instead of TCP_SYNCNT.
+      ws2_32/tests: Test UDP_SEND_MSG_SIZE socket option and control message.
+      ws2_32: Implement UDP_SEND_MSG_SIZE socket option.
+      ws2_32: Pass control message data from WSASendMsg().
+      ntdll: Support UDP_SEND_MSG_SIZE control message in sock_ioctl_send().
+      ntdll: Implement IP_ECN control message.
+      ntdll: Implement IPV6_ECN control message.
 
-Paul Gofman (10):
-      ntdll: Ignore semaphore errors in RtlpUnWaitCriticalSection().
-      xinput: Only rescan controllers if device could have changed.
-      mfwmaaec: Add dll with stub Voice Capture DSP MFT and DMO.
-      mfwmaaec: Fill static output stream info.
-      mfwmaaec: Recognize some properties.
-      mfwmaaec: Implement _SetOutputType() and related info query.
-      mfwmaaec: Recognize VAD feature.
-      mmdevapi: Don't try to convert QPC and avoid overflow.
-      mfwmaaec: Implement audio capture in media_object_ProcessOutput().
-      mfwmaaec: Report voice presence when VAD mode is requested.
+Piotr Caban (1):
+      server: Avoid mmap() failures when mapping files with PROT_EXEC on macOS.
 
-Piotr Caban (2):
-      msvcp90: Fix structure size in basic_ostream<wchar_t>::operator<<(double).
-      msvcrt: Fix _wmktemp() implementation.
+Rémi Bernon (29):
+      server: Restore missing get_fd op for d3dkmt_sync objects.
+      win32u: Keep a pointer to the D3DKMT allocations resource.
+      win32u: Add a D3DKMTEscape call to get an object fd and its metadata.
+      winemac.drv: Send mouse input directly.
+      ntdll: Keep clients wineserver mach port alive.
+      ntdll: Split init_wineserver_port into send_mach_port helper.
+      server: Print some debug traces when receiving a mach port.
+      server: Wait for the process initial mach port to arrive.
+      ntdll: Send port object handle and tid with wineserver port.
+      server: Support receiving mach ports from the clients.
+      server: Rename process trace_data to correctly typed process_port.
+      win32u: Split update of drawable swap interval into a separate helper.
+      win32u: Split drawable size update into a separate helper.
+      win32u: Resize framebuffer surface and its target at the same time.
+      winewayland: Fix some Chinese Xkb layout / LANGID mapping.
+      winex11: Fix some Chinese Xkb layout / LANGID mapping.
+      winex11: Remove duplicate entries from init_default_keyc2scan keysym_map.
+      winex11: Use an indexed keysym array in init_default_keyc2scan.
+      winex11: Allow extra scancodes to be mapped in init_default_keyc2scan.
+      opengl32/tests: Avoid crashing if glGetFramebufferParameteriv is missing.
+      win32u: Add a driver entry to create a D3DKMT resource.
+      winemac: Implement CreateD3DKMTResource by allocating an IOSurface.
+      ntdll: Send an extra port to wineserver for sending ports back.
+      server: Add a request to query mach port associated with an handle.
+      ntdll: Support receiving a mach port from an object handle.
+      winemac: Support importing OpenGL texture from IOSurface mach port.
+      server: Return 1 from is_window_visible for visible desktop windows.
+      server: Pass window pointer to is_window_visible and is_window_transparent.
+      server: Restore calls to is_window_visible instead of is_visible.
 
-Piotr Wojnarowski (1):
-      gdiplus: Avoid starting a dash at the end of a segment.
+Shaun Ren (2):
+      crypt32/tests: Test cert engine creation with hExclusiveRoot using CERT_CHAIN_ENGINE_CONFIG_NO_EXCLUSIVE_FLAGS.
+      crypt32: Use hExclusiveRoot in CERT_CHAIN_ENGINE_CONFIG without dwExclusiveFlags.
 
-Rémi Bernon (30):
-      win32u: Introduce a debugstr_size helper to wrap wine_dbgstr_point casts.
-      win32u: Get rid of the framebuffer surface read_desc / draw_desc.
-      win32u: Keep track of the GL drawable target window directly.
-      opengl32/tests: Fix some broken tests on AMD.
-      opengl32/tests: Check that 3.1 context without flags supports deprecated features.
-      win32u: Use a dedicated struct for d3dkmt_sync objects.
-      opengl32: Update registry for GL_MESA_map_buffer_client_pointer.
-      win32u: Create some d3dkmt swapchain objects for remote GL presentation.
-      win32u: Create d3dkmt swapchains in the remote toplevel window process.
-      win32u: Create raw client surface and drawable for remote d3dkmt swapchains.
-      win32u: Check swapchain size changes when trying to acquire images.
-      win32u: Create a mutex and sync object with the swapchain objects.
-      win32u: Create some dummy resources for swapchain objects.
-      winewayland: Remove unnecessary wayland_win_data_get call.
-      win32u: Update the framebuffer surface size on swapchain resize.
-      win32u: Use a timeout when sending a remote swapchain creation message.
-      win32u: Post a message to present a remote swapchain image.
-      server: Use a specific struct for d3dkmt sync objects.
-      server: Pass the keyed_wait list to helper functions.
-      server: Use unsigned __int64 for d3dkmt keyed wait value.
-      win32u: Implement d3dkmt sync CPU wait / signal operations.
-      user32/tests: Check that GetMenuItemRect recomputes the menu bar height.
-      user32/tests: Check that MenuItemFromPoint recomputes the menu bar height.
-      user32/tests: Check that HiliteMenuItem recomputes the menu bar height.
-      user32/tests: Check that other functions don't recompute the menu bar height.
-      win32u: Pass the origin position and width to calc_menu_bar_size.
-      win32u: Use NtUserDrawMenuBarTemp to recompute menu bar height.
-      win32u: Recalculate menu bar layout in find_item_by_coords / GetMenuItemRect.
-      win32u: Recompute invalid menu bar height in select_item.
-      win32u: Always select the item in HiliteMenuItem.
+Stefan Dösinger (3):
+      d3d11/tests: Essentially disable the swapchain readback test.
+      d3d10core/tests: Port test_srgb_copy from d3d11.
+      d3d10core/tests: Update test_swapchain_formats() from d3d11.
 
-Sven Baars (3):
-      dnsapi: Add a missing else (Coverity).
-      gdiplus: Fix a copy-paste error (Coverity).
-      gdiplus: Make sure anchor_path is initialized when calling GdipDeletePath() (Coverity).
+Vibhav Pant (4):
+      msxml6/tests: Add tests for IXmlDocumentStatics.
+      msxml6/tests: Add a minimal test for CreateAttributeNS().
+      gdiplus: Perform final alpha calculation and premultiplication in one pass in SOFTWARE_GdipFillPathAntialiased.
+      gdiplus: Add fast path for drawing to HDC-backed graphics context in SOFTWARE_GdipFillPathAntialiased.
 
-Vasiliy Stelmachenok (1):
-      win32u: Always create OpenGL 3.1 context using compatibility profile.
+Vitaly Lipatov (3):
+      gdiplus: Implement GdipSetPenUnit.
+      gdiplus: Add a stub for GdipGetEncoderParameterList.
+      gdiplus: Implement GdipGetCustomLineCapStrokeCaps.
 
-Vibhav Pant (3):
-      wpnapps: Add stubs for IToastNotificationManagerStatics.
-      wpnapps: Add stubs for IToastNotificationFactory.
-      wpnapps: Add stubs for IToastNotifier.
+Yaroslav Osipov (6):
+      msi: Remove excess string buffer space in MsiConfigureProductExW().
+      d2d1: Add Atlas effect stub.
+      d2d1: Add Tile effect stub.
+      msi/tests: Add tests for patch transform version validation.
+      msi: Fix patch version validation in check_transform_applicable().
+      msi/tests: Add a test for applying a cumulative patch.
 
-Vishnunithyasoundhar S (3):
-      crypt32: Match IP address SANs in SSL hostname check.
-      oleaut32: Fix float mantissa normalization boundary in VARIANT_DI_normalize.
-      comctl32/comboex: Don't pass a NULL string to the CBEN_ENDEDIT notif.
-
-Vitaly Lipatov (10):
-      po: Update Russian translation.
-      gdiplus/tests: Test flattening a translated Bezier curve.
-      gdiplus: Compute the flatness of Bezier curves relative to the start point.
-      gdiplus: Don't loop forever on Bezier curves that can't be flattened.
-      gdiplus/tests: Test strings with a negative layout rectangle.
-      gdiplus: Don't draw strings clipped to an empty layout rectangle.
-      gdiplus: Don't add strings to paths with a negative layout width.
-      gdiplus: Don't measure character ranges in a negative layout rectangle.
-      gdiplus: Reject a negative offset in GdipDrawCurve3() and GdipDrawCurve3I().
-      gdiplus: Close every open figure when converting a path to edges.
-
-Zhiyi Zhang (23):
-      winecoreaudio.drv: Move some helpers.
-      winecoreaudio.drv: Add a get_format_channel_mask() helper.
-      winecoreaudio.drv: Add a ca_get_layout_channel_mask() helper.
-      winecoreaudio.drv: Add a get_device_channel_mask() helper.
-      winecoreaudio.drv: Add a SpatialMixer audio unit to mix input audio when necessary.
-      advapi32: Support more privilege names in LookupPrivilegeValue().
-      advapi32/tests: Add NtCreateToken() tests.
-      ntdll: Create tokens with the specified owner in NtCreateToken().
-      ntdll: Create tokens with the specified primary group in NtCreateToken().
-      server: Create TokenElevationTypeFull tokens by default in the create_token request.
-      ntdll: Rename token_id to auth_id for NtCreateToken().
-      comctl32/tests: Add TTM_ADJUSTRECT tests.
-      comctl32/tooltips: Implement TTM_ADJUSTRECT.
-      services/tests: Add LogonUser() tests.
-      advapi32: Implement LogonUserW() for service accounts.
-      services/tests: Add tests for GetUserName().
-      advapi32: Query WINEUSERNAME directly for the first user account in LookupAccountSidW().
-      advapi32: Forward GetUserNameA() to GetUserNameW().
-      advapi32: Reimplement GetUserNameW() to report the correct username.
-      userenv: Fix the domain size for LookupAccountSidW() in CreateEnvironmentBlock().
-      msv1_0: Fix the username and domain size when calling LookupAccountSidW() in ntlm_SpQueryCredentialsAttributes().
-      advapi32: Specify a domain buffer when calling LookupAccountSidW() in GetUserNameW().
-      userenv: Specify a domain buffer when calling LookupAccountSidW() in GetUserProfileDirectoryW().
+Zhiyi Zhang (1):
+      dwrite: Add more fallback fonts for CJK ranges.
 ```

@@ -65,7 +65,7 @@ C_ASSERT( HEAT_BITS <= 32 );  /* heat_mode is an unsigned int */
 
 /* jdrly/gw2-on-mac#463 */
 #define HEAT_APFLG      (1u << HEAT_BIT_APFLG)
-#define HEAT_CPSR_APFLG 0x08000000u  /* Apple hardware x86 AF, NZCV bit 27 */
+#define HEAT_CPSR_APFLG 0x0c000000u  /* Apple hardware PF and AF, NZCV bits 26 and 27 */
 
 /* The counters and the timers, each as one list: C(<enum name without its prefix>, <the name in
  * the log>). The enum and the names (heat_private.h) both come from it, so they can't fall out of
@@ -355,15 +355,16 @@ static inline void heat_game_prio_exiting( struct thread_data *data )
     if (heat_mode & (HEAT_COUNT | HEAT_GAME_PRIO)) heat_game_prio_thread_gone( data );
 }
 
-/* jdrly/gw2-on-mac#463: preserve Apple hardware AF (NZCV bit 27) in saved ARM64 flags */
+/* jdrly/gw2-on-mac#463: preserve Apple hardware PF and AF (NZCV bits 26 and 27) in saved ARM64 flags */
 static inline ULONG heat_cpsr_user_mask( ULONG mask )
 {
     return (heat_mode & HEAT_APFLG) ? (mask | HEAT_CPSR_APFLG) : mask;
 }
 
-static inline ULONG heat_cpsr_host_mask( ULONG host_mask )
+static inline ULONG heat_restore_pstate( ULONG host, ULONG user, ULONG mask )
 {
-    return (heat_mode & HEAT_APFLG) ? (host_mask & ~HEAT_CPSR_APFLG) : host_mask;
+    mask = heat_cpsr_user_mask( mask );
+    return (host & ~mask) | (user & mask);
 }
 
 /* NtWaitForAlertByThreadId, before its first sleep: TRUE when an alert came during the spin and

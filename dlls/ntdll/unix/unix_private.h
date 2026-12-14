@@ -130,6 +130,8 @@ struct thread_data
     ULONG_PTR    breakpoint_pc;     /* instruction pointer of an x64 breakpoint backed up for the handlers */
     BOOL         fd_cache_locked;   /* the thread holds fd_cache_mutex */
     const struct msync_wait *msync_wait; /* wait the thread has registered with the msync server */
+    void        *abort_jmp;         /* setjmp buffer abort_thread() returns to instead of ending the thread */
+    BOOL         aborted;           /* the thread was killed and ends when its unix call returns */
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
     /* char kernel_stack[] */
@@ -140,6 +142,23 @@ extern pthread_key_t thread_data_key;
 static inline struct thread_data *get_thread_data(void)
 {
     return pthread_getspecific( thread_data_key );
+}
+
+/* On macOS the process main thread runs the Cocoa run loop as a system
+ * thread without a TEB, which nb_threads does not count. It has to outlive
+ * its end on the server side: the main queue and the main run loop stay with
+ * it, and other threads wait for blocks they give it. A thread with a TEB
+ * there, as start_main_thread() runs when the run loop returns, is a thread
+ * like any other. */
+static inline BOOL is_macos_main_thread(void)
+{
+#ifdef __APPLE__
+    struct thread_data *data;
+
+    return pthread_main_np() && (data = get_thread_data()) && !data->teb;
+#else
+    return FALSE;
+#endif
 }
 
 /* thread private data, stored in NtCurrentTeb()->GdiTebBatch */
@@ -223,6 +242,7 @@ extern USHORT *lctable;
 extern SIZE_T startup_info_size;
 extern BOOL is_prefix_bootstrap;
 extern ULONG session_id;
+extern ULONG64 mitigation_options[2];
 extern int main_argc;
 extern char **main_argv;
 extern WCHAR **main_wargv;
@@ -246,6 +266,7 @@ extern void *create_startup_info( const UNICODE_STRING *nt_image, ULONG process_
 extern char *get_alternate_wineloader( WORD machine );
 extern int get_compat_large_address_aware(void);
 extern int get_compat_force_nx(void);
+extern int get_compat_linger_at_exit(void);
 extern NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info );
 extern NTSTATUS load_builtin( struct pe_mapping_info *pe_mapping, USHORT machine,
                               SECTION_IMAGE_INFORMATION *info, void **module, SIZE_T *size,
@@ -271,6 +292,7 @@ extern int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *u
                                int *needs_close, enum server_fd_type *type, unsigned int *options );
 extern int wine_server_receive_fd( obj_handle_t *handle );
 extern void process_exit_wrapper( int status ) DECLSPEC_NORETURN;
+extern void server_linger_at_exit(void);
 extern void server_init_process( struct thread_data *data );
 extern void server_init_process_done(void);
 extern void server_init_thread( struct thread_data *data );
@@ -325,6 +347,7 @@ extern NTSTATUS virtual_relocate_module( void *module );
 extern struct thread_data *virtual_alloc_first_thread_data(void);
 extern void virtual_alloc_first_teb(void);
 extern void virtual_recheck_large_address_space(void);
+extern void virtual_recheck_data_execution_prevention(void);
 extern NTSTATUS virtual_alloc_teb( struct thread_data *data );
 struct thread_data *virtual_alloc_thread_data(void);
 extern void virtual_free_thread_data( struct thread_data *data );
@@ -363,11 +386,6 @@ extern void signal_free_thread( TEB *teb );
 extern void signal_disable_syscall_dispatch(void);
 extern void signal_init_process( TEB *teb );
 extern void DECLSPEC_NORETURN signal_start_thread( PRTL_THREAD_START_ROUTINE entry, void *arg, TEB *teb );
-#if defined(__APPLE__) && defined(__aarch64__)
-extern void enable_custom_x18_abi(void);
-#else
-static inline void enable_custom_x18_abi(void) {}
-#endif
 extern SYSTEM_SERVICE_TABLE KeServiceDescriptorTable[4];
 extern void __wine_syscall_dispatcher(void);
 extern void __wine_syscall_dispatcher_return(void);
@@ -406,6 +424,7 @@ extern NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MA
                                 OBJECT_ATTRIBUTES *attr, ULONG attributes, ULONG sharing, ULONG disposition,
                                 ULONG options, void *ea_buffer, ULONG ea_length );
 extern NTSTATUS get_device_info( int fd, struct _FILE_FS_DEVICE_INFORMATION *info );
+extern void get_random( void *buf, ULONG len );
 extern void init_files(void);
 extern void init_cpu_info(void);
 extern void init_shared_data_cpuinfo( struct _KUSER_SHARED_DATA *data );
@@ -554,24 +573,31 @@ static inline void set_async_iosb( client_ptr_t iosb, NTSTATUS status, ULONG_PTR
      * ===========================       ===========================
      * write buffer
      * write Information
-     * WriteRelease(Status) <--------.
+     * release fence
+     * write Status <----------------.
      *                               |
-     *                               |
-     *                (paired with)  `-> ReadAcquire(Status)
+     *                (paired with)  `-> read Status
+     *                                   acquire fence
      *                                   read Information
+     *
+     * The program may keep the IOSB at any address, and an unaligned
+     * store-release can fault on ARM64 (on Apple CPUs when it spans a
+     * 16-byte boundary), so the release is a fence before a plain store.
      */
 
     if (in_wow64_call())
     {
         IO_STATUS_BLOCK32 *io = wine_server_get_ptr( iosb );
         io->Information = info;
-        WriteRelease( &io->Status, status );
+        __atomic_thread_fence( __ATOMIC_RELEASE );
+        WriteNoFence( &io->Status, status );
     }
     else
     {
         IO_STATUS_BLOCK *io = wine_server_get_ptr( iosb );
         io->Information = info;
-        WriteRelease( &io->Status, status );
+        __atomic_thread_fence( __ATOMIC_RELEASE );
+        WriteNoFence( &io->Status, status );
     }
 }
 
@@ -655,7 +681,10 @@ static inline NTSTATUS map_section( HANDLE mapping, void **ptr, SIZE_T *size, UL
                                0, NULL, size, ViewShare, 0, protect );
 }
 
-static const ULONG cpsr_user_mask = 0xf620fc30;
+static const ULONG cpsr_user_mask = 0xf0200000;
+/* PF, AF and DF of an ARM64EC context, in bits that are RES0 in AArch64 state
+ * (eflags_to_cpsr() in dlls/ntdll/unwind.h); never in the hardware PSTATE */
+static const ULONG cpsr_x64_only_mask = 0x0000c020;
 
 /* LDT definitions */
 
@@ -663,11 +692,13 @@ static const ULONG cpsr_user_mask = 0xf620fc30;
 
 struct ldt_bits
 {
+    unsigned int base;
     unsigned int limit : 24;
     unsigned int type : 5;
     unsigned int granularity : 1;
     unsigned int default_big : 1;
 };
+C_ASSERT( sizeof(struct ldt_bits) == 8 );
 
 #define LDT_SIZE 8192
 
@@ -688,20 +719,21 @@ static inline unsigned int ldt_get_base( LDT_ENTRY ent )
             (unsigned int)ent.HighWord.Bits.BaseHi << 24);
 }
 
-static inline struct ldt_bits ldt_set_limit( struct ldt_bits bits, unsigned int limit )
+static inline struct ldt_bits ldt_set_addr( struct ldt_bits bits, unsigned int base, unsigned int limit )
 {
     if ((bits.granularity = (limit >= 0x100000))) limit >>= 12;
     bits.limit = limit;
+    bits.base = base;
     return bits;
 }
 
-static inline LDT_ENTRY ldt_make_entry( unsigned int base, struct ldt_bits bits )
+static inline LDT_ENTRY ldt_make_entry( struct ldt_bits bits )
 {
     LDT_ENTRY entry;
 
-    entry.BaseLow                   = (WORD)base;
-    entry.HighWord.Bits.BaseMid     = (BYTE)(base >> 16);
-    entry.HighWord.Bits.BaseHi      = (BYTE)(base >> 24);
+    entry.BaseLow                   = (WORD)bits.base;
+    entry.HighWord.Bits.BaseMid     = bits.base >> 16;
+    entry.HighWord.Bits.BaseHi      = bits.base >> 24;
     entry.LimitLow                  = (WORD)bits.limit;
     entry.HighWord.Bits.LimitHi     = bits.limit >> 16;
     entry.HighWord.Bits.Dpl         = 3;
@@ -734,17 +766,17 @@ static inline void ldt_free_entry( WORD sel )
 
 static inline LDT_ENTRY ldt_make_cs32_entry(void)
 {
-    return ldt_make_entry( 0, ldt_set_limit( code_segment, ~0u ));
+    return ldt_make_entry( ldt_set_addr( code_segment, 0, ~0u ));
 }
 
 static inline LDT_ENTRY ldt_make_ds32_entry(void)
 {
-    return ldt_make_entry( 0, ldt_set_limit( data_segment, ~0u ));
+    return ldt_make_entry( ldt_set_addr( data_segment, 0, ~0u ));
 }
 
 static inline LDT_ENTRY ldt_make_fs32_entry( void *teb )
 {
-    return ldt_make_entry( PtrToUlong(teb), ldt_set_limit( data_segment, page_size - 1 ));
+    return ldt_make_entry( ldt_set_addr( data_segment, PtrToUlong(teb), page_size - 1 ));
 }
 
 static inline int is_gdt_sel( WORD sel )

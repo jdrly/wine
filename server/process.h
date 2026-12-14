@@ -22,6 +22,7 @@
 #define __WINE_SERVER_PROCESS_H
 
 #include "object.h"
+#include "wine/rbtree.h"
 
 struct atom_table;
 struct handle_table;
@@ -55,6 +56,7 @@ struct process
     int                  exit_code;       /* process exit code */
     int                  running_threads; /* number of threads running in this process */
     int                  user_threads;    /* number of user threads running in this process */
+    int                  ending_threads;  /* number of its threads that are ending */
     timeout_t            start_time;      /* absolute time at process start */
     timeout_t            end_time;        /* absolute time at process end */
     affinity_t           affinity;        /* process affinity mask */
@@ -65,6 +67,9 @@ struct process
     unsigned int         is_system:1;     /* is it a system process? */
     unsigned int         debug_children:1;/* also debug all child processes */
     unsigned int         is_terminating:1;/* is process terminating? */
+    unsigned int         linger:1;        /* does the unix process outlive the Windows one? */
+    int                  linger_fd;       /* pipe end closed when the linger ends, or -1 */
+    struct list          linger_entry;    /* entry in the list of lingering processes */
     data_size_t          imagelen;        /* length of image path in bytes */
     WCHAR               *image;           /* main exe image full path */
     struct job          *job;             /* job object associated with this process */
@@ -81,9 +86,11 @@ struct process
     obj_handle_t         desktop;         /* handle to desktop to use for new threads */
     struct token        *token;           /* security token associated with this process */
     struct list          views;           /* list of memory views */
+    struct rb_tree       views_tree;      /* rbtree of memory views */
     client_ptr_t         peb;             /* PEB address in client address space */
     struct dir_cache    *dir_cache;       /* map of client-side directory cache */
-    unsigned int         trace_data;      /* opaque data used by the process tracing mechanism */
+    mach_port_t          process_port;    /* mach port of the process task on macOS */
+    mach_port_t          message_port;    /* mach port to send mach messages to the process */
     struct rawinput_device *rawinput_devices;     /* list of registered rawinput devices */
     unsigned int         rawinput_device_count;   /* number of registered rawinput devices */
     const struct rawinput_device *rawinput_mouse; /* rawinput mouse device, if any */

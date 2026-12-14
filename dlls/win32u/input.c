@@ -42,8 +42,6 @@ WINE_DECLARE_DEBUG_CHANNEL(keyboard);
 
 #define HIMETRIC_PER_INCH 2540
 
-static const struct ratio no_dpi;
-
 static const WCHAR keyboard_layouts_keyW[] =
 {
     '\\','R','e','g','i','s','t','r','y',
@@ -620,7 +618,7 @@ BOOL WINAPI NtUserAttachThreadInput( DWORD from, DWORD to, BOOL attach )
     return ret;
 }
 
-static BOOL get_clip_cursor( RECT *rect, struct ratio dpi, MONITOR_DPI_TYPE type )
+static BOOL get_clip_cursor( RECT *rect, UINT dpi, MONITOR_DPI_TYPE type )
 {
     struct object_lock lock = OBJECT_LOCK_INIT;
     const desktop_shm_t *desktop_shm;
@@ -649,9 +647,9 @@ static void update_mouse_coords( INPUT *input )
         RECT rc;
 
         if (input->mi.dwFlags & MOUSEEVENTF_VIRTUALDESK)
-            rc = get_virtual_screen_rect( no_dpi, MDT_DEFAULT );
+            rc = get_virtual_screen_rect( 0, MDT_DEFAULT );
         else
-            rc = get_primary_monitor_rect( no_dpi );
+            rc = get_primary_monitor_rect( 0 );
 
         input->mi.dx = rc.left + ((input->mi.dx * (rc.right - rc.left)) >> 16);
         input->mi.dy = rc.top  + ((input->mi.dy * (rc.bottom - rc.top)) >> 16);
@@ -706,7 +704,7 @@ static BOOL is_clipped_motion( MOUSEINPUT mi )
 {
     RECT rect;
 
-    if (!get_clip_cursor( &rect, no_dpi, MDT_RAW_DPI ) || IsRectEmpty( &rect )) return FALSE;
+    if (!get_clip_cursor( &rect, 0, MDT_RAW_DPI ) || IsRectEmpty( &rect )) return FALSE;
     if (!(mi.dwFlags & MOUSEEVENTF_MOVE) || !(mi.dwFlags & MOUSEEVENTF_ABSOLUTE)) return FALSE;
     return mi.dx == rect.left || mi.dx == rect.right - 1 || mi.dy == rect.top || mi.dy == rect.bottom - 1;
 }
@@ -811,16 +809,16 @@ UINT WINAPI NtUserSendInput( UINT count, INPUT *inputs, int size )
  */
 BOOL WINAPI NtUserSetCursorPos( INT x, INT y )
 {
-    RECT rect = {x, y, x, y};
+    POINT pt = {x, y};
     BOOL ret;
     INT prev_x, prev_y, new_x, new_y;
 
-    rect = map_rect_virt_to_raw( rect, get_thread_dpi() );
+    pt = map_point_virt_to_raw( pt, get_thread_dpi() );
     SERVER_START_REQ( set_cursor )
     {
         req->flags = SET_CURSOR_POS;
-        req->x     = rect.left;
-        req->y     = rect.top;
+        req->x     = pt.x;
+        req->y     = pt.y;
         if ((ret = !wine_server_call( req )))
         {
             prev_x = reply->prev_x;
@@ -844,7 +842,6 @@ BOOL WINAPI NtUserGetCursorPos( POINT *pt )
     BOOL ret = TRUE;
     DWORD last_change = 0;
     NTSTATUS status;
-    RECT rect;
 
     if (!pt) return FALSE;
 
@@ -860,9 +857,7 @@ BOOL WINAPI NtUserGetCursorPos( POINT *pt )
     if (NtGetTickCount() - last_change > 100) ret = user_driver->pGetCursorPos( pt );
     if (!ret) return FALSE;
 
-    SetRect( &rect, pt->x, pt->y, pt->x, pt->y );
-    rect = map_rect_raw_to_virt( rect, get_thread_dpi() );
-    *pt = *(POINT *)&rect.left;
+    *pt = map_point_raw_to_virt( *pt, get_thread_dpi() );
     return ret;
 }
 
@@ -1392,9 +1387,8 @@ INT WINAPI NtUserGetKeyNameText( LONG lparam, WCHAR *buffer, INT size )
     }
     else if (size > 1)
     {
-        HKL hkl = NtUserGetKeyboardLayout( 0 );
-        vkey = NtUserMapVirtualKeyEx( code & 0xff, MAPVK_VSC_TO_VK, hkl );
-        buffer[0] = NtUserMapVirtualKeyEx( vkey, MAPVK_VK_TO_CHAR, hkl );
+        vkey = NtUserMapVirtualKeyEx( code & 0xff, MAPVK_VSC_TO_VK, layout );
+        buffer[0] = NtUserMapVirtualKeyEx( vkey, MAPVK_VK_TO_CHAR, layout );
         len = buffer[0] ? 1 : 0;
     }
     buffer[len] = 0;
@@ -1418,7 +1412,11 @@ INT WINAPI NtUserToUnicodeEx( UINT virt, UINT scan, const BYTE *state,
                       virt, scan, state, str, size, flags, layout );
 
     if (!state || !size) return 0;
-    if ((len = user_driver->pToUnicodeEx( virt, scan, state, str, size, flags, layout )) >= -1) return len;
+    if ((len = user_driver->pToUnicodeEx( virt, scan, state, str, size, flags, layout )) >= -1)
+    {
+        if (!len && str && size) *str = 0;
+        return len;
+    }
 
     if (!(kbd_tables = user_driver->pKbdLayerDescriptor( layout ))) kbd_tables = &kbdus_tables;
     if (scan & 0x8000) str[0] = 0; /* key up */
@@ -2226,7 +2224,7 @@ done:
     if (hwnd)
     {
         if (hwnd == NtUserGetForegroundWindow()) user_driver->pActivateWindow( hwnd, previous );
-        clip_fullscreen_window( hwnd, FALSE );
+        clip_fullscreen_window( hwnd, FALSE, FALSE );
     }
     return TRUE;
 }
@@ -2592,7 +2590,7 @@ BOOL set_ime_composition_rect( HWND hwnd, RECT rect )
 {
     if (!NtUserIsWindow( hwnd )) return FALSE;
     NtUserMapWindowPoints( hwnd, 0, (POINT *)&rect, 2, 0 /* per-monitor DPI */ );
-    rect = map_rect_virt_to_raw( rect, no_dpi /* per-monitor DPI */ );
+    rect = map_rect_virt_to_raw( rect, 0 /* per-monitor DPI */ );
     return user_driver->pSetIMECompositionRect( NtUserGetAncestor( hwnd, GA_ROOT ), rect );
 }
 
@@ -2798,11 +2796,11 @@ static BOOL is_fullscreen( const MONITORINFO *info, const RECT *rect )
  *
  * Turn on clipping if the active window is fullscreen.
  */
-BOOL clip_fullscreen_window( HWND hwnd, BOOL reset )
+BOOL clip_fullscreen_window( HWND hwnd, BOOL reset, BOOL mode_changed )
 {
     struct user_thread_info *thread_info = get_user_thread_info();
     MONITORINFO monitor_info = {.cbSize = sizeof(MONITORINFO)};
-    RECT monitor_rect, window_rect, virtual_rect;
+    RECT monitor_rect, window_rect, virtual_rect, clip_rect;
     DWORD style;
     UINT ctx;
     BOOL ret;
@@ -2826,8 +2824,22 @@ BOOL clip_fullscreen_window( HWND hwnd, BOOL reset )
 
     if (!ret || !is_fullscreen( &monitor_info, &window_rect )) return FALSE;
     if (is_captured_by_system()) return FALSE;
-    if (NtGetTickCount() - thread_info->clipping_reset < 1000) return FALSE;
-    if (!reset && clipping_cursor && thread_info->clipping_cursor) return FALSE;  /* already clipping */
+    /* A display mode change clears the clip, then posts its request. Neither the reset of
+     * the desktop resize, which can reach this thread first, nor a clip of the previous mode
+     * may stop it; a reset still queued is merged into the notification of the new clip.
+     * The cleared clip is the union of the monitors' raw rects, so a clip that does not
+     * contain the monitor's raw rect was set by the application since, and stays. */
+    if (mode_changed)
+    {
+        if (!get_clip_cursor( &clip_rect, 0, MDT_RAW_DPI )) return FALSE;
+        intersect_rect( &clip_rect, &clip_rect, &monitor_rect );
+        if (!EqualRect( &clip_rect, &monitor_rect )) return FALSE;
+    }
+    else
+    {
+        if (NtGetTickCount() - thread_info->clipping_reset < 1000) return FALSE;
+        if (!reset && clipping_cursor && thread_info->clipping_cursor) return FALSE;  /* already clipping */
+    }
 
     if (!grab_fullscreen)
     {
@@ -2851,7 +2863,7 @@ BOOL clip_fullscreen_window( HWND hwnd, BOOL reset )
 BOOL process_wine_clipcursor( HWND hwnd, UINT flags, BOOL reset )
 {
     struct user_thread_info *thread_info = get_user_thread_info();
-    RECT rect, virtual_rect = get_virtual_screen_rect( no_dpi, MDT_RAW_DPI );
+    RECT rect, virtual_rect = get_virtual_screen_rect( 0, MDT_RAW_DPI );
     BOOL empty = !!(flags & SET_CURSOR_NOCLIP);
 
     TRACE( "hwnd %p, flags %#x, reset %u\n", hwnd, flags, reset );
@@ -2868,13 +2880,13 @@ BOOL process_wine_clipcursor( HWND hwnd, UINT flags, BOOL reset )
     if (!grab_pointer) return TRUE;
 
     /* we are clipping if the clip rectangle is smaller than the screen */
-    get_clip_cursor( &rect, no_dpi, MDT_RAW_DPI );
+    get_clip_cursor( &rect, 0, MDT_RAW_DPI );
     intersect_rect( &rect, &rect, &virtual_rect );
     if (EqualRect( &rect, &virtual_rect )) empty = TRUE;
     if (empty && !(flags & SET_CURSOR_FSCLIP))
     {
         /* check if we should switch to fullscreen clipping */
-        if (clip_fullscreen_window( hwnd, TRUE )) return TRUE;
+        if (clip_fullscreen_window( hwnd, TRUE, FALSE )) return TRUE;
         return user_driver->pClipCursor( NULL, FALSE );
     }
 
@@ -2897,7 +2909,7 @@ BOOL WINAPI NtUserGetClipCursor( RECT *rect )
  */
 BOOL WINAPI NtUserClipCursor( const RECT *rect )
 {
-    struct ratio dpi = get_thread_dpi();
+    UINT dpi = get_thread_dpi();
     RECT new_rect;
     BOOL ret;
 
@@ -3188,7 +3200,7 @@ BOOL WINAPI NtUserGetPointerDeviceRects( HANDLE handle, RECT *device_rect, RECT 
         return FALSE;
     }
 
-    rect = get_virtual_screen_rect( no_dpi, MDT_DEFAULT );
+    rect = get_virtual_screen_rect( 0, MDT_DEFAULT );
     SetRect( device_rect, 0, 0, (rect.right - rect.left) * HIMETRIC_PER_INCH / system_dpi,
              (rect.bottom - rect.top) * HIMETRIC_PER_INCH / system_dpi );
     *display_rect = get_virtual_screen_rect( get_thread_dpi(), MDT_DEFAULT );

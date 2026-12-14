@@ -37,6 +37,7 @@
     BOOL pendingMinimize;
     BOOL miniaturizing;
     BOOL restoreWhenMiniaturized;
+    BOOL orderedOutForMinimize;
     BOOL pendingOrderOut;
     BOOL savedVisibleState;
     BOOL drawnSinceShown;
@@ -86,8 +87,6 @@
 
     NSTimeInterval lastDockIconSnapshot;
 
-    BOOL allowKeyRepeats;
-
     BOOL ignore_windowDeminiaturize;
     BOOL ignore_windowResize;
     BOOL fakingClose;
@@ -106,6 +105,9 @@
 @property (readonly, getter=isFakingClose, nonatomic) BOOL fakingClose;
 /* A minimize that Windows asked for has not reached the Dock yet. */
 @property (readonly, nonatomic) BOOL miniaturizing;
+/* Windows has the window minimized, and it was ordered out instead of
+   miniaturized because the application was inactive. */
+@property (readonly, nonatomic) BOOL orderedOutForMinimize;
 /* Set on the main thread when the window is being destroyed. From then on
    the references that events and queries hold may be the last ones. */
 @property (readonly, nonatomic) BOOL closing;
@@ -122,6 +124,7 @@
 
     - (void) postKeyEvent:(NSEvent *)theEvent;
     - (void) postBroughtForwardEvent;
+    - (void) restoreFromOrderOutForMinimize;
 
     - (WineWindow*) ancestorWineWindow;
 

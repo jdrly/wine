@@ -136,6 +136,7 @@ enum macdrv_window_messages
     WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS,
     WM_MACDRV_CREATE_REMOTE_LAYER,
     WM_MACDRV_RELEASE_REMOTE_LAYER,
+    WM_MACDRV_INACTIVE_WINDOW_COMMAND,
     WM_MACDRV_REATTACH_CLIENT_VIEWS,
 };
 
@@ -198,6 +199,7 @@ extern LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 extern BOOL macdrv_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const struct window_rects *rects);
 extern BOOL macdrv_GetWindowStyleMasks(HWND hwnd, UINT style, UINT ex_style, UINT *style_mask, UINT *ex_style_mask);
 extern struct client_surface *macdrv_CreateClientSurface(HWND hwnd, int pixel_format, BOOL raw);
+extern D3DKMT_HANDLE macdrv_CreateD3DKMTResource(D3DDDIFORMAT format, SIZE size, D3DKMT_HANDLE *global);
 extern BOOL macdrv_CreateWindowSurface(HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface);
 extern void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                                     const struct window_rects *new_rects, struct window_surface *surface);
@@ -228,6 +230,10 @@ extern pthread_mutex_t ime_composition_rect_mutex;
 extern void macdrv_ime_set_text(HWND hwnd, CFStringRef text, bool complete,
                                 unsigned int cursor_begin, unsigned int cursor_end, void *update);
 
+/* surface.c */
+
+extern IOSurfaceRef create_io_surface(int width, int height);
+
 /* where the window surface of a toplevel shows above its client views, see update_client_overlay */
 struct client_overlay
 {
@@ -245,6 +251,7 @@ struct macdrv_win_data
     WineWindow         *cocoa_window;
     WineContentView    *client_view;
     struct window_rects rects;                  /* window rects in monitor DPI, relative to parent client area */
+    UINT                rects_dpi;              /* raw DPI of the monitor scale of rects, see update_child_rects */
     HANDLE              drag_event;             /* event to signal that Cocoa-driven window dragging has ended */
     unsigned int        on_screen : 1;          /* is window ordered in? (minimized or not) */
     unsigned int        shaped : 1;             /* is window using a custom region shape? */
@@ -291,15 +298,12 @@ extern void macdrv_handle_event(const macdrv_event *event);
 
 extern void macdrv_window_close_requested(HWND hwnd);
 extern void macdrv_window_frame_changed(HWND hwnd, const macdrv_event *event);
-extern void macdrv_window_got_focus(HWND hwnd, const macdrv_event *event);
-extern void macdrv_window_lost_focus(HWND hwnd, const macdrv_event *event);
-extern void macdrv_app_activated(void);
-extern void macdrv_app_deactivated(void);
+extern bool macdrv_window_got_focus(HWND hwnd, bool requested);
+extern void macdrv_window_lost_focus(HWND hwnd);
 extern void macdrv_app_quit_requested(const macdrv_event *event);
 extern void macdrv_client_surface_presented(const macdrv_event *event);
 extern void macdrv_window_maximize_requested(HWND hwnd);
 extern void macdrv_window_minimize_requested(HWND hwnd);
-extern void macdrv_window_did_minimize(HWND hwnd);
 extern void macdrv_window_did_unminimize(HWND hwnd);
 extern void macdrv_window_brought_forward(HWND hwnd);
 extern void macdrv_window_resize_ended(HWND hwnd);
@@ -311,11 +315,8 @@ extern bool query_resize_size(HWND hwnd, macdrv_query *query);
 extern bool query_resize_start(HWND hwnd);
 extern bool query_min_max_info(HWND hwnd);
 
-extern void macdrv_mouse_button(HWND hwnd, const macdrv_event *event);
-extern void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event);
-extern void macdrv_mouse_moved_raw(HWND hwnd, const macdrv_event *event);
-extern void macdrv_flush_raw_mouse_input(void);
-extern void macdrv_mouse_scroll(HWND hwnd, const macdrv_event *event);
+extern void macdrv_send_mouse_input(HWND hwnd, UINT flags, int x, int y,
+                                    DWORD mouse_data, unsigned long time, const struct raw_mouse *raw);
 extern void macdrv_release_capture(HWND hwnd, const macdrv_event *event);
 
 extern void macdrv_compute_keyboard_layout(struct macdrv_thread_data *thread_data);
@@ -327,6 +328,7 @@ extern HKL macdrv_get_hkl_from_source(TISInputSourceRef input_source);
 extern void macdrv_displays_changed(const macdrv_event *event);
 
 extern void macdrv_UpdateClipboard(void);
+extern void macdrv_update_clipboard_async(void);
 extern bool query_pasteboard_data(HWND hwnd, CFStringRef type);
 extern void macdrv_lost_pasteboard_ownership(HWND hwnd);
 
@@ -357,6 +359,11 @@ static inline LRESULT send_message(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lp
     return NtUserMessageCall(hwnd, msg, wparam, lparam, NULL, NtUserSendMessage, FALSE);
 }
 
+static inline LRESULT send_notify_message(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    return NtUserMessageCall(hwnd, msg, wparam, lparam, NULL, NtUserSendNotifyMessage, FALSE);
+}
+
 static inline LRESULT send_message_timeout(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam,
                                            UINT flags, UINT timeout, PDWORD_PTR res_ptr)
 {
@@ -367,11 +374,11 @@ static inline LRESULT send_message_timeout(HWND hwnd, UINT msg, WPARAM wparam, L
     return res;
 }
 
-static inline HWND get_active_window(void)
+static inline HWND get_active_window(DWORD thread_id)
 {
     GUITHREADINFO info;
     info.cbSize = sizeof(info);
-    return NtUserGetGUIThreadInfo(GetCurrentThreadId(), &info) ? info.hwndActive : 0;
+    return NtUserGetGUIThreadInfo(thread_id, &info) ? info.hwndActive : 0;
 }
 
 static inline HWND get_capture(void)

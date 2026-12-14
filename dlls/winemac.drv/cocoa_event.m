@@ -196,39 +196,9 @@ static const OSType WineHotKeySignature = 'Wine';
             ERR("%s: got error writing to event queue signaling pipe: %s\n", debugstr_cf(self), strerror(errno));
     }
 
-    /* The queued mouse move that a new one can be merged into: the last
-       queued one of the same kind, cursor or raw, for the same window, with
-       only mouse moves of the other kind after it.  The cursor and the raw
-       movement are independent, so merging one past the other changes
-       neither, and the queue stays short while its thread does not process
-       events.  Called with eventsLock held. */
-    - (MacDrvEvent*) mouseMoveMergeTargetFor:(const macdrv_event*)event
-    {
-        BOOL raw = event->type == MOUSE_MOVED_RAW;
-
-        if (event->deliver != INT_MAX) return nil;
-        if (!raw && event->type != MOUSE_MOVED_RELATIVE && event->type != MOUSE_MOVED_ABSOLUTE) return nil;
-
-        for (MacDrvEvent* queued in [events reverseObjectEnumerator])
-        {
-            const macdrv_event* q = queued->event;
-            BOOL queuedRaw = q->type == MOUSE_MOVED_RAW;
-
-            if (q->deliver != INT_MAX) return nil;
-            if (!queuedRaw && q->type != MOUSE_MOVED_RELATIVE && q->type != MOUSE_MOVED_ABSOLUTE) return nil;
-            if (queuedRaw != raw) continue;
-            if (q->window != event->window) return nil;
-            if (!raw && q->mouse_moved.drag != event->mouse_moved.drag) return nil;
-            return queued;
-        }
-
-        return nil;
-    }
-
     - (void) postEventObject:(MacDrvEvent*)event
     {
         NSIndexSet* indexes;
-        MacDrvEvent* lastEvent;
 
         [eventsLock lock];
 
@@ -237,25 +207,7 @@ static const OSType WineHotKeySignature = 'Wine';
         }];
         [events removeObjectsAtIndexes:indexes];
 
-        if ((lastEvent = [self mouseMoveMergeTargetFor:event->event]))
-        {
-            if (event->event->type == MOUSE_MOVED_ABSOLUTE)
-            {
-                lastEvent->event->type = MOUSE_MOVED_ABSOLUTE;
-                lastEvent->event->mouse_moved.x = event->event->mouse_moved.x;
-                lastEvent->event->mouse_moved.y = event->event->mouse_moved.y;
-            }
-            else
-            {
-                lastEvent->event->mouse_moved.x += event->event->mouse_moved.x;
-                lastEvent->event->mouse_moved.y += event->event->mouse_moved.y;
-            }
-
-            lastEvent->event->mouse_moved.time_ms = event->event->mouse_moved.time_ms;
-        }
-        else
-            [events addObject:event];
-
+        [events addObject:event];
         [eventsLock unlock];
 
         [self signalEventAvailable];
@@ -365,31 +317,6 @@ static const OSType WineHotKeySignature = 'Wine';
     - (BOOL) query:(macdrv_query*)query timeout:(NSTimeInterval)timeout
     {
         return [self query:query timeout:timeout flags:0];
-    }
-
-    - (void) resetMouseEventPositions:(CGPoint)pos
-    {
-        MacDrvEvent* event;
-
-        pos = cgpoint_win_from_mac(pos);
-
-        [eventsLock lock];
-
-        for (event in events)
-        {
-            if (event->event->type == MOUSE_BUTTON)
-            {
-                event->event->mouse_button.x = pos.x;
-                event->event->mouse_button.y = pos.y;
-            }
-            else if (event->event->type == MOUSE_SCROLL)
-            {
-                event->event->mouse_scroll.x = pos.x;
-                event->event->mouse_scroll.y = pos.y;
-            }
-        }
-
-        [eventsLock unlock];
     }
 
     - (BOOL) postHotKeyEvent:(UInt32)hotKeyNumber time:(double)time
@@ -743,22 +670,6 @@ static void release_window(WineWindow* window)
 }
 
 /***********************************************************************
- *              release_window_set
- *
- * Drop a set of windows.  The set may hold windows of other threads
- * in any state, so off the main thread it is released there.
- */
-static void release_window_set(NSMutableSet* windows)
-{
-    if (windows && ![NSThread isMainThread])
-        OnMainThreadAsync(^{
-            [windows release];
-        });
-    else
-        [windows release];
-}
-
-/***********************************************************************
  *              macdrv_release_event
  *
  * Decrements the reference count of an event.  If the count falls to
@@ -780,9 +691,6 @@ void macdrv_release_event(macdrv_event *event)
             case QUERY_EVENT:
             case QUERY_EVENT_NO_PREEMPT_WAIT:
                 macdrv_release_query(event->query_event.query);
-                break;
-            case WINDOW_GOT_FOCUS:
-                release_window_set((NSMutableSet*)event->window_got_focus.tried_windows);
                 break;
         }
 

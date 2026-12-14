@@ -1,25 +1,24 @@
 # My Wine fork as a patch series
 
 - Fork: jdrly/wine, branch `gw2-on-mac`.
-- Base: athei/wine `501796b0ed1` (wine-11.21-54), the commit Mach9 0.4.0's engine was built from,
-  with the lightweight tag `engine-0.4.0`.
-- Head the topic table was written against: `c8d41f337ee` (#55), 2026-11-26. #56 to #69 came
-  after it and have their lines in `series-topics`, and two topics were dropped on 2026-11-27
-  (below). The #488 `upstream-picks` commit takes `upstream-picks` in `series-topics` once
-  merged.
-- Series branch: `series/2026-11-26`.
+- I build on athei/wine `af7a71d3524` (wine-12.0-rc1-76), Mach9 0.7.0, protocol 996.
+- I verified the old inventory at `c574df23723` after putting #70 (`bb219181788`) in
+  `upstream-picks`. The 75 commits gave 195 slices. Both the series and its replay on
+  `501796b0ed1` gave the original tree `f0da01c554ab`.
+- I ported 21 commits in 18 topics. The engine now has `upstream-picks` (#55 and #70)
+  and `macdrv-restore`. I kept `win32u` and `macdrv-calls` out (ADR 0024).
+- I use the engine's builtin unixlib lifetime handling. My `dlopen-fix` protects the
+  by-name path. My `apflg` adds both hardware bits to Wine 12's user mask when enabled.
+  My `macdrv-surface` uses the engine's IOSurface copy and skips equal frames on request.
+- I keep the entire previous line through `c574df23723` under the second parent of the
+  engine move (MOVING.md §3b). I skip its 216 non-merge commits, including both
+  `upstream-picks` entries. The script skips merges itself.
 
-The workspace's ADR 0015 makes each of my forks a curated patch series. This file is the series of
-this one: every commit in `501796b0ed1..gw2-on-mac` with its topic, and the rules that cut those
-commits into one or a few commits per topic on a `series/…` branch. That branch's tree equals
-`gw2-on-mac`'s. It is the same code cut differently, and nothing on it is dropped.
+## Historical topic decisions on Mach9 0.4.0
 
-148 commits are in `501796b0ed1..c8d41f337ee`. 59 are what I carry on the engine's commit. The
-other 89 are the 0.3.1 line, which the move to 0.4.0 kept reachable under a merge, and the two
-merges of that move. The counts below are those 148: the four commits after them and the drop's
-commit aren't in the table.
-
-## Topics
+I wrote the tables below against `c8d41f337ee` (#55) on 2026-11-26 and added later
+decisions through #70. The counts and drop trials describe that line. For the current
+hooks and defaults I use `UPSTREAM.md` and `SWITCHES.md` under `.github/gw2/`.
 
 How to read the columns:
 
@@ -105,7 +104,7 @@ A clean drop of a topic with a switch still leaves the switch's lines in `macdrv
 variable nothing acts on. They go in a small commit after the drop. Whether the rest builds
 without the topic is the first run's answer after the drop.
 
-## The series branch
+## The original series branch on 0.4.0
 
 The commits that aren't merges and aren't in a skipped topic are cut by the rules below: a commit's
 files under a rule's paths go to that rule's topic, whatever the commit's own topic, so the CI,
@@ -154,168 +153,243 @@ My workspace's replay script reads these blocks by their fence label. Paths are 
 matches `/` too, and the first rule that matches wins.
 
 ```series-topics
-ce7fd783e3bb29a0153188b31dac337ef1a9cc17 ci
-ce040beff191d80d1577918a4a66f040a0e5d38f ci
-e81da113fde21fe4b9e700ed57ee7f669729681e job-wakes
-b84839b8477ec9b54f6efc13b93829fcf67a7683 ci
-7852d5024506916bff8d81cfcfeb680fae107308 ci
-ba52d6f2f804f1af56050cd3a0b0b549ea51f8c2 tests
-911a658d7ee6758e8fb4790cda842419fef3256e ci
-c6060f6028ed9f156a3f4b7150ddc19a21f11c1c msync-fixes
-abfdb233b7b5d7e1f6c15593a706faae0ee4ecc4 event-pool
-0868c214fd5a64b6a66e4ccf7b59a29824d6303e ci
-e605aa72e0ca886b63001cac2d7b86121d04bd88 spins
-cd781e42de04e7a64f2fb777e48cec69641db29a sampler
-03f83f03340a06a6b03ea2ec967c15987bc3163f ci
-d2c66daaf10553865861349e920113bcb48f66af macdrv-surface
-e28f8ece5ec67e502032c3084188c5c3593aea9c counters
-cb454608a28a4167aac2d8674f027cf90d2de377 ci
-7b2d968412d56f5796ec9d210875af4ae99bf22b ci
-1243c26fee1397a03e0c0c10cd6e751bf7391814 macdrv-mouse-scale
-4b08126887d223156725b4146b1725fe9b426867 win32u
-9d27908697a319b9fd48bcb834d2fa4b20a0a4a9 counters
-29eae08c7884e3c40b106f23296b4feec160dd1f msync-fixes
-d49586f7bc6fb8649f19a5ff9e97bd0dff0d9e32 sampler
-6860c47cf7a804d1f083a97d5d3e1ec7de1ed0d8 macdrv-calls
-3ce1c9ff6120bd6aee517ae774cb7ad18996353f tests
-e990b74e8ca34b8b673d5db73eade9b330a3a96e ci
-45a316f14cdc8ddf8826e27d8901739de268d13d heat-core
-2d4b1172acd7308341de2d025a8f151fe6c14aa2 sampler
-7b566fdae7d068795880827d1cda24a1cf696cd6 tests
-53095008e2385588cc1d58a1109b2aad8c416c22 tests
-f8165d5df4351f065708733c79eb58135ac7fbce tests
-2d4007c5cd6a419e427084180a7f6ef66d5909b8 macdrv-restore
-1c3a4c523756d92d5c7644a9c36a5b577de1b426 tests
-833419664604196d5b75ea083248b7314382193f ci
-2e880b4f36019f33c0e86de3dfa3b24636ab9da7 ci
-ddd71529d531e2095c4180c0bf95f317275d7f52 counters
-a986cf29d9186ca6f2ddb7997b9756dfa0c83391 msync-fixes
-2622db762cced829038a8b8e22484e9d624f49df tests
-832bad20698f9b255cec6a0b6992381e24e4b24c heat-core
-6cb27a4e37f015bbca108521b0a01e1e53e58a3f counters
-aab554f0c2eb4d2ab429cf772e6265ec1cccc045 docs
-6ad945df4ac0b6685a9debacc949273c12dfb74e tests
-41ce92970dc3374f77759e2031429644cde50af3 ci
-056c2843382da3ca48b1bed24ee51b26733c332a ci
-4c5b18099596e590dc701f2ddd6f2e5f853daad8 ci
-915a55ea7bf5e1d91c21f94f82c0222122c76820 tests
-3a891dc144c66b8bf0c30d919ccae69750f7fbbb ci
-4e625a2756e7763ebf59b469d46411e2ad452d16 docs
-af2deec54242e57516593f116f89be02839e6eb9 job-wakes
-2539e95c96850e26cc61f601959e3d3499d53e68 ci
-36a40c29fbd283acc74397ab7286abd441dcd138 docs
-f709c4cc012aac39c068712811495794e1b5e665 engine-pins
-1d7f76939208e0d7f6e7c4b19f5659f2f171bca0 macdrv-calls
-f61569d1fa5fd946747a692aa1ce231c9a265713 event-pool
-fee426fb73860a6d1661efeb58821dcbb1f80d31 ci
-d377654f9d1fce4e14d8045bac641487e67e57dc docs
-82619942fd5a16c4c171c0e2f8a857566443710f kept-0.3.1-history
-c80227811cd7d066f2545d4c35e0dcec7c964a6b kept-0.3.1-history
-99e5377924f2af7b0d8511f207a0ed108e7e0512 kept-0.3.1-history
-684731797b1d92a1e635fe22ce76a3c73ccac6e4 kept-0.3.1-history
-2801791df0ecdb84475ebeedd26ce049ebad2919 kept-0.3.1-history
-6fc9a25f932551f415936d5b65ce0af7f1594163 kept-0.3.1-history
-a9ffb3d78947d5f852e56275cac08f6d7b4a86ec kept-0.3.1-history
-729b21e4f6a90a5b98928897749b5dbfc08b49dd kept-0.3.1-history
-d77bb4c3c36ff8050886ab09e4dfed1169494eb4 kept-0.3.1-history
-0ae2cd6ac966b363b4ec83ee1d3d8428845c8717 kept-0.3.1-history
-f6a80b4920fb32b5623c3e188d49c1f43eb9f06a kept-0.3.1-history
-82f5a15e1e3a3db54809a00fd1c828af91fdf641 kept-0.3.1-history
-f1f66d9fc741f5bab57dab04ae7ec542f4db9bff kept-0.3.1-history
-7e2f29a0abe23be24e9b15275335a4471450026f kept-0.3.1-history
-105dd1b1197b08a97571444573bb385aa627ef57 kept-0.3.1-history
-fb1d0214505382ea10c95be79b8d7317b1a095eb kept-0.3.1-history
-da3e6ec92bc14825ab8092726226b0a5d13216cc kept-0.3.1-history
-7ef93f79326f2caade6b16b0d0f20ef2abc4ab43 kept-0.3.1-history
-1b8e611a25bb4d6b2186fb2a13346ae1de0374e5 kept-0.3.1-history
-5ac13b02c170107bb26b1b11817b006be397223e kept-0.3.1-history
-e75ab5b88b8aaf9422451932ec58c6a5104ab926 kept-0.3.1-history
-e77f838d6e9a383281e132e055350afda9ddcc1b kept-0.3.1-history
-4002a640a8809633cd12d0ca21a902795abd320d kept-0.3.1-history
-f60b737750a82d1a21f7ad2ea1daa5981e6cc38a kept-0.3.1-history
-f41d34f8021a5cfa3cf61b16fa0d0b05013160b0 kept-0.3.1-history
-88912bf8fce7ddf5145852f1c9a24ca533fb2683 kept-0.3.1-history
-8fcdfea7d0e675280a7d52b749ae85244ca2b300 kept-0.3.1-history
-24bcb90aeaa25424323928d2a1e91c9a4240acb4 kept-0.3.1-history
-2355e407038e798096474e146103543e5867ca6d kept-0.3.1-history
-5e4fa0028da5305875ead2621651f6cd5d0b94ac kept-0.3.1-history
-25aa72fde3d8a0f46c94a1579982bd6a97b4a240 kept-0.3.1-history
-05740a91e3a32009a5975bf5864a123b5c197058 kept-0.3.1-history
-df9a40146ec76bf682dbec33bc9495a5b9bca55c kept-0.3.1-history
-53def89293adfe1a62c43ef46abe80a536e9ca49 kept-0.3.1-history
-2fcc7139e340a4061bfd7aff9b02f4b2d5b0479b kept-0.3.1-history
-3b0cfe652d00bf64608713ce6e5a4ad1714e0501 kept-0.3.1-history
-21ec9b8a8805bc9c4e9243db512f10f54031e5b8 kept-0.3.1-history
-e453c3afe8257c3658685532b91bd2f80e460d06 kept-0.3.1-history
-8bfe1cee48e32b43d4cd2dd4a63c1164ba83045c kept-0.3.1-history
-e3334049c55fb9fde7cc4c10c264d46e504b1d06 kept-0.3.1-history
-3a201be7b1cd6e6fd6136278807e628b3341473c kept-0.3.1-history
-f6097722b998ed3ffd130cd17132fc19835799ad kept-0.3.1-history
-cba04c550cfe180acacca31ce7102f0e7e9e6e0c kept-0.3.1-history
-683e2f123e4b36dcefeacb9bfd701865fbb0b3ef kept-0.3.1-history
-361daafb1aaac427aaa058bfd20bd8a17e957bab kept-0.3.1-history
-86f2dda8e282e59074bc2151bd5297e6bb831a48 kept-0.3.1-history
-e53c4ea6385bb4122f42d2d1fdcc56e84a56be3e kept-0.3.1-history
-1250bbe9817fbe6252d51368d7997be73522ae08 kept-0.3.1-history
-3b95f7f2dc036a6fd965005d022c9f52c0311c0b kept-0.3.1-history
-d831f808236c80a55da41ca1352d6b48e1af1eab kept-0.3.1-history
-b496e499a640767d4c02dcd5f1758f312bd024b1 kept-0.3.1-history
-bdf36d3cab07da0cd3ff2dc6284a8072dc79a05b kept-0.3.1-history
-b7d314dffc333ea57d68214d2c2b36f2b6dd9eb0 kept-0.3.1-history
-8752da04c30d76e489adee08fb36707632c7504b kept-0.3.1-history
-41ca59151dc948966ed465519d7584c6fdb3d57d kept-0.3.1-history
-29db621e1877b50d5c69fb6af205b0b42d14f9ab kept-0.3.1-history
-472d77743682adff9cad62abee48d8b9154b3a04 kept-0.3.1-history
-ebeb45098999e1c8a2492c5f5b4a2e7a1d609753 kept-0.3.1-history
-e4b3c1e3cd69109999b800fb6eb3aec9cf3c4ef2 kept-0.3.1-history
-d854fb294ae4e7ab130ffa4ba4e97f8d42b32004 kept-0.3.1-history
-8e8931b4244b75379bab7c31122233147062448d kept-0.3.1-history
-198d884e2f8509fab67db99a529c5cfacbc14018 kept-0.3.1-history
-6d2623ab5f035f5955d01d41ad96d9b858c0cab6 kept-0.3.1-history
-f4c7da17451dee254f5850330ce75efa8c1935cb kept-0.3.1-history
-02f49072169eaac67deec749324156a446d33d24 kept-0.3.1-history
-7d97ef7c0e50a486c9e096becc5c7787454d31a6 kept-0.3.1-history
-8384433b85624e749f171665832d99dd0d569e48 kept-0.3.1-history
-3fed5c1791bc05aa677a7fe9ee1edc0aeded87bc kept-0.3.1-history
-c57a43e6869807ce07c825c0eac389765c7c3231 kept-0.3.1-history
-f2d809d95a1992fe8a4162f6a03df063845e563c kept-0.3.1-history
-02e36e1b0d47cfb780a81a2a7348bfdded713b5f kept-0.3.1-history
-7c1ab3e1cb5ecd8a37609035bb788f764c796bf2 kept-0.3.1-history
-30c65fd5a6dcb19e76f2c1ae73de70c3bd782938 kept-0.3.1-history
-15172b2c0a8f91eef4a1859e7015b4d9dbf8e39d kept-0.3.1-history
-08ecd6aad550c8160a01519ad76a88a90bd56ce5 kept-0.3.1-history
-d839d05b1f68ccf6beb14b0ba436ae342a37d91a kept-0.3.1-history
-64ad314cbc0aaf73b0b72148cf58f17c59ace4a2 kept-0.3.1-history
-73344e9b1f6f306a35cd03752994650d30ced9be kept-0.3.1-history
-c2b78d4953461cc0b625bfe8ce7108495c620758 kept-0.3.1-history
-de45517d729811de0b9565eb7e5d55f5533c250c kept-0.3.1-history
-82efd2c7e136b47677d03cc5fe9cf72c9b803653 kept-0.3.1-history
-1f7ef153b2b884ef2844bdfce927f19bcf8c3ce0 kept-0.3.1-history
-b094e4ac3b29cb175ee3c33eed2223d2ea7caf97 kept-0.3.1-history
-cdfb47e84d852d6ebe4a4bb95ff63ace94da863a kept-0.3.1-history
-cc8f1a453d1bca0147cc34e39d9e77b5c3b1afe1 kept-0.3.1-history
-07a13e9418f6a881de21ffa7878bd0faf94a4f70 kept-0.3.1-history
-4e55fb228c016cda5cd0c3bdd62d4aca8348a6d3 kept-0.3.1-history
-9bcdcdd304850dd4a6ad06472d71769ac31c5275 engine-move-merges
-5e7bde79c2a5eedd4e8bd14d7f5ce83d1863a324 engine-move-merges
-43e22bdc25bb9bb00a16b9e5685e98836de080f3 dlopen-fix
-b4937621f4e5a045955074d0d64e163569556a2c tests
-63f5aa66d5d14b07e390f962b7089693749436ab tests
+6e14a17e88bbb6f93b5c9ad720ad58397ce455bb kept-0.4.0-history
+0c5031dbc09e021d8762051c9b4e889c1c9327c1 kept-0.4.0-history
+1c08a4fbc176dfc5446b43e57f810f6f570a45c4 kept-0.4.0-history
+3e34ade105ef0d2918b7038bee92e0e0dd0f82f3 kept-0.4.0-history
+6dd879b8e841503ad5d2c602a247a90a0f94183e kept-0.4.0-history
+4bb74d836a1703d7decc8193a75b1cf2e01ef3ef kept-0.4.0-history
+6639657b2414efe0301fbf059255c6305d2738a7 kept-0.4.0-history
+959be339348bd728a231925c7a6bb053e1ea68db kept-0.4.0-history
+353d995a733c2b57b04160cb3b6e40a401418a10 kept-0.4.0-history
+70b2f66d2599355c2cb7ef9efba7e2a839e494e4 kept-0.4.0-history
+cf8b5960761df332a05c1001f4d8781bfbc50ef5 kept-0.4.0-history
+bd69e214678be99774c018a61f8b73de3a6f0ef9 kept-0.4.0-history
+7b73e208352db20f03a4daf6d407704c9b9aafc7 kept-0.4.0-history
+01e839961ecdb1f3fd0f3e557d47d015a6409446 kept-0.4.0-history
+63f52d4f296a5a358afdbc051239fc2b687845eb kept-0.4.0-history
+eebdb27a0e08e809a3aa382b713d5d32cb7a1ca5 kept-0.4.0-history
+d7d3ecde8afefd9364e659051829282e6249839d kept-0.4.0-history
+7e046c91ce3239b7ef59d215ba67231f36d194a6 kept-0.4.0-history
+8d4173524fc76ac91e837841d74d5af057855fcf kept-0.4.0-history
+08f57c0bab15eab9f2f79b69aca2fc2cfd182e72 kept-0.4.0-history
+eb4837e44653273615e65146e602a6c371db4394 kept-0.4.0-history
+26853fa6b15ce380cf0210c698ef69433b56adde kept-0.4.0-history
+e6c1f8d7b6dcf4aa2a831b7a6c00b5921310456c kept-0.4.0-history
+e225de134e09da6c9a54c3900627f7c65411b2b5 kept-0.4.0-history
+566d28fe479cf034ac01d20c26437a05778b2907 kept-0.4.0-history
+ea7559ad24354228ceb63cc05e7566c67bd6542d kept-0.4.0-history
+5a5957fa3f65e340a4ce472a6ab27bb14eb026c5 kept-0.4.0-history
+f41800347000fecb1d940bd93e602808f0914a2e kept-0.4.0-history
+4785211c9ed8171a2a2f6f2c79d7008cbc50a75a kept-0.4.0-history
+02d739ffb94e91529ea8e0e8720ab1bb43f16490 kept-0.4.0-history
+44578c7296512b57384f3a5e3872bb908159718d kept-0.4.0-history
+7fa60f574cf9ff3e7a4e866c763fa961c4d81b79 kept-0.4.0-history
+ed2ff42d26d3540ee04b68fc92cf4cf62a63744a kept-0.4.0-history
+4fc900cc21678362afed8d2fd2ed253acd296cf8 kept-0.4.0-history
+8a2cfa4927f2ccf318df565391b3aeb567b237f0 kept-0.4.0-history
+2315ad473d6a1e3b80992dd5ff875823259df7a7 kept-0.4.0-history
+a48ac7a01eeb7be5a9fe56708e9a5f66c064eebe kept-0.4.0-history
+85b5f40439403ce2505b4e3a1e6f6e03363700fa kept-0.4.0-history
+68ba63608bfb41507b01f512de545c410c8fd1ef kept-0.4.0-history
+0e76c397ea21d088d4d0c712e4577c019eaba59e kept-0.4.0-history
+fe6a567bf63713ac7786ba702050812e77980c4b kept-0.4.0-history
+0a62fa548a90d565cfb4933302dbc3faaad77fcf kept-0.4.0-history
+dbf65222f89cc89ebd5ceed8704f5d52e2f5eaa5 kept-0.4.0-history
+d39d8ae5dc4cbb07279e6ba9eda6f2c14e8b0e13 kept-0.4.0-history
+d8465c5c039fb2794078caa9e05f7558a41bb8ed kept-0.4.0-history
+9109279c742acd5fab93684693a049f0b240159d kept-0.4.0-history
+dc0de4c31c304ff861a2b727c430b3f3a6c2a1d4 kept-0.4.0-history
+787cd15bac9ba71d6f705221614ae971289291e1 kept-0.4.0-history
+93e47dbe874b806d6a34400150685dfbb9a43068 kept-0.4.0-history
+855e5037776c1349c87792abdcce629fcf07e8cb kept-0.4.0-history
+f7a2ed8c8a4c172c07b331cc34ddcfb27cf235ee kept-0.4.0-history
+f945c2cf8a1c48dd56f448c4f747848858d33212 kept-0.4.0-history
+3769e01ca41a8112463e6f40594277735ca1e221 kept-0.4.0-history
+501796b0ed15759127c2a5f415d31570cdee34f3 kept-0.4.0-history
+ce7fd783e3bb29a0153188b31dac337ef1a9cc17 kept-0.4.0-history
+ce040beff191d80d1577918a4a66f040a0e5d38f kept-0.4.0-history
+e81da113fde21fe4b9e700ed57ee7f669729681e kept-0.4.0-history
+b84839b8477ec9b54f6efc13b93829fcf67a7683 kept-0.4.0-history
+7852d5024506916bff8d81cfcfeb680fae107308 kept-0.4.0-history
+ba52d6f2f804f1af56050cd3a0b0b549ea51f8c2 kept-0.4.0-history
+911a658d7ee6758e8fb4790cda842419fef3256e kept-0.4.0-history
+c6060f6028ed9f156a3f4b7150ddc19a21f11c1c kept-0.4.0-history
+abfdb233b7b5d7e1f6c15593a706faae0ee4ecc4 kept-0.4.0-history
+0868c214fd5a64b6a66e4ccf7b59a29824d6303e kept-0.4.0-history
+e605aa72e0ca886b63001cac2d7b86121d04bd88 kept-0.4.0-history
+cd781e42de04e7a64f2fb777e48cec69641db29a kept-0.4.0-history
+03f83f03340a06a6b03ea2ec967c15987bc3163f kept-0.4.0-history
+d2c66daaf10553865861349e920113bcb48f66af kept-0.4.0-history
+e28f8ece5ec67e502032c3084188c5c3593aea9c kept-0.4.0-history
+cb454608a28a4167aac2d8674f027cf90d2de377 kept-0.4.0-history
+7b2d968412d56f5796ec9d210875af4ae99bf22b kept-0.4.0-history
+1243c26fee1397a03e0c0c10cd6e751bf7391814 kept-0.4.0-history
+4b08126887d223156725b4146b1725fe9b426867 kept-0.4.0-history
+9d27908697a319b9fd48bcb834d2fa4b20a0a4a9 kept-0.4.0-history
+29eae08c7884e3c40b106f23296b4feec160dd1f kept-0.4.0-history
+d49586f7bc6fb8649f19a5ff9e97bd0dff0d9e32 kept-0.4.0-history
+6860c47cf7a804d1f083a97d5d3e1ec7de1ed0d8 kept-0.4.0-history
+3ce1c9ff6120bd6aee517ae774cb7ad18996353f kept-0.4.0-history
+e990b74e8ca34b8b673d5db73eade9b330a3a96e kept-0.4.0-history
+45a316f14cdc8ddf8826e27d8901739de268d13d kept-0.4.0-history
+2d4b1172acd7308341de2d025a8f151fe6c14aa2 kept-0.4.0-history
+7b566fdae7d068795880827d1cda24a1cf696cd6 kept-0.4.0-history
+53095008e2385588cc1d58a1109b2aad8c416c22 kept-0.4.0-history
+f8165d5df4351f065708733c79eb58135ac7fbce kept-0.4.0-history
+2d4007c5cd6a419e427084180a7f6ef66d5909b8 kept-0.4.0-history
+1c3a4c523756d92d5c7644a9c36a5b577de1b426 kept-0.4.0-history
+833419664604196d5b75ea083248b7314382193f kept-0.4.0-history
+2e880b4f36019f33c0e86de3dfa3b24636ab9da7 kept-0.4.0-history
+ddd71529d531e2095c4180c0bf95f317275d7f52 kept-0.4.0-history
+a986cf29d9186ca6f2ddb7997b9756dfa0c83391 kept-0.4.0-history
+2622db762cced829038a8b8e22484e9d624f49df kept-0.4.0-history
+832bad20698f9b255cec6a0b6992381e24e4b24c kept-0.4.0-history
+6cb27a4e37f015bbca108521b0a01e1e53e58a3f kept-0.4.0-history
+aab554f0c2eb4d2ab429cf772e6265ec1cccc045 kept-0.4.0-history
+6ad945df4ac0b6685a9debacc949273c12dfb74e kept-0.4.0-history
+41ce92970dc3374f77759e2031429644cde50af3 kept-0.4.0-history
+056c2843382da3ca48b1bed24ee51b26733c332a kept-0.4.0-history
+4c5b18099596e590dc701f2ddd6f2e5f853daad8 kept-0.4.0-history
+915a55ea7bf5e1d91c21f94f82c0222122c76820 kept-0.4.0-history
+3a891dc144c66b8bf0c30d919ccae69750f7fbbb kept-0.4.0-history
+4e625a2756e7763ebf59b469d46411e2ad452d16 kept-0.4.0-history
+af2deec54242e57516593f116f89be02839e6eb9 kept-0.4.0-history
+2539e95c96850e26cc61f601959e3d3499d53e68 kept-0.4.0-history
+36a40c29fbd283acc74397ab7286abd441dcd138 kept-0.4.0-history
+f709c4cc012aac39c068712811495794e1b5e665 kept-0.4.0-history
+1d7f76939208e0d7f6e7c4b19f5659f2f171bca0 kept-0.4.0-history
+f61569d1fa5fd946747a692aa1ce231c9a265713 kept-0.4.0-history
+fee426fb73860a6d1661efeb58821dcbb1f80d31 kept-0.4.0-history
+d377654f9d1fce4e14d8045bac641487e67e57dc kept-0.4.0-history
+82619942fd5a16c4c171c0e2f8a857566443710f kept-0.4.0-history
+c80227811cd7d066f2545d4c35e0dcec7c964a6b kept-0.4.0-history
+99e5377924f2af7b0d8511f207a0ed108e7e0512 kept-0.4.0-history
+684731797b1d92a1e635fe22ce76a3c73ccac6e4 kept-0.4.0-history
+2801791df0ecdb84475ebeedd26ce049ebad2919 kept-0.4.0-history
+6fc9a25f932551f415936d5b65ce0af7f1594163 kept-0.4.0-history
+a9ffb3d78947d5f852e56275cac08f6d7b4a86ec kept-0.4.0-history
+729b21e4f6a90a5b98928897749b5dbfc08b49dd kept-0.4.0-history
+d77bb4c3c36ff8050886ab09e4dfed1169494eb4 kept-0.4.0-history
+0ae2cd6ac966b363b4ec83ee1d3d8428845c8717 kept-0.4.0-history
+f6a80b4920fb32b5623c3e188d49c1f43eb9f06a kept-0.4.0-history
+82f5a15e1e3a3db54809a00fd1c828af91fdf641 kept-0.4.0-history
+f1f66d9fc741f5bab57dab04ae7ec542f4db9bff kept-0.4.0-history
+7e2f29a0abe23be24e9b15275335a4471450026f kept-0.4.0-history
+105dd1b1197b08a97571444573bb385aa627ef57 kept-0.4.0-history
+fb1d0214505382ea10c95be79b8d7317b1a095eb kept-0.4.0-history
+da3e6ec92bc14825ab8092726226b0a5d13216cc kept-0.4.0-history
+7ef93f79326f2caade6b16b0d0f20ef2abc4ab43 kept-0.4.0-history
+1b8e611a25bb4d6b2186fb2a13346ae1de0374e5 kept-0.4.0-history
+5ac13b02c170107bb26b1b11817b006be397223e kept-0.4.0-history
+e75ab5b88b8aaf9422451932ec58c6a5104ab926 kept-0.4.0-history
+e77f838d6e9a383281e132e055350afda9ddcc1b kept-0.4.0-history
+4002a640a8809633cd12d0ca21a902795abd320d kept-0.4.0-history
+f60b737750a82d1a21f7ad2ea1daa5981e6cc38a kept-0.4.0-history
+f41d34f8021a5cfa3cf61b16fa0d0b05013160b0 kept-0.4.0-history
+88912bf8fce7ddf5145852f1c9a24ca533fb2683 kept-0.4.0-history
+8fcdfea7d0e675280a7d52b749ae85244ca2b300 kept-0.4.0-history
+24bcb90aeaa25424323928d2a1e91c9a4240acb4 kept-0.4.0-history
+2355e407038e798096474e146103543e5867ca6d kept-0.4.0-history
+5e4fa0028da5305875ead2621651f6cd5d0b94ac kept-0.4.0-history
+25aa72fde3d8a0f46c94a1579982bd6a97b4a240 kept-0.4.0-history
+05740a91e3a32009a5975bf5864a123b5c197058 kept-0.4.0-history
+df9a40146ec76bf682dbec33bc9495a5b9bca55c kept-0.4.0-history
+53def89293adfe1a62c43ef46abe80a536e9ca49 kept-0.4.0-history
+2fcc7139e340a4061bfd7aff9b02f4b2d5b0479b kept-0.4.0-history
+3b0cfe652d00bf64608713ce6e5a4ad1714e0501 kept-0.4.0-history
+21ec9b8a8805bc9c4e9243db512f10f54031e5b8 kept-0.4.0-history
+e453c3afe8257c3658685532b91bd2f80e460d06 kept-0.4.0-history
+8bfe1cee48e32b43d4cd2dd4a63c1164ba83045c kept-0.4.0-history
+e3334049c55fb9fde7cc4c10c264d46e504b1d06 kept-0.4.0-history
+3a201be7b1cd6e6fd6136278807e628b3341473c kept-0.4.0-history
+f6097722b998ed3ffd130cd17132fc19835799ad kept-0.4.0-history
+cba04c550cfe180acacca31ce7102f0e7e9e6e0c kept-0.4.0-history
+683e2f123e4b36dcefeacb9bfd701865fbb0b3ef kept-0.4.0-history
+361daafb1aaac427aaa058bfd20bd8a17e957bab kept-0.4.0-history
+86f2dda8e282e59074bc2151bd5297e6bb831a48 kept-0.4.0-history
+e53c4ea6385bb4122f42d2d1fdcc56e84a56be3e kept-0.4.0-history
+1250bbe9817fbe6252d51368d7997be73522ae08 kept-0.4.0-history
+3b95f7f2dc036a6fd965005d022c9f52c0311c0b kept-0.4.0-history
+d831f808236c80a55da41ca1352d6b48e1af1eab kept-0.4.0-history
+b496e499a640767d4c02dcd5f1758f312bd024b1 kept-0.4.0-history
+bdf36d3cab07da0cd3ff2dc6284a8072dc79a05b kept-0.4.0-history
+b7d314dffc333ea57d68214d2c2b36f2b6dd9eb0 kept-0.4.0-history
+8752da04c30d76e489adee08fb36707632c7504b kept-0.4.0-history
+41ca59151dc948966ed465519d7584c6fdb3d57d kept-0.4.0-history
+29db621e1877b50d5c69fb6af205b0b42d14f9ab kept-0.4.0-history
+472d77743682adff9cad62abee48d8b9154b3a04 kept-0.4.0-history
+ebeb45098999e1c8a2492c5f5b4a2e7a1d609753 kept-0.4.0-history
+e4b3c1e3cd69109999b800fb6eb3aec9cf3c4ef2 kept-0.4.0-history
+d854fb294ae4e7ab130ffa4ba4e97f8d42b32004 kept-0.4.0-history
+8e8931b4244b75379bab7c31122233147062448d kept-0.4.0-history
+198d884e2f8509fab67db99a529c5cfacbc14018 kept-0.4.0-history
+6d2623ab5f035f5955d01d41ad96d9b858c0cab6 kept-0.4.0-history
+f4c7da17451dee254f5850330ce75efa8c1935cb kept-0.4.0-history
+02f49072169eaac67deec749324156a446d33d24 kept-0.4.0-history
+7d97ef7c0e50a486c9e096becc5c7787454d31a6 kept-0.4.0-history
+8384433b85624e749f171665832d99dd0d569e48 kept-0.4.0-history
+3fed5c1791bc05aa677a7fe9ee1edc0aeded87bc kept-0.4.0-history
+c57a43e6869807ce07c825c0eac389765c7c3231 kept-0.4.0-history
+f2d809d95a1992fe8a4162f6a03df063845e563c kept-0.4.0-history
+02e36e1b0d47cfb780a81a2a7348bfdded713b5f kept-0.4.0-history
+7c1ab3e1cb5ecd8a37609035bb788f764c796bf2 kept-0.4.0-history
+30c65fd5a6dcb19e76f2c1ae73de70c3bd782938 kept-0.4.0-history
+15172b2c0a8f91eef4a1859e7015b4d9dbf8e39d kept-0.4.0-history
+08ecd6aad550c8160a01519ad76a88a90bd56ce5 kept-0.4.0-history
+d839d05b1f68ccf6beb14b0ba436ae342a37d91a kept-0.4.0-history
+64ad314cbc0aaf73b0b72148cf58f17c59ace4a2 kept-0.4.0-history
+73344e9b1f6f306a35cd03752994650d30ced9be kept-0.4.0-history
+c2b78d4953461cc0b625bfe8ce7108495c620758 kept-0.4.0-history
+de45517d729811de0b9565eb7e5d55f5533c250c kept-0.4.0-history
+82efd2c7e136b47677d03cc5fe9cf72c9b803653 kept-0.4.0-history
+1f7ef153b2b884ef2844bdfce927f19bcf8c3ce0 kept-0.4.0-history
+b094e4ac3b29cb175ee3c33eed2223d2ea7caf97 kept-0.4.0-history
+cdfb47e84d852d6ebe4a4bb95ff63ace94da863a kept-0.4.0-history
+cc8f1a453d1bca0147cc34e39d9e77b5c3b1afe1 kept-0.4.0-history
+07a13e9418f6a881de21ffa7878bd0faf94a4f70 kept-0.4.0-history
+4e55fb228c016cda5cd0c3bdd62d4aca8348a6d3 kept-0.4.0-history
+43e22bdc25bb9bb00a16b9e5685e98836de080f3 kept-0.4.0-history
+b4937621f4e5a045955074d0d64e163569556a2c kept-0.4.0-history
+63f5aa66d5d14b07e390f962b7089693749436ab kept-0.4.0-history
 c8d41f337ee063ff063697d7c23d4e1a191292b0 upstream-picks
-f774ec8f6fb111ec0150df18ca28f8a2625b2efe docs
-4722e8f3981770d8c9d30f1dad55a1fb69211845 ci
-75369d439255bd34628e6208bab5ec254e82b832 counters
-94c8b311781a3f35aae33bc5574a018986a4bb2f spins
-9bbadf103a5d8ae34488211b91bc526f63784ab7 macdrv-calls
-c1442ed9021fe0a1fb13df05a092f2ba76bbc44b tests
-acfd77f359dc238586826ff250d7924a762ced5e mmdevapi-sessions
-31029e1584ac7b68b5fa9e3bdf68dd7660725f59 macdrv-nativefs
-e989d6c41196e039f409609c9e10d82784f80c9b macdrv-nativefs
-07a65af30afa08d9425f908d871b198e95bc2db5 game-prio
-22561746866d5bc7a09e8a7fb75d83c14a6eaeda apflg
-664b86cf3495c8c87b61a031d6b440b8c93ba939 game-prio
-bc7583ecbc4dd3b39acb1bf559234de19dbf6d01 dlopen-fix
-471b8d38bc92a1f995f4d40a94fe850b5145dfaf counters
+f774ec8f6fb111ec0150df18ca28f8a2625b2efe kept-0.4.0-history
+4722e8f3981770d8c9d30f1dad55a1fb69211845 kept-0.4.0-history
+75369d439255bd34628e6208bab5ec254e82b832 kept-0.4.0-history
+94c8b311781a3f35aae33bc5574a018986a4bb2f kept-0.4.0-history
+9bbadf103a5d8ae34488211b91bc526f63784ab7 kept-0.4.0-history
+c1442ed9021fe0a1fb13df05a092f2ba76bbc44b kept-0.4.0-history
+acfd77f359dc238586826ff250d7924a762ced5e kept-0.4.0-history
+31029e1584ac7b68b5fa9e3bdf68dd7660725f59 kept-0.4.0-history
+e989d6c41196e039f409609c9e10d82784f80c9b kept-0.4.0-history
+07a65af30afa08d9425f908d871b198e95bc2db5 kept-0.4.0-history
+22561746866d5bc7a09e8a7fb75d83c14a6eaeda kept-0.4.0-history
+664b86cf3495c8c87b61a031d6b440b8c93ba939 kept-0.4.0-history
+bc7583ecbc4dd3b39acb1bf559234de19dbf6d01 kept-0.4.0-history
+471b8d38bc92a1f995f4d40a94fe850b5145dfaf kept-0.4.0-history
+bb2191817887995d497cb4eb7841dfb5246cc94c upstream-picks
+c574df23723bf22cd023791d4656e652718ab14b kept-0.4.0-history
+116ceea02f8dcae50b227ae9b263f35b1d6f9c21 ci
+885a4d51339f6bdf58d56da30a42dbcc25097d48 heat-core
+0a2afe1a3d4f14e8772c68e5d1e0c35d46097ef3 job-wakes
+a1223c8be516cd88d2780ea43023e4e8d776979d msync-fixes
+7a4e68ccacbb5c793eec42a129021fa919643835 event-pool
+89f2aa2fc0f50c0affa28f856b4a8d40046add3c spins
+a8925e7a2cf1759a98c64bf44777d1eb7948c5b9 sampler
+7baf66bb9f4a83a8c49b1e4fd80452f21b249b35 counters
+b7054f90d2473751e88e9a2e018bc5c257b52cec game-prio
+e728ce62d0d57cb1c29e17ab67948669e422ef06 apflg
+8b1e9ebae5ca1d249e8092f90d64aded4f9c3800 macdrv-options
+25671437d162482a47628ccbcf8229fd60fe1fb7 macdrv-surface
+22ff351692d0588f15ecc781584ef3da07532979 macdrv-mouse-scale
+eb197be60ccf3576638fdae2fb6bbf95ec48d112 macdrv-nativefs
+6735bb1422eba02419214a35f182f74e12a6a975 mmdevapi-sessions
+c91f9808dda9fd7405afb653f7fe0dc698fe60f9 tests
+9f9dc9a96be99d78b8a7e9f2b5e2939fa0c68d91 docs
+cf589324016ba3a508c7c2fad813a7e94b488260 heat-core
+29ee67283828cf7711b2d5a161cff9b7d4a3cf44 msync-fixes
+99ab9e8e100463f9a36c71a2afd7baa0af150bb6 dlopen-fix
+aee922bce9ce585dbe0eaff44f736d2b089b1a70 job-wakes
 ```
 
 ```series-rules
@@ -354,26 +428,22 @@ counters
 game-prio
 apflg
 dlopen-fix
-upstream-picks
 macdrv-options
 macdrv-surface
 macdrv-mouse-scale
-macdrv-calls
-macdrv-restore
 macdrv-nativefs
-win32u
 mmdevapi-sessions
 tests
 docs
 ```
 
 ```series-skip
-kept-0.3.1-history
-engine-move-merges
+kept-0.4.0-history
+upstream-picks
 ```
 
 ```series-titles
-ci CI: The GW2 workflow builds my two files on the engine's commit and checks them against the engine's
+ci CI: Build and compare my three files against Mach9 0.7.0
 heat-core Heat core: The switch parser, the process filter and the hooks' shared state
 job-wakes Job wakes: A semaphore release makes fewer wake calls, and can skip them without a waiter
 msync-fixes msync: My fixes to athei's msync, without a switch
@@ -382,18 +452,14 @@ spins Fast locks: Spin before lock, event and worker semaphore sleeps
 sampler Sampler: The game thread by x86 address under FEX, with FEX's counters
 counters Counts: Per-thread counters and the game thread's server requests by name
 game-prio Game prio: Keep the game thread's Mach precedence above GW2's ABOVE_NORMAL job workers
-apflg ARM64 flags: Preserve Apple hardware AF (NZCV bit 27) in saved ARM64 flags behind WINE_HEAT_APFLG
-upstream-picks Upstream picks: athei's winemac fixes and WineHQ's yield, sleep and Rosetta changes ahead of the next base
+apflg ARM64 flags: Preserve Apple hardware PF and AF in saved ARM64 flags behind WINE_HEAT_APFLG
 macdrv-options Mac driver: The WINE_MACDRV_* switches, read in one place
 macdrv-surface Launcher: Cocoa gets a copy of each frame, and no frame equal to the last
 macdrv-mouse-scale Mac driver: A speed factor for the GameController mouse's counts
-macdrv-calls Mac driver: Nothing goes to the Cocoa main thread for an unchanged view or cursor clip
-macdrv-restore Mac driver: A restored window becomes the foreground window before it is activated
 macdrv-nativefs Mac driver: Native fullscreen, the game's borderless window in a Space of its own
-win32u win32u: My build of win32u.so, with switches for SetCursor from shared memory and an empty PeekMessage without a yield
 tests Tests: The programs and the matrix under tests/gw2
 docs Docs: AGENTS.md, the switch and hook lists, MOVING.md, SERIES.md and the ADRs
-dlopen-fix ntdll: No suspend inside dyld's lock, and no virtual_mutex across dlopen
+dlopen-fix ntdll: Block suspension during by-name unixlib lookup and unload
 mmdevapi-sessions mmdevapi: Session notifications register and unregister instead of failing
 ```
 

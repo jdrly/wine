@@ -47,8 +47,6 @@ WINE_DECLARE_DEBUG_CHANNEL(relay);
 
 static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
 
-static const struct ratio no_dpi;
-
 static LONG atomic_load_long( const volatile LONG *ptr )
 {
 #if defined(__i386__) || defined(__x86_64__)
@@ -2204,7 +2202,7 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
     {
         HWND prev;
 
-        if (!wparam && NtUserGetForegroundWindow() == hwnd) return 0;
+        if (!wparam && get_window_thread( NtUserGetForegroundWindow(), NULL ) == GetCurrentThreadId()) return 0;
         if (!set_active_window( (HWND)wparam, &prev, FALSE, TRUE, lparam )) return 0;
         return (LRESULT)prev;
     }
@@ -2216,9 +2214,10 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
         return call_current_hook( h_extra->handle, HC_ACTION, wparam, h_extra->lparam );
     }
     case WM_WINE_CLIPCURSOR:
-        /* non-hardware message, posted on display mode change to trigger fullscreen
-           clipping or to the desktop window to forcefully release the cursor grabs */
-        if (wparam & SET_CURSOR_FSCLIP) return clip_fullscreen_window( hwnd, FALSE );
+        /* non-hardware message, posted on display mode change or on a button press sent
+           from another thread to trigger fullscreen clipping, or to the desktop window to
+           forcefully release the cursor grabs; lparam is set on a display mode change */
+        if (wparam & SET_CURSOR_FSCLIP) return clip_fullscreen_window( hwnd, FALSE, lparam );
         return process_wine_clipcursor( hwnd, wparam, lparam );
     case WM_WINE_SETCURSOR:
         FIXME( "Unexpected non-hardware WM_WINE_SETCURSOR message\n" );
@@ -2271,6 +2270,8 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
         return present_opengl_swapchain( hwnd, wparam, lparam );
     case WM_WINE_SWAPCHAIN_DESTROY:
         return destroy_opengl_swapchain( hwnd, wparam );
+    case WM_WINE_SWAPCHAIN_INVALIDATE:
+        return invalidate_opengl_swapchains( hwnd, (HWND)wparam );
     case WM_WINE_SETPIXELFORMAT:
         set_window_pixel_format( hwnd, wparam, lparam );
         return 0;
@@ -2883,7 +2884,6 @@ static BOOL process_hardware_message( MSG *msg, UINT hw_id, const struct hardwar
 {
     struct user_thread_info *thread_info = get_user_thread_info();
     INPUT_MESSAGE_SOURCE prev_source;
-    RECT rect = {msg->pt.x, msg->pt.y, msg->pt.x, msg->pt.y};
     UINT context;
     BOOL ret = FALSE;
 
@@ -2894,9 +2894,7 @@ static BOOL process_hardware_message( MSG *msg, UINT hw_id, const struct hardwar
 
     /* hardware messages are always in raw physical coords */
     context = set_thread_dpi_awareness_context( NTUSER_DPI_PER_MONITOR_AWARE );
-    rect = map_rect_raw_to_virt( rect, get_thread_dpi() );
-    msg->pt.x = rect.left;
-    msg->pt.y = rect.top;
+    msg->pt = map_point_raw_to_virt( msg->pt, get_thread_dpi() );
 
     if (msg->message == WM_INPUT || msg->message == WM_INPUT_DEVICE_CHANGE)
         ret = process_rawinput_message( msg, hw_id, msg_data );
@@ -3126,12 +3124,9 @@ static int peek_message( MSG *msg, const struct peek_message_filter *filter )
             }
             else if (info.msg.message == WH_MOUSE_LL && size >= sizeof(msg_data->hardware))
             {
-                RECT rect = {info.msg.pt.x, info.msg.pt.y, info.msg.pt.x, info.msg.pt.y};
                 MSLLHOOKSTRUCT hook;
 
-                rect = map_rect_raw_to_virt( rect, no_dpi );
-                info.msg.pt.x = rect.left;
-                info.msg.pt.y = rect.top;
+                info.msg.pt = map_point_raw_to_virt( info.msg.pt, 0 );
 
                 hook.pt          = info.msg.pt;
                 hook.mouseData   = info.msg.lParam;
@@ -3534,6 +3529,20 @@ DWORD WINAPI NtUserWaitForInputIdle( HANDLE process, DWORD timeout, BOOL wow )
     elapsed = 0;
 
     TRACE("waiting for %p\n", handles[1] );
+
+    if (wow)  /* special hack for winoldap.mod, likely not the correct meaning for this flag */
+    {
+        NTSTATUS status;
+        LARGE_INTEGER time;
+
+        status = NtWaitForMultipleObjects( 2, handles, WaitAny, FALSE, get_nt_timeout( &time, timeout ) );
+        if (NT_ERROR(status))
+        {
+            SetLastError( RtlNtStatusToDosError( status ));
+            return WAIT_FAILED;
+        }
+        return status;
+    }
 
     for (;;)
     {
@@ -3938,8 +3947,16 @@ NTSTATUS server_send_hardware_message( HWND hwnd, UINT flags, const INPUT *input
     info.timeout  = 0;
     info.params   = NULL;
 
-    if (input->type == INPUT_MOUSE && (input->mi.dwFlags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN)))
-        clip_fullscreen_window( hwnd, FALSE );
+    if (hwnd && input->type == INPUT_MOUSE && (input->mi.dwFlags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN)))
+    {
+        /* clip_fullscreen_window uses the clipping state of the window thread, and takes
+         * the display lock, which is held while the user driver changes the display mode.
+         * When the input comes from another thread, such as the macOS main thread that the
+         * driver waits for, let the window thread do it. */
+        if (get_window_thread( hwnd, NULL ) == GetCurrentThreadId())
+            clip_fullscreen_window( hwnd, FALSE, FALSE );
+        else NtUserPostMessage( hwnd, WM_WINE_CLIPCURSOR, SET_CURSOR_FSCLIP, 0 );
+    }
 
     SERVER_START_REQ( send_hardware_message )
     {
@@ -4304,6 +4321,29 @@ static LRESULT call_messageAtoW( winproc_callback_t callback, HWND hwnd, UINT ms
                 str[len] = 0;
                 *result = len;
             }
+            free_buffer( buffer, ptr );
+        }
+        break;
+
+    case LB_GETTEXT:
+    case CB_GETLBTEXT:
+        {
+            BOOL lb = (msg == LB_GETTEXT);
+            LPSTR str = (LPSTR)lparam;
+            WCHAR *ptr, buffer[512];
+            DWORD len;
+
+            if ((lb && !listbox_has_strings( hwnd )) || (!lb && !combobox_has_strings( hwnd )))
+            {
+                ret = callback( hwnd, msg, wparam, lparam, result, arg );
+                break;
+            }
+
+            len = send_message( hwnd, lb ? LB_GETTEXTLEN : CB_GETLBTEXTLEN, wparam, 0 );
+            if (!(ptr = get_buffer( buffer, sizeof(buffer), (len + 1) * sizeof(WCHAR) ))) break;
+            ret = callback( hwnd, msg, wparam, (LPARAM)ptr, result, arg );
+            if (*result) *result = win32u_wctomb( &ansi_cp, str, len + 1, ptr, *result );
+            if (*result <= len) str[len] = 0;
             free_buffer( buffer, ptr );
         }
         break;

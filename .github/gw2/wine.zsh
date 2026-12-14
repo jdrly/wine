@@ -1,10 +1,10 @@
 #!/bin/zsh
 # gw2 (jdrly/gw2-on-mac#40, #57, #61, #387, #501): build dlls/ntdll/ntdll.so, dlls/winemac.drv/winemac.so,
 # dlls/win32u/win32u.so and the ARM64X dlls/mmdevapi/aarch64-windows/mmdevapi.dll the way Mach9
-# 0.4.0's CI built the engine's (athei/mach9 at v0.4.0: bin/build-wine.sh, bin/lib/profile.sh,
-# .github/workflows/release.yml; Wine's configure there is v0.3.1's).
+# 0.7.0's CI built the engine's (athei/mach9 at v0.7.0: bin/build-wine.sh, bin/lib/profile.sh,
+# .github/workflows/release.yml).
 #
-#   wine.zsh prepare <commit>    check $SRC out at <commit> and give it the wine-11.21 tag
+#   wine.zsh prepare <commit>    check $SRC out at <commit> and give it its Wine release tag
 #   wine.zsh checkout <commit>   move $SRC to another commit
 #   wine.zsh configure           configure a tree in $BUILD for $SRC
 #   wine.zsh build               build ntdll.so, winemac.so, win32u.so and mmdevapi.dll in $BUILD
@@ -22,7 +22,7 @@
 # Vulkan are on without their libraries: of what they set, win32u.so needs only the names it loads
 # EGL and Vulkan by (SONAME_LIBEGL, SONAME_LIBVULKAN), and FreeType's (SONAME_LIBFREETYPE). Mach9
 # found the three in its Mesa build and Homebrew and then rewrote them in config.h to the bundle's
-# paths (athei/mach9 at v0.4.0, bin/build-wine.sh: patch_sonames). Here configure's cache variables
+# paths (athei/mach9 at v0.7.0, bin/build-wine.sh: patch_sonames). Here configure's cache variables
 # give it those paths, so it never links against the libraries, and configure below checks
 # config.h for them. FreeType's headers are Homebrew's, as Mach9's were (2.15.0 in its release
 # run). The baseline compare in .github/workflows/gw2.yml decides whether that holds.
@@ -43,9 +43,11 @@ prepare() {
   # The fork has no Wine release tags, so git describe would find none: Mach9's CI fetches the tag
   # of the release the source is based on from Wine's mirror the same way.
   version=$(sed -n 's/^Wine version //p' "$SRC/VERSION")
-  git -C "$SRC" fetch --quiet --no-tags https://github.com/wine-mirror/wine \
-    "refs/tags/wine-${version}:refs/tags/wine-${version}"
-  # The engine's string has 10 digits of the commit (wine-11.21-54-g501796b0ed). git picks the
+  if ! git -C "$SRC" show-ref --verify --quiet "refs/tags/wine-${version}"; then
+    git -C "$SRC" fetch --quiet --no-tags https://github.com/wine-mirror/wine \
+      "refs/tags/wine-${version}:refs/tags/wine-${version}"
+  fi
+  # The engine's string has 10 digits of the commit (wine-12.0-rc1-76-gaf7a71d352). git picks the
   # length from the repository's object count, which isn't the same in my fork as in athei's.
   git -C "$SRC" config core.abbrev 10
   git -C "$SRC" describe HEAD
@@ -71,8 +73,6 @@ configure() {
     CC="clang -arch arm64" --host=aarch64-apple-darwin --disable-tests
     BISON="$brew/opt/bison/bin/bison" PKG_CONFIG_PATH="$brew/lib/pkgconfig"
     CPPFLAGS="-I$brew/include" LDFLAGS="-L$brew/lib"
-    # macOS 26.4 has no pipe2 (Mach9's FLOOR_NEWER_FUNCS)
-    ac_cv_func_pipe2=no
     # the names Mach9's config.h ends up with (WINE_CHECK_SONAME takes a cached value as found)
     ac_cv_lib_soname_EGL=$bundled/libEGL.1.dylib
     ac_cv_lib_soname_freetype=$bundled/libfreetype.6.dylib
@@ -143,7 +143,7 @@ build() {
   # wine_build, from git describe (configure.ac's rule for dlls/ntdll/unix/version.c). It follows
   # a 16-byte table without a NUL, so strings prints the two as one.
   version=$(sed -n 's/^Wine version //p' "$SRC/VERSION")
-  found=(${(f)"$(strings -a "$file" | grep -oE 'wine-[0-9]+\.[0-9]+[-0-9a-g]*' | sort -u || true)"})
+  found=(${(f)"$(strings -a "$file" | grep -oE 'wine-[0-9]+\.[0-9]+(-rc[0-9]+)?-[0-9]+-g[0-9a-f]+' | sort -u || true)"})
   hash=${found[1]:-}
   hash=${hash##*-g}
   if (( ${#found} == 1 )) && [[ $found[1] == wine-$version-<->-g[0-9a-f]## && ${#hash} -ge 7 && $commit == $hash* ]]; then

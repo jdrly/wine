@@ -36,79 +36,71 @@
 # include <sys/sysctl.h>
 #endif
 #ifdef __APPLE__
+# include <crt_externs.h>
+# include <dlfcn.h>
 # include <mach-o/dyld.h>
-# include <mach-o/ldsyms.h>
+# include <mach-o/getsect.h>
 # include <spawn.h>
 #endif
 
 #include "main.h"
 
-#if defined(__APPLE__) && defined(__x86_64__) && !defined(HAVE_WINE_PRELOADER)
+#if defined(__APPLE__) && !defined(HAVE_WINE_PRELOADER)
 
-/* Not using the preloader on x86_64:
- * Reserve the same areas as the preloader does, but using zero-fill sections
- * (the only way to prevent system frameworks from using them, including allocations
- * before main() runs).
+/* Not using the preloader (ARM64, or x86_64 with Xcode 15.3+):
+ * On x86_64, PAGEZERO is one 4K page and then a zero-fill WINE_RESERVE
+ * section is used to reserve the low 8GB of address space.
+ *
+ * On ARM64, PAGEZERO is used to reserve the low 8GB of address space.
  */
+#ifdef __x86_64__
 __asm__(".zerofill WINE_RESERVE,WINE_RESERVE");
 static char __wine_reserve[0x1fffff000] __attribute__((section("WINE_RESERVE, WINE_RESERVE")));
+#endif
 
-static const struct wine_preload_info preload_info[] =
+static struct wine_preload_info preload_info[] =
 {
+#ifdef __x86_64__
     { __wine_reserve,  sizeof(__wine_reserve)  }, /*         0x1000 -    0x200000000: low 8GB */
+#else
+    { (void *)0x1000, 0 },                        /*         0x1000 - end of PAGEZERO */
+#endif
     { 0, 0 }                                      /* end of list */
 };
 
-const __attribute((visibility("default"))) struct wine_preload_info *wine_main_preload_info = preload_info;
+__attribute((visibility("default"))) struct wine_preload_info *wine_main_preload_info = preload_info;
 
 static void init_reserved_areas(void)
 {
     int i;
 
+#ifndef __x86_64__
+    Dl_info dli;
+    /* Fill in the size of PAGEZERO */
+    if (dladdr( __func__, &dli ))
+    {
+        unsigned long size = 0;
+        getsegmentdata( dli.dli_fbase, "__PAGEZERO", &size );
+        if (size)
+            wine_main_preload_info[0].size = size - (intptr_t)wine_main_preload_info[0].addr;
+    }
+#endif
+
     for (i = 0; wine_main_preload_info[i].size != 0; i++)
     {
         /* Match how the preloader maps reserved areas: */
-        mmap(wine_main_preload_info[i].addr, wine_main_preload_info[i].size, PROT_NONE,
-             MAP_FIXED | MAP_NORESERVE | MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (mmap(wine_main_preload_info[i].addr, wine_main_preload_info[i].size, PROT_NONE,
+                 MAP_FIXED | MAP_NORESERVE | MAP_PRIVATE | MAP_ANON, -1, 0) != wine_main_preload_info[i].addr)
+        {
+            fprintf( stderr, "wine: could not reserve the address space %p-%p: %s\n",
+                     wine_main_preload_info[i].addr,
+                     (char *)wine_main_preload_info[i].addr + wine_main_preload_info[i].size,
+                     strerror( errno ));
+            /* ntdll takes every listed area for reserved, so end the list here */
+            wine_main_preload_info[i].size = 0;
+            break;
+        }
     }
-}
-
-#elif defined(__APPLE__) && defined(__aarch64__)
-
-/* arm64 macOS normally refuses mappings below 4GB. With the cross-architecture entitlement
- * the kernel keeps only one hard page of the 4GB __PAGEZERO and maps the rest as a
- * replaceable PROT_NONE region, which nothing else can have claimed before main() runs.
- * Turn it into Wine's low reserved area. The entitlement is required: before its 4K page exec
- * the loader probes this area and exits with an error without it (see exec_with_4k_pages), so
- * the address check below is only a guard.
- * The kernel slides the loader by a random amount above 4GB and covers the area from 4GB up
- * to it with the same kind of replaceable mapping. Wine only maps over such a mapping in a
- * reserved area, so reserve that area too: executables at 0x100000000 without relocations,
- * as old x64 linkers made them, can only load there. */
-static struct wine_preload_info low_reserve[] =
-{
-    { (void *)0x10000, 0x100000000 - 0x10000 },  /* 64KB - 4GB */
-    { (void *)0x100000000, 0 },                   /* 4GB - loader, set in init_reserved_areas */
-    { 0, 0 }                                      /* end of list */
-};
-/* ntdll stops at the first entry of size 0, so the 4GB - loader entry, which stays 0 when
- * it cannot be mapped, must remain the last one before the terminator. */
-
-const __attribute((visibility("default"))) struct wine_preload_info *wine_main_preload_info = NULL;
-
-static void init_reserved_areas(void)
-{
-    char *loader = (char *)((uintptr_t)&_mh_execute_header & ~(uintptr_t)0xffff);
-
-    if (mmap( low_reserve[0].addr, low_reserve[0].size, PROT_NONE,
-              MAP_FIXED | MAP_NORESERVE | MAP_PRIVATE | MAP_ANON, -1, 0 ) != low_reserve[0].addr)
-        return;
-    wine_main_preload_info = low_reserve;
-
-    if (loader > (char *)low_reserve[1].addr &&
-        mmap( low_reserve[1].addr, loader - (char *)low_reserve[1].addr, PROT_NONE,
-              MAP_FIXED | MAP_NORESERVE | MAP_PRIVATE | MAP_ANON, -1, 0 ) == low_reserve[1].addr)
-        low_reserve[1].size = loader - (char *)low_reserve[1].addr;
 }
 
 #else
@@ -194,19 +186,14 @@ static void *try_dlopen( const char *argv0 )
 
     if ((p = remove_tail( dir, "/loader" )))
         path = build_path( p, "dlls/ntdll/ntdll.so" );
-#ifdef __APPLE__
-    /* the loader can run from an app bundle next to ntdll.so, e.g. wine.app/Contents/MacOS/wine,
-     * so that it can carry entitlements granted by a provisioning profile */
-    else if ((p = remove_tail( dir, ".app/Contents/MacOS" )) && strrchr( p, '/' ))
-    {
-        *strrchr( p, '/' ) = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+    else if ((p = remove_tail( dir, "/wine.app/Contents/MacOS" )))
         path = build_path( p, "ntdll.so" );
-    }
 #endif
     else
         path = build_path( dir, "ntdll.so" );
 
-    handle = dlopen( path, RTLD_NOW );
+    handle = dlopen( path, RTLD_NOW | RTLD_NODELETE );
     free( p );
     free( dir );
     free( path );
@@ -219,11 +206,9 @@ static void *try_dlopen( const char *argv0 )
 extern char **environ;
 
 static const char exec_marker[] = "__WINE_4K_EXEC";
-#define MIN_LOADER_GAP  0x2000000  /* see exec_with_4k_pages */
-#define MAX_SLIDE_EXECS 8
 
-/* exec the loader with 4K pages and exec_marker set to value; returns an error on failure */
-static int exec_self_4k( char *argv[], const char *value, const char **call )
+/* exec the loader with 4K pages and exec_marker set; returns an error on failure */
+static int exec_self_4k( char *argv[], const char **call )
 {
     posix_spawnattr_t attr;
     char *exe;
@@ -231,6 +216,10 @@ static int exec_self_4k( char *argv[], const char *value, const char **call )
 
     errno = 0;
     *call = "executable path";
+    /* keep the path the loader was started with, not its resolved path inside wine.app:
+     * macOS takes the process's bundle from that path, and a loader started through a
+     * symlink in another app has to stay part of that app. Outside a bundle, the process
+     * takes its identifier from the Info.plist embedded in the loader. */
     if (!(exe = (char *)get_self_exe()))
         return errno ? errno : ENAMETOOLONG;  /* _NSGetExecutablePath sets no errno */
 
@@ -241,7 +230,7 @@ static int exec_self_4k( char *argv[], const char *value, const char **call )
             *call = "posix_spawnattr_setflags";
         else if ((err = posix_spawnattr_set_4k_page_size_np( &attr )))
             *call = "posix_spawnattr_set_4k_page_size_np";
-        else if (setenv( exec_marker, value, 1 ))
+        else if (setenv( exec_marker, "1", 1 ))
         {
             *call = "setenv";
             err = errno;
@@ -262,37 +251,21 @@ static int exec_self_4k( char *argv[], const char *value, const char **call )
  * host page. The kernel grants a process 4K pages at exec time when its binary has the
  * cross-architecture entitlement, so re-exec the loader with them, before anything is
  * mapped. A forked child keeps the page size; a plain exec drops it and comes back here.
- * ntdll starts new Wine processes with 4K pages when it has them, so for the page size this
- * exec only runs for a loader started from outside Wine, or through a plain exec such as a
- * Unix spawn. A binary without the entitlement would be killed in that exec, with no
- * message, so first check that the low 4GB can be mapped, which only the entitlement allows,
- * and exit with an error saying so otherwise.
- * With 4K pages, the loader also execs itself again, keeping them, for a new slide when the
- * kernel put it less than 32MB above 4GB, too close for most executables at 0x100000000 (see
- * init_reserved_areas). The slide is random up to about 80MB and falls into one of three
- * bands, the lowest of which ends at 16MB, so that happens for about one start in three.
- * __WINE_4K_EXEC marks a re-exec'd loader, so that it stops instead of exec'ing again if the
- * page size did not change, and counts the execs for a new slide, so that every loader tries
- * at most MAX_SLIDE_EXECS of them. It is removed at once, so no child inherits it. If an exec
- * for a new slide fails, the loader keeps the slide it has. */
+ * ntdll starts new Wine processes with 4K pages, so this exec only runs for a loader started
+ * from outside Wine, or through a plain exec such as a Unix spawn. A binary without the
+ * entitlement would be killed in that exec, with no message, so first check that the low
+ * reserved area can be mapped, which only the entitlement allows, and exit with an error
+ * saying so otherwise. __WINE_4K_EXEC marks a re-exec'd loader, so that it stops instead of
+ * exec'ing again if the page size did not change. It is removed at once, so no child
+ * inherits it. */
 static void exec_with_4k_pages( char *argv[] )
 {
-    const char *value = getenv( exec_marker ), *call, *reason = NULL;
-    int err = 0, reexec = value != NULL, slide_execs = value ? atoi( value ) : 0;
-    char buffer[16];
+    const char *call, *reason = NULL;
+    int err = 0, reexec = getenv( exec_marker ) != NULL;
+    void *probe = (void *)0x10000;
 
     unsetenv( exec_marker );
-    if (sysconf( _SC_PAGESIZE ) == 0x1000)
-    {
-        if (slide_execs >= MAX_SLIDE_EXECS ||
-            (char *)&_mh_execute_header - (char *)0x100000000 >= MIN_LOADER_GAP)
-            return;
-        snprintf( buffer, sizeof(buffer), "%d", slide_execs + 1 );
-        err = exec_self_4k( argv, buffer, &call );
-        fprintf( stderr, "wine: %s for a new loader slide failed: %s, keeping this one\n",
-                 call, strerror( err ));
-        return;
-    }
+    if (sysconf( _SC_PAGESIZE ) == 0x1000) return;
 
     errno = 0;
     if (reexec)
@@ -300,17 +273,12 @@ static void exec_with_4k_pages( char *argv[] )
         call = "exec with 4K pages";
         reason = "the page size is still not 4K";
     }
-    else if (mmap( low_reserve[0].addr, 0x4000, PROT_NONE,
-                   MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0 ) != low_reserve[0].addr)
+    else if (mmap( probe, 0x4000, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0 ) != probe)
     {
-        call = "mmap below 4GB";
+        call = "mmap in the low reserved area";
         err = errno;
     }
-    else
-    {
-        snprintf( buffer, sizeof(buffer), "%d", slide_execs );
-        err = exec_self_4k( argv, buffer, &call );
-    }
+    else err = exec_self_4k( argv, &call );
 
     fprintf( stderr, "wine: %s failed: %s\n", call, reason ? reason : strerror( err ));
     fprintf( stderr, "wine: the loader must run from the signed wine.app "

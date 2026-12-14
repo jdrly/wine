@@ -406,6 +406,26 @@ int get_compat_force_nx(void)
     return compat_force_nx;
 }
 
+/* Whether the unix process stays after the Windows process exits while other
+ * user processes run, chosen by compatdb.so: -1 unset, 0 off, 1 on. Only 1
+ * changes anything. */
+static int compat_linger_at_exit = -1;
+
+/***********************************************************************
+ *           set_compat_linger_at_exit  (ntdll.so)
+ *
+ * Called by compatdb.so.
+ */
+DECLSPEC_EXPORT void set_compat_linger_at_exit( int value )
+{
+    compat_linger_at_exit = value;
+}
+
+int get_compat_linger_at_exit(void)
+{
+    return compat_linger_at_exit;
+}
+
 /* Which OpenGL the Mac driver uses, chosen by compatdb.so: -1 unset, 0 Apple's
  * OpenGL, 1 Mesa's EGL. Unset is Apple's OpenGL, as upstream. */
 static int compat_opengl = -1;
@@ -551,7 +571,11 @@ static void init_paths(void)
 
     if ((build_dir = remove_tail( ntdll_dir, "/dlls/ntdll" )))
     {
+#if defined(__APPLE__) && defined(__aarch64__)
+        wineloader = build_path( build_dir, "loader/wine.app/Contents/MacOS/wine" );
+#else
         wineloader = build_path( build_dir, "loader/wine" );
+#endif
         alt_build_dir = realpath_dirname( build_path( build_dir, "loader-wow64" ));
     }
     else
@@ -559,21 +583,12 @@ static void init_paths(void)
         if (!(dll_dir = remove_tail( ntdll_dir, get_so_dir(current_machine) ))) dll_dir = ntdll_dir;
         bin_dir = build_relative_path( dll_dir, LIBDIR "/wine", BINDIR );
         data_dir = build_relative_path( dll_dir, LIBDIR "/wine", DATADIR "/wine" );
+#if defined(__APPLE__) && defined(__aarch64__)
+        wineloader = build_path( ntdll_dir, "wine.app/Contents/MacOS/wine" );
+#else
         wineloader = build_path( ntdll_dir, "wine" );
+#endif
 #ifdef __APPLE__
-        {
-            /* Start processes through the loader inside wine.app when the installation
-             * has one, not through the link to it next to ntdll.so: LaunchServices only
-             * gives a process the identity of the bundle its executable path is in. */
-            char *bundle_loader = build_path( ntdll_dir, "wine.app/Contents/MacOS/wine" );
-
-            if (!access( bundle_loader, X_OK ))
-            {
-                free( (char *)wineloader );
-                wineloader = bundle_loader;
-            }
-            else free( bundle_loader );
-        }
         if (!getenv( "VK_DRIVER_FILES" ) && !getenv( "VK_ICD_FILENAMES" ) &&
             !getenv( "VK_ADD_DRIVER_FILES" ))
         {
@@ -679,29 +694,13 @@ static void preloader_exec( char **argv )
 #endif
     execv( argv[0], argv );
     free( argv[0] );
-#endif
-#if defined(__APPLE__) && defined(__aarch64__)
-    /* The loader execs itself again to get 4K pages (see loader/main.c), which a plain
-     * exec drops. When this process has them, it runs from an entitled loader, and the
-     * new loader is the same binary, so exec it with them to save that exec. The
-     * exception would be a loader from get_alternate_wineloader, which arm64 does not
-     * ship. A plain exec would not help when this fails: the loader would retry the same
-     * exec with the same binary. So fail like execv, with errno set. */
-    if (sysconf( _SC_PAGESIZE ) == 0x1000)
-    {
-        posix_spawnattr_t attr;
-        int err;
-
-        if (!(err = posix_spawnattr_init( &attr )))
-        {
-            if (!(err = posix_spawnattr_setflags( &attr, POSIX_SPAWN_SETEXEC )) &&
-                !(err = posix_spawnattr_set_4k_page_size_np( &attr )))
-                err = posix_spawn( NULL, argv[1], NULL, &attr, argv + 1, environ );
-            posix_spawnattr_destroy( &attr );
-        }
-        errno = err;
-        return;
-    }
+#elif defined(__APPLE__) && defined(__aarch64__)
+    posix_spawnattr_t attr;
+    posix_spawnattr_init( &attr );
+    posix_spawnattr_setflags( &attr, POSIX_SPAWN_SETEXEC );
+    posix_spawnattr_set_4k_page_size_np( &attr );
+    posix_spawn( NULL, argv[1], NULL, &attr, argv + 1, *_NSGetEnviron() );
+    posix_spawnattr_destroy( &attr );
 #endif
     execv( argv[1], argv + 1 );
 }
@@ -2125,6 +2124,7 @@ static void start_main_thread(void)
     /* compatdb.so may have forced large address awareness after
      * virtual_alloc_first_teb made the first decision. */
     virtual_recheck_large_address_space();
+    virtual_recheck_data_execution_prevention();
     server_init_process_done();
 }
 

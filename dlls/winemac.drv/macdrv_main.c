@@ -54,7 +54,7 @@ bool allow_immovable_windows = true;
 bool use_confinement_cursor_clipping = true;
 bool cursor_clipping_locks_windows = true;
 bool use_precise_scrolling = true;
-bool use_gcmouse = false;  /* from compatdb, see setup_options */
+bool use_gcmouse = true;  /* from compatdb, see setup_options */
 bool surface_copy = false;  /* WINE_MACDRV_SURFACE, see setup_options */
 bool surface_skip = false;
 double gcmouse_scale = 1;  /* WINE_MACDRV_MOUSE_SCALE, see setup_options */
@@ -360,10 +360,9 @@ static void setup_options(void)
     if (!get_config_key(hkey, appkey, "UsePreciseScrolling", buffer, sizeof(buffer)))
         use_precise_scrolling = IS_OPTION_TRUE(buffer[0]);
 
-    /* GameController mice are off, as upstream, unless compatdb turns them
-       on: its built-in rule gcmouse does for every program, and a rule with
-       gcmouse=false, or dropping that rule (-1), keeps them off. */
-    use_gcmouse = ntdll_get_compat_gcmouse() > 0;
+    /* GameController mice are on, as upstream, unless a compatdb rule with
+       gcmouse=false turns them off (0). */
+    use_gcmouse = ntdll_get_compat_gcmouse() != 0;
     TRACE("GameController mice %s (compatdb gcmouse %d)\n", use_gcmouse ? "on" : "off",
           ntdll_get_compat_gcmouse());
 
@@ -494,7 +493,7 @@ static NTSTATUS macdrv_init(void *arg)
     load_strings(params->strings);
 
     macdrv_nativefs_warn_on = WARN_ON(nativefs);  /* GW2 on Mac (jdrly/gw2-on-mac#422) */
-    if (macdrv_start_cocoa_app(NtGetTickCount()))
+    if (!macdrv_start_cocoa_app(NtGetTickCount()))
     {
         ERR("Failed to start Cocoa app main loop\n");
         return STATUS_UNSUCCESSFUL;
@@ -502,6 +501,7 @@ static NTSTATUS macdrv_init(void *arg)
     if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */
         macdrv_nativefs_start();
 
+    if (use_gcmouse) macdrv_start_gcmouse_input();
     init_user_driver();
     return STATUS_SUCCESS;
 }

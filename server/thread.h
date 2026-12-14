@@ -36,6 +36,7 @@ struct completion_wait;
 enum run_state
 {
     RUNNING,    /* running normally */
+    ENDING,     /* terminated, but its client has not ended yet */
     TERMINATED  /* terminated */
 };
 
@@ -46,6 +47,15 @@ struct inflight_fd
     int server;  /* fd on the server side */
 };
 #define MAX_INFLIGHT_FDS 16  /* max number of fds in flight per thread */
+
+/* descriptor for mach ports currently in flight from client to server */
+struct inflight_port
+{
+    mach_port_t client; /* mach port on the client side (or MACH_PORT_NULL if entry is free) */
+    mach_port_t server; /* mach port on the server side */
+};
+
+#define MAX_INFLIGHT_PORTS 16  /* max number of mach ports in flight per thread */
 
 struct thread
 {
@@ -65,6 +75,7 @@ struct thread
     struct list            system_apc;    /* queue of system async procedure calls */
     struct list            user_apc;      /* queue of user async procedure calls */
     struct inflight_fd     inflight[MAX_INFLIGHT_FDS];  /* fds currently in flight */
+    struct inflight_port   inflight_ports[MAX_INFLIGHT_PORTS];  /* mach ports currently in flight */
     unsigned int           error;         /* current error code */
     union generic_request  req;           /* current request */
     void                  *req_data;      /* variable-size data for request */
@@ -100,6 +111,7 @@ struct thread
     data_size_t            desc_len;      /* thread description length in bytes */
     WCHAR                 *desc;          /* thread description string */
     struct completion_wait *completion_wait; /* completion port wait object the thread is associated with */
+    struct timeout_user   *end_timeout;   /* limit for the client of an ending thread */
 };
 
 extern struct thread *current;
@@ -123,11 +135,14 @@ extern int wake_thread_queue_entry( struct wait_queue_entry *entry );
 extern int add_queue( struct object *obj, struct wait_queue_entry *entry );
 extern void remove_queue( struct object *obj, struct wait_queue_entry *entry );
 extern void kill_thread( struct thread *thread, int violent_death );
+extern void end_thread( struct thread *thread );
 extern void wake_up( struct object *obj, int max );
 extern int thread_queue_apc( struct process *process, struct thread *thread, struct object *owner, const union apc_call *call_data );
 extern void thread_cancel_apc( struct thread *thread, struct object *owner, enum apc_type type );
 extern int thread_add_inflight_fd( struct thread *thread, int client, int server );
 extern int thread_get_inflight_fd( struct thread *thread, int client );
+extern void thread_clear_mach_ports( struct thread *thread );
+extern mach_port_t thread_get_inflight_mach_port( struct thread *thread, mach_port_t client );
 extern struct token *thread_get_impersonation_token( struct thread *thread );
 extern int get_effective_thread_priority( struct thread *thread );
 extern unsigned int set_thread_priority( struct thread *thread, int priority );

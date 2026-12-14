@@ -8,6 +8,7 @@
 static void dump_abstime( const char *prefix, const abstime_t *val );
 static void dump_apc_result( const char *prefix, const union apc_result *val );
 static void dump_async_data( const char *prefix, const struct async_data *val );
+static void dump_fd_desc( const char *prefix, const struct fd_desc *val );
 static void dump_generic_map( const char *prefix, const struct generic_map *val );
 static void dump_hw_input( const char *prefix, const union hw_input *val );
 static void dump_ioctl_code( const char *prefix, const ioctl_code_t *val );
@@ -56,6 +57,7 @@ static void dump_varargs_unicode_strings( const char *prefix, data_size_t size )
 static void dump_varargs_user_handles( const char *prefix, data_size_t size );
 static void dump_varargs_ushorts( const char *prefix, data_size_t size );
 static void dump_varargs_version_res( const char *prefix, data_size_t size );
+static void dump_varargs_window_info( const char *prefix, data_size_t size );
 
 static const void *cur_data;
 static data_size_t cur_size;
@@ -182,6 +184,16 @@ static void dump_terminate_process_reply( const struct terminate_process_reply *
 {
     fprintf( stderr, " self=%d", req->self );
     fprintf( stderr, ", exit_code=%d", req->exit_code );
+}
+
+static void dump_linger_at_exit_request( const struct linger_at_exit_request *req )
+{
+    fprintf( stderr, " fd=%d", req->fd );
+}
+
+static void dump_linger_at_exit_reply( const struct linger_at_exit_reply *req )
+{
+    fprintf( stderr, " linger=%d", req->linger );
 }
 
 static void dump_terminate_thread_request( const struct terminate_thread_request *req )
@@ -695,6 +707,16 @@ static void dump_get_handle_fd_reply( const struct get_handle_fd_reply *req )
     fprintf( stderr, ", options=%08x", req->options );
 }
 
+static void dump_get_handle_mach_port_request( const struct get_handle_mach_port_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_get_handle_mach_port_reply( const struct get_handle_mach_port_reply *req )
+{
+    fprintf( stderr, " access=%08x", req->access );
+}
+
 static void dump_get_directory_cache_entry_request( const struct get_directory_cache_entry_request *req )
 {
     fprintf( stderr, " handle=%04x", req->handle );
@@ -725,6 +747,19 @@ static void dump_get_file_info_request( const struct get_file_info_request *req 
 static void dump_get_file_info_reply( const struct get_file_info_reply *req )
 {
     dump_varargs_bytes( " data=", cur_size );
+}
+
+static void dump_set_file_info_request( const struct set_file_info_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+    dump_async_data( ", async=", &req->async );
+    fprintf( stderr, ", info_class=%08x", req->info_class );
+    dump_varargs_bytes( ", data=", cur_size );
+}
+
+static void dump_set_file_info_reply( const struct set_file_info_reply *req )
+{
+    fprintf( stderr, " wait=%04x", req->wait );
 }
 
 static void dump_get_volume_info_request( const struct get_volume_info_request *req )
@@ -774,6 +809,7 @@ static void dump_recv_socket_reply( const struct recv_socket_reply *req )
     fprintf( stderr, " wait=%04x", req->wait );
     fprintf( stderr, ", options=%08x", req->options );
     fprintf( stderr, ", nonblocking=%d", req->nonblocking );
+    fprintf( stderr, ", ctrlrecv_options=%08x", req->ctrlrecv_options );
 }
 
 static void dump_send_socket_request( const struct send_socket_request *req )
@@ -817,23 +853,6 @@ static void dump_socket_get_icmp_id_request( const struct socket_get_icmp_id_req
 static void dump_socket_get_icmp_id_reply( const struct socket_get_icmp_id_reply *req )
 {
     fprintf( stderr, " icmp_id=%04x", req->icmp_id );
-}
-
-static void dump_get_next_console_request_request( const struct get_next_console_request_request *req )
-{
-    fprintf( stderr, " handle=%04x", req->handle );
-    fprintf( stderr, ", signal=%d", req->signal );
-    fprintf( stderr, ", read=%d", req->read );
-    fprintf( stderr, ", status=%08x", req->status );
-    dump_varargs_bytes( ", out_data=", cur_size );
-}
-
-static void dump_get_next_console_request_reply( const struct get_next_console_request_reply *req )
-{
-    fprintf( stderr, " code=%08x", req->code );
-    fprintf( stderr, ", output=%08x", req->output );
-    fprintf( stderr, ", out_size=%u", req->out_size );
-    dump_varargs_bytes( ", in_data=", cur_size );
 }
 
 static void dump_read_directory_changes_request( const struct read_directory_changes_request *req )
@@ -1688,25 +1707,17 @@ static void dump_create_named_pipe_reply( const struct create_named_pipe_reply *
     fprintf( stderr, ", created=%d", req->created );
 }
 
-static void dump_set_named_pipe_info_request( const struct set_named_pipe_info_request *req )
-{
-    fprintf( stderr, " handle=%04x", req->handle );
-    fprintf( stderr, ", flags=%08x", req->flags );
-}
-
 static void dump_create_window_request( const struct create_window_request *req )
 {
     fprintf( stderr, " parent=%08x", req->parent );
     fprintf( stderr, ", owner=%08x", req->owner );
     fprintf( stderr, ", atom=%04x", req->atom );
     dump_uint64( ", class_instance=", &req->class_instance );
-    dump_uint64( ", instance=", &req->instance );
     fprintf( stderr, ", dpi_context=%08x", req->dpi_context );
-    fprintf( stderr, ", style=%08x", req->style );
-    fprintf( stderr, ", ex_style=%08x", req->ex_style );
     fprintf( stderr, ", ansi=%08x", req->ansi );
-    dump_ratio( ", dpi=", &req->dpi );
-    dump_ratio( ", raw_dpi=", &req->raw_dpi );
+    fprintf( stderr, ", dpi=%08x", req->dpi );
+    dump_ratio( ", scale=", &req->scale );
+    dump_varargs_window_info( ", info=", cur_size );
     dump_varargs_unicode_str( ", class=", cur_size );
 }
 
@@ -1844,7 +1855,7 @@ static void dump_get_window_children_from_point_request( const struct get_window
     fprintf( stderr, " parent=%08x", req->parent );
     fprintf( stderr, ", x=%d", req->x );
     fprintf( stderr, ", y=%d", req->y );
-    dump_ratio( ", dpi=", &req->dpi );
+    fprintf( stderr, ", dpi=%08x", req->dpi );
 }
 
 static void dump_get_window_children_from_point_reply( const struct get_window_children_from_point_reply *req )
@@ -1892,7 +1903,7 @@ static void dump_get_window_rectangles_request( const struct get_window_rectangl
 {
     fprintf( stderr, " handle=%08x", req->handle );
     fprintf( stderr, ", relative=%d", req->relative );
-    dump_ratio( ", dpi=", &req->dpi );
+    fprintf( stderr, ", dpi=%08x", req->dpi );
 }
 
 static void dump_get_window_rectangles_reply( const struct get_window_rectangles_reply *req )
@@ -1923,7 +1934,7 @@ static void dump_get_windows_offset_request( const struct get_windows_offset_req
 {
     fprintf( stderr, " from=%08x", req->from );
     fprintf( stderr, ", to=%08x", req->to );
-    dump_ratio( ", dpi=", &req->dpi );
+    fprintf( stderr, ", dpi=%08x", req->dpi );
 }
 
 static void dump_get_windows_offset_reply( const struct get_windows_offset_reply *req )
@@ -2820,19 +2831,6 @@ static void dump_create_mailslot_reply( const struct create_mailslot_reply *req 
     fprintf( stderr, " handle=%04x", req->handle );
 }
 
-static void dump_set_mailslot_info_request( const struct set_mailslot_info_request *req )
-{
-    fprintf( stderr, " handle=%04x", req->handle );
-    dump_timeout( ", read_timeout=", &req->read_timeout );
-    fprintf( stderr, ", flags=%08x", req->flags );
-}
-
-static void dump_set_mailslot_info_reply( const struct set_mailslot_info_reply *req )
-{
-    dump_timeout( " read_timeout=", &req->read_timeout );
-    fprintf( stderr, ", max_msgsize=%08x", req->max_msgsize );
-}
-
 static void dump_create_directory_request( const struct create_directory_request *req )
 {
     fprintf( stderr, " access=%08x", req->access );
@@ -2957,17 +2955,6 @@ static void dump_allocate_locally_unique_id_request( const struct allocate_local
 static void dump_allocate_locally_unique_id_reply( const struct allocate_locally_unique_id_reply *req )
 {
     dump_luid( " luid=", &req->luid );
-}
-
-static void dump_create_device_manager_request( const struct create_device_manager_request *req )
-{
-    fprintf( stderr, " access=%08x", req->access );
-    fprintf( stderr, ", attributes=%08x", req->attributes );
-}
-
-static void dump_create_device_manager_reply( const struct create_device_manager_reply *req )
-{
-    fprintf( stderr, " handle=%04x", req->handle );
 }
 
 static void dump_create_device_request( const struct create_device_request *req )
@@ -3194,12 +3181,6 @@ static void dump_add_fd_completion_request( const struct add_fd_completion_reque
     fprintf( stderr, ", async=%d", req->async );
 }
 
-static void dump_set_fd_completion_mode_request( const struct set_fd_completion_mode_request *req )
-{
-    fprintf( stderr, " handle=%04x", req->handle );
-    fprintf( stderr, ", flags=%08x", req->flags );
-}
-
 static void dump_set_fd_disp_info_request( const struct set_fd_disp_info_request *req )
 {
     fprintf( stderr, " handle=%04x", req->handle );
@@ -3215,12 +3196,6 @@ static void dump_set_fd_name_info_request( const struct set_fd_name_info_request
     fprintf( stderr, ", flags=%08x", req->flags );
     dump_varargs_unicode_str( ", name=", min( cur_size, req->namelen ));
     dump_varargs_string( ", filename=", cur_size );
-}
-
-static void dump_set_fd_eof_info_request( const struct set_fd_eof_info_request *req )
-{
-    fprintf( stderr, " handle=%04x", req->handle );
-    dump_uint64( ", eof=", &req->eof );
 }
 
 static void dump_get_window_layered_info_request( const struct get_window_layered_info_request *req )
@@ -3450,6 +3425,7 @@ static void dump_d3dkmt_object_create_request( const struct d3dkmt_object_create
 {
     fprintf( stderr, " type=%08x", req->type );
     fprintf( stderr, ", fd=%d", req->fd );
+    dump_fd_desc( ", fd_desc=", &req->fd_desc );
     dump_uint64( ", value=", &req->value );
     dump_varargs_bytes( ", runtime=", cur_size );
 }
@@ -3490,6 +3466,7 @@ static void dump_d3dkmt_object_open_reply( const struct d3dkmt_object_open_reply
 {
     fprintf( stderr, " global=%08x", req->global );
     fprintf( stderr, ", handle=%04x", req->handle );
+    dump_fd_desc( ", fd_desc=", &req->fd_desc );
     fprintf( stderr, ", runtime_size=%u", req->runtime_size );
     dump_varargs_bytes( ", runtime=", cur_size );
 }
@@ -3591,6 +3568,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_init_first_thread_request,
     (dump_func)dump_init_thread_request,
     (dump_func)dump_terminate_process_request,
+    (dump_func)dump_linger_at_exit_request,
     (dump_func)dump_terminate_thread_request,
     (dump_func)dump_get_process_info_request,
     (dump_func)dump_get_process_debug_info_request,
@@ -3632,9 +3610,11 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_alloc_file_handle_request,
     (dump_func)dump_get_handle_unix_name_request,
     (dump_func)dump_get_handle_fd_request,
+    (dump_func)dump_get_handle_mach_port_request,
     (dump_func)dump_get_directory_cache_entry_request,
     (dump_func)dump_flush_request,
     (dump_func)dump_get_file_info_request,
+    (dump_func)dump_set_file_info_request,
     (dump_func)dump_get_volume_info_request,
     (dump_func)dump_lock_file_request,
     (dump_func)dump_unlock_file_request,
@@ -3643,7 +3623,6 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_socket_get_events_request,
     (dump_func)dump_socket_send_icmp_id_request,
     (dump_func)dump_socket_get_icmp_id_request,
-    (dump_func)dump_get_next_console_request_request,
     (dump_func)dump_read_directory_changes_request,
     (dump_func)dump_read_change_request,
     (dump_func)dump_unmount_device_request,
@@ -3725,7 +3704,6 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_ioctl_request,
     (dump_func)dump_set_irp_result_request,
     (dump_func)dump_create_named_pipe_request,
-    (dump_func)dump_set_named_pipe_info_request,
     (dump_func)dump_create_window_request,
     (dump_func)dump_destroy_window_request,
     (dump_func)dump_get_desktop_window_request,
@@ -3823,7 +3801,6 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_tcp_connections_request,
     (dump_func)dump_get_udp_endpoints_request,
     (dump_func)dump_create_mailslot_request,
-    (dump_func)dump_set_mailslot_info_request,
     (dump_func)dump_create_directory_request,
     (dump_func)dump_open_directory_request,
     (dump_func)dump_get_directory_entries_request,
@@ -3835,7 +3812,6 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_object_type_request,
     (dump_func)dump_get_object_types_request,
     (dump_func)dump_allocate_locally_unique_id_request,
-    (dump_func)dump_create_device_manager_request,
     (dump_func)dump_create_device_request,
     (dump_func)dump_delete_device_request,
     (dump_func)dump_get_next_device_request_request,
@@ -3858,10 +3834,8 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_query_completion_request,
     (dump_func)dump_set_completion_info_request,
     (dump_func)dump_add_fd_completion_request,
-    (dump_func)dump_set_fd_completion_mode_request,
     (dump_func)dump_set_fd_disp_info_request,
     (dump_func)dump_set_fd_name_info_request,
-    (dump_func)dump_set_fd_eof_info_request,
     (dump_func)dump_get_window_layered_info_request,
     (dump_func)dump_set_window_layered_info_request,
     (dump_func)dump_alloc_user_handle_request,
@@ -3908,6 +3882,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_init_first_thread_reply,
     (dump_func)dump_init_thread_reply,
     (dump_func)dump_terminate_process_reply,
+    (dump_func)dump_linger_at_exit_reply,
     (dump_func)dump_terminate_thread_reply,
     (dump_func)dump_get_process_info_reply,
     (dump_func)dump_get_process_debug_info_reply,
@@ -3949,9 +3924,11 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_alloc_file_handle_reply,
     (dump_func)dump_get_handle_unix_name_reply,
     (dump_func)dump_get_handle_fd_reply,
+    (dump_func)dump_get_handle_mach_port_reply,
     (dump_func)dump_get_directory_cache_entry_reply,
     (dump_func)dump_flush_reply,
     (dump_func)dump_get_file_info_reply,
+    (dump_func)dump_set_file_info_reply,
     (dump_func)dump_get_volume_info_reply,
     (dump_func)dump_lock_file_reply,
     NULL,
@@ -3960,7 +3937,6 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_socket_get_events_reply,
     NULL,
     (dump_func)dump_socket_get_icmp_id_reply,
-    (dump_func)dump_get_next_console_request_reply,
     NULL,
     (dump_func)dump_read_change_reply,
     NULL,
@@ -4042,7 +4018,6 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_ioctl_reply,
     NULL,
     (dump_func)dump_create_named_pipe_reply,
-    NULL,
     (dump_func)dump_create_window_reply,
     NULL,
     (dump_func)dump_get_desktop_window_reply,
@@ -4140,7 +4115,6 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_tcp_connections_reply,
     (dump_func)dump_get_udp_endpoints_reply,
     (dump_func)dump_create_mailslot_reply,
-    (dump_func)dump_set_mailslot_info_reply,
     (dump_func)dump_create_directory_reply,
     (dump_func)dump_open_directory_reply,
     (dump_func)dump_get_directory_entries_reply,
@@ -4152,7 +4126,6 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_object_type_reply,
     (dump_func)dump_get_object_types_reply,
     (dump_func)dump_allocate_locally_unique_id_reply,
-    (dump_func)dump_create_device_manager_reply,
     NULL,
     NULL,
     (dump_func)dump_get_next_device_request_reply,
@@ -4173,8 +4146,6 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_remove_completion_reply,
     (dump_func)dump_get_thread_completion_reply,
     (dump_func)dump_query_completion_reply,
-    NULL,
-    NULL,
     NULL,
     NULL,
     NULL,
@@ -4225,6 +4196,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "init_first_thread",
     "init_thread",
     "terminate_process",
+    "linger_at_exit",
     "terminate_thread",
     "get_process_info",
     "get_process_debug_info",
@@ -4266,9 +4238,11 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "alloc_file_handle",
     "get_handle_unix_name",
     "get_handle_fd",
+    "get_handle_mach_port",
     "get_directory_cache_entry",
     "flush",
     "get_file_info",
+    "set_file_info",
     "get_volume_info",
     "lock_file",
     "unlock_file",
@@ -4277,7 +4251,6 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "socket_get_events",
     "socket_send_icmp_id",
     "socket_get_icmp_id",
-    "get_next_console_request",
     "read_directory_changes",
     "read_change",
     "unmount_device",
@@ -4359,7 +4332,6 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "ioctl",
     "set_irp_result",
     "create_named_pipe",
-    "set_named_pipe_info",
     "create_window",
     "destroy_window",
     "get_desktop_window",
@@ -4457,7 +4429,6 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "get_tcp_connections",
     "get_udp_endpoints",
     "create_mailslot",
-    "set_mailslot_info",
     "create_directory",
     "open_directory",
     "get_directory_entries",
@@ -4469,7 +4440,6 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "get_object_type",
     "get_object_types",
     "allocate_locally_unique_id",
-    "create_device_manager",
     "create_device",
     "delete_device",
     "get_next_device_request",
@@ -4492,10 +4462,8 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "query_completion",
     "set_completion_info",
     "add_fd_completion",
-    "set_fd_completion_mode",
     "set_fd_disp_info",
     "set_fd_name_info",
-    "set_fd_eof_info",
     "get_window_layered_info",
     "set_window_layered_info",
     "alloc_user_handle",
@@ -4606,6 +4574,7 @@ static const struct
     { "INVALID_OWNER",               STATUS_INVALID_OWNER },
     { "INVALID_PARAMETER",           STATUS_INVALID_PARAMETER },
     { "INVALID_PARAMETER_2",         STATUS_INVALID_PARAMETER_2 },
+    { "INVALID_PARAMETER_3",         STATUS_INVALID_PARAMETER_3 },
     { "INVALID_PIPE_STATE",          STATUS_INVALID_PIPE_STATE },
     { "INVALID_READ_MODE",           STATUS_INVALID_READ_MODE },
     { "INVALID_SECURITY_DESCR",      STATUS_INVALID_SECURITY_DESCR },

@@ -45,28 +45,6 @@ static inline void heat_dl_leave( const sigset_t *sigset )
     pthread_sigmask( SIG_SETMASK, sigset, NULL );
 }
 
-static inline void *heat_dlopen( const char *name, int flags )
-{
-    sigset_t sigset;
-    void *ret;
-
-    heat_dl_enter( &sigset );
-    ret = dlopen( name, flags );
-    heat_dl_leave( &sigset );
-    return ret;
-}
-
-static inline void *heat_dlsym( void *handle, const char *name )
-{
-    sigset_t sigset;
-    void *ret;
-
-    heat_dl_enter( &sigset );
-    ret = dlsym( handle, name );
-    heat_dl_leave( &sigset );
-    return ret;
-}
-
 static inline int heat_dlclose( void *handle )
 {
     sigset_t sigset;

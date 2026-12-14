@@ -46,11 +46,16 @@ static inline bool gcmouse_parse_scale(const char *str, double *scale)
     return true;
 }
 
-/* adds one report to the sum not yet posted, scaled first. At 1 the product is the delta itself,
-   so the sum is the one without a factor. */
+/* adds one report to the sum not yet posted, scaled first. At 1 I keep the driver's float rounding. */
 static inline void gcmouse_add_movement(double *sum_x, double *sum_y, float delta_x, float delta_y,
                                         double scale)
 {
+    if (scale == 1)
+    {
+        *sum_x = (float)(*sum_x + delta_x);
+        *sum_y = (float)(*sum_y - delta_y);
+        return;
+    }
     *sum_x += delta_x * scale;
     *sum_y -= delta_y * scale;  /* GameController's y axis points up */
 }

@@ -52,25 +52,10 @@ static void check_sum( int every )
     fail( what );
 }
 
-/* athei's cocoa_gcmouse.m before the factor (wine 53def89293a, :70-74 and :105-107), the
-   reference for the sums at 1 */
-static void engine_add( double *sum_x, double *sum_y, float delta_x, float delta_y )
-{
-    *sum_x += delta_x;
-    *sum_y -= delta_y;
-}
-
-static int engine_take( double *sum )
-{
-    int counts = *sum;
-
-    *sum -= counts;
-    return counts;
-}
-
 static void check_one( void )
 {
-    double sum_x = 0, sum_y = 0, engine_x = 0, engine_y = 0;
+    double sum_x = 0, sum_y = 0;
+    float engine_x = 0, engine_y = 0;
     unsigned int seed = 59;
     int i;
 
@@ -85,20 +70,22 @@ static void check_one( void )
         dy = (float)(int)(seed >> 8 & 0xffff) / 61 - 500;
         if (i % 3 == 0) dx /= 4096;
         gcmouse_add_movement( &sum_x, &sum_y, dx, dy, 1 );
-        engine_add( &engine_x, &engine_y, dx, dy );
-        if (memcmp( &sum_x, &engine_x, sizeof(double) ) || memcmp( &sum_y, &engine_y, sizeof(double) ))
+        engine_x += dx;
+        engine_y -= dy;
+        if (sum_x != engine_x || sum_y != engine_y)
         {
             fail( "at 1 a sum differs from the engine's" );
             return;
         }
-        if (i % 5) continue;
-        if (gcmouse_take_counts( &sum_x ) != engine_take( &engine_x ) ||
-            gcmouse_take_counts( &sum_y ) != engine_take( &engine_y ) ||
-            memcmp( &sum_x, &engine_x, sizeof(double) ) || memcmp( &sum_y, &engine_y, sizeof(double) ))
+
+        if (gcmouse_take_counts( &sum_x ) != (int)engine_x ||
+            gcmouse_take_counts( &sum_y ) != (int)engine_y)
         {
-            fail( "at 1 the counts posted or the fraction left differ from the engine's" );
+            fail( "at 1 the counts posted differ from the engine's" );
             return;
         }
+        engine_x -= (int)engine_x;
+        engine_y -= (int)engine_y;
     }
 }
 

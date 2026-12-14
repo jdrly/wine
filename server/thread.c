@@ -41,9 +41,7 @@
 #include <sys/resource.h>
 #endif
 #ifdef __APPLE__
-#include <mach/mach_init.h>
 #include <mach/mach_time.h>
-#include <mach/mach_port.h>
 #include <mach/thread_act.h>
 #endif
 
@@ -248,7 +246,7 @@ static void apply_thread_priority( struct thread *thread )
     int throughput_qos, latency_qos;
     struct thread_extended_policy thread_extended_policy;
     struct thread_precedence_policy thread_precedence_policy;
-    mach_port_t thread_port, process_port = thread->process->trace_data;
+    mach_port_t thread_port, process_port = thread->process->process_port;
     int effective_priority = get_effective_thread_priority( thread );
 
     if (!process_port) return;
@@ -382,6 +380,7 @@ static inline void init_thread_structure( struct thread *thread )
     thread->creation_time = current_time;
     thread->exit_time     = 0;
     thread->completion_wait = NULL;
+    thread->end_timeout   = NULL;
 
     list_init( &thread->mutex_list );
     list_init( &thread->d3dkmt_mutexes );
@@ -391,6 +390,7 @@ static inline void init_thread_structure( struct thread *thread )
 
     for (i = 0; i < MAX_INFLIGHT_FDS; i++)
         thread->inflight[i].server = thread->inflight[i].client = -1;
+    thread_clear_mach_ports( thread );
 }
 
 static inline int is_thread_suspended( struct thread *thread )
@@ -555,6 +555,16 @@ static struct list *thread_get_kernel_obj_list( struct object *obj )
     return &thread->kernel_object;
 }
 
+/* fail a pending context request of a killed thread */
+static void cleanup_thread_context( struct thread *thread )
+{
+    if (!thread->context) return;
+    thread->context->status = STATUS_ACCESS_DENIED;
+    signal_sync( thread->context->sync );
+    release_object( thread->context );
+    thread->context = NULL;
+}
+
 /* cleanup everything that is no longer needed by a dead thread */
 /* used by destroy_thread and kill_thread */
 static void cleanup_thread( struct thread *thread )
@@ -562,13 +572,7 @@ static void cleanup_thread( struct thread *thread )
     int i;
 
     cleanup_thread_completion( thread );
-    if (thread->context)
-    {
-        thread->context->status = STATUS_ACCESS_DENIED;
-        signal_sync( thread->context->sync );
-        release_object( thread->context );
-        thread->context = NULL;
-    }
+    cleanup_thread_context( thread );
     clear_apc_queue( &thread->system_apc );
     clear_apc_queue( &thread->user_apc );
     free( thread->req_data );
@@ -588,6 +592,7 @@ static void cleanup_thread( struct thread *thread )
             thread->inflight[i].client = thread->inflight[i].server = -1;
         }
     }
+    thread_clear_mach_ports( thread );
     free( thread->desc );
     thread->req_data = NULL;
     thread->reply_data = NULL;
@@ -866,7 +871,7 @@ static void set_thread_info( struct thread *thread,
         affinity_t affinity = req->affinity & req->system_affinity;
         if (!affinity || (affinity & thread->process->affinity) != affinity)
             set_error( STATUS_INVALID_PARAMETER );
-        else if (thread->state == TERMINATED)
+        else if (thread->state != RUNNING)
             set_error( STATUS_THREAD_IS_TERMINATING );
         else if (set_thread_affinity( thread, affinity ))
             file_set_error();
@@ -877,7 +882,7 @@ static void set_thread_info( struct thread *thread,
         if (!affinity) affinity = thread->process->affinity & req->system_affinity;
         if (affinity & ~req->system_affinity)
             set_error( STATUS_INVALID_PARAMETER );
-        else if (thread->state == TERMINATED)
+        else if (thread->state != RUNNING)
             set_error( STATUS_THREAD_IS_TERMINATING );
         else
         {
@@ -920,6 +925,7 @@ static void set_thread_info( struct thread *thread,
 /* stop a thread (at the Unix level) */
 void stop_thread( struct thread *thread )
 {
+    if (thread->state != RUNNING) return;  /* killed, it does not stop again */
     if (thread->context) return;  /* already suspended, no need for a signal */
     if (!(thread->context = create_thread_context( thread ))) return;
     /* can't stop a thread while initialisation is in progress */
@@ -1401,7 +1407,7 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
 {
     struct list *queue;
 
-    if (thread && thread->state == TERMINATED && process)
+    if (thread && thread->state != RUNNING && process)
         thread = NULL;
 
     if (!thread)  /* find a suitable thread inside the process */
@@ -1411,7 +1417,7 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
         /* first try to find a waiting thread */
         LIST_FOR_EACH_ENTRY( candidate, &process->thread_list, struct thread, proc_entry )
         {
-            if (candidate->state == TERMINATED) continue;
+            if (candidate->state != RUNNING) continue;
             if (is_in_apc_wait( candidate ))
             {
                 thread = candidate;
@@ -1423,6 +1429,7 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
             /* then use the first one that accepts a signal */
             LIST_FOR_EACH_ENTRY( candidate, &process->thread_list, struct thread, proc_entry )
             {
+                if (candidate->state != RUNNING) continue;
                 if (send_thread_signal( candidate, SIGUSR1 ))
                 {
                     thread = candidate;
@@ -1435,7 +1442,7 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
     }
     else
     {
-        if (thread->state == TERMINATED) return 0;
+        if (thread->state != RUNNING) return 0;
         if (!(queue = get_apc_queue( thread, apc->call.type ))) return 1;
         /* send signal for system APCs if needed */
         if (queue == &thread->system_apc && list_empty( queue ) && !is_in_apc_wait( thread ))
@@ -1573,6 +1580,7 @@ int thread_get_inflight_fd( struct thread *thread, int client )
             {
                 ret = thread->inflight[i].server;
                 thread->inflight[i].server = thread->inflight[i].client = -1;
+                clear_error();
                 return ret;
             }
         }
@@ -1580,29 +1588,114 @@ int thread_get_inflight_fd( struct thread *thread, int client )
     return -1;
 }
 
+static void end_thread_timeout( void *private )
+{
+    struct thread *thread = private;
+
+    thread->end_timeout = NULL;
+    kill_thread( thread, 0 );
+}
+
+/* end the threads of a process that are ending, once no other thread runs */
+static void end_ending_threads( struct process *process )
+{
+    struct thread *thread;
+
+restart:
+    LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
+    {
+        if (thread->state != ENDING) continue;
+        if (thread == current)
+        {
+            /* the handler of its request may still use it: end it right after */
+            if (thread->end_timeout) remove_timeout_user( thread->end_timeout );
+            thread->end_timeout = add_timeout_user( 0, end_thread_timeout, thread );
+            continue;
+        }
+        kill_thread( thread, 0 );
+        goto restart;
+    }
+}
+
 /* kill a thread on the spot */
 void kill_thread( struct thread *thread, int violent_death )
 {
-    if (thread->state == TERMINATED) return;  /* already killed */
+    struct process *process = thread->process;
+    enum run_state state = thread->state;
+
+    if (state == TERMINATED) return;  /* already killed */
     thread->state = TERMINATED;
     thread->exit_time = current_time;
     if (current == thread) current = NULL;
     if (debug_level)
         fprintf( stderr,"%04x: *killed* exit_code=%d\n",
                  thread->id, thread->exit_code );
+    if (state == ENDING)
+    {
+        /* end_thread() did the rest, and its client ended or ran out of time */
+        process->ending_threads--;
+        if (thread->end_timeout) remove_timeout_user( thread->end_timeout );
+        thread->end_timeout = NULL;
+        violent_death = 0;
+        /* a request in flight at the kill may have taken a mutex since */
+        abandon_mutexes( thread );
+    }
+    else
+    {
+        if (thread->wait)
+        {
+            while (thread->wait) end_wait( thread, STATUS_THREAD_IS_TERMINATING );
+            send_thread_wakeup( thread, 0, thread->exit_code );
+            /* if it is waiting on the socket, we don't need to send a SIGQUIT */
+            violent_death = 0;
+        }
+        kill_console_processes( thread, 0 );
+        abandon_mutexes( thread );
+    }
+    signal_sync( thread->sync );
+    if (violent_death) send_thread_signal( thread, SIGQUIT );
+    cleanup_thread( thread );
+    /* ending threads do not keep the process: end them with its last other thread */
+    if (process->ending_threads && process->running_threads - process->ending_threads == 1)
+        end_ending_threads( process );
+    remove_process_thread( process, thread );
+    release_object( thread );
+}
+
+/* terminate a thread for NtTerminateThread() or the end of its process; as on
+ * Windows, its object is signaled and it leaves the process only once the
+ * thread has ended, which its client shows by closing its request pipe, as
+ * at a normal thread exit; a thread killed inside a unix call ends when the
+ * call returns, and the thread is ended here after a second at the latest */
+void end_thread( struct thread *thread )
+{
+    struct process *process = thread->process;
+
+    if (thread->state != RUNNING) return;
+    /* a thread that has not started, the current one, or the last that runs */
+    if (!thread->reply_fd || thread == current || process->running_threads - process->ending_threads <= 1)
+    {
+        kill_thread( thread, 1 );
+        return;
+    }
+    if (debug_level)
+        fprintf( stderr,"%04x: *ending* exit_code=%d\n",
+                 thread->id, thread->exit_code );
+    grab_object( thread );
+    thread->state = ENDING;
+    process->ending_threads++;
+    thread->end_timeout = add_timeout_user( -TICKS_PER_SEC, end_thread_timeout, thread );
+    kill_console_processes( thread, 0 );
+    abandon_mutexes( thread );
+    cleanup_thread_context( thread );
+    clear_apc_queue( &thread->system_apc );
+    clear_apc_queue( &thread->user_apc );
     if (thread->wait)
     {
         while (thread->wait) end_wait( thread, STATUS_THREAD_IS_TERMINATING );
         send_thread_wakeup( thread, 0, thread->exit_code );
-        /* if it is waiting on the socket, we don't need to send a SIGQUIT */
-        violent_death = 0;
     }
-    kill_console_processes( thread, 0 );
-    abandon_mutexes( thread );
-    signal_sync( thread->sync );
-    if (violent_death) send_thread_signal( thread, SIGQUIT );
-    cleanup_thread( thread );
-    remove_process_thread( thread->process, thread );
+    else if (!send_thread_signal( thread, SIGQUIT )) kill_thread( thread, 0 );
     release_object( thread );
 }
 
@@ -1616,7 +1709,7 @@ static void copy_context( struct context_data *to, const struct context_data *fr
     if (flags & SERVER_CTX_FLOATING_POINT) to->fp = from->fp;
     if (flags & SERVER_CTX_DEBUG_REGISTERS) to->debug = from->debug;
     if (flags & SERVER_CTX_EXTENDED_REGISTERS) to->ext = from->ext;
-    if (flags & SERVER_CTX_YMM_REGISTERS) to->ymm = from->ymm;
+    if (flags & SERVER_CTX_VECTOR_REGISTERS) to->vector = from->vector;
     if (flags & SERVER_CTX_EXEC_SPACE) to->exec_space = from->exec_space;
     if (flags & SERVER_CTX_TLS) to->tls = from->tls;
 }
@@ -1797,8 +1890,9 @@ DECL_HANDLER(terminate_thread)
 
     if ((thread = get_thread_from_handle( req->handle, THREAD_TERMINATE )))
     {
-        thread->exit_code = req->exit_code;
-        if (thread != current) kill_thread( thread, 1 );
+        /* an ending thread keeps the exit code of its first termination */
+        if (thread->state != ENDING) thread->exit_code = req->exit_code;
+        if (thread != current) end_thread( thread );
         else reply->self = 1;
         cancel_terminating_thread_asyncs( thread );
         release_object( thread );
@@ -1841,7 +1935,7 @@ DECL_HANDLER(get_thread_info)
         reply->flags          = 0;
         if (thread->dbg_hidden)
             reply->flags |= GET_THREAD_INFO_FLAG_DBG_HIDDEN;
-        if (thread->state == TERMINATED)
+        if (thread->state != RUNNING)
             reply->flags |= GET_THREAD_INFO_FLAG_TERMINATED;
         if (thread->process->user_threads == 1)
             reply->flags |= GET_THREAD_INFO_FLAG_LAST;
@@ -1897,7 +1991,7 @@ DECL_HANDLER(suspend_thread)
 
     if ((thread = get_thread_from_handle( req->handle, THREAD_SUSPEND_RESUME )))
     {
-        if (thread->state == TERMINATED) set_error( STATUS_ACCESS_DENIED );
+        if (thread->state != RUNNING) set_error( STATUS_ACCESS_DENIED );
         else reply->count = suspend_thread( thread );
         release_object( thread );
     }
@@ -2000,6 +2094,14 @@ DECL_HANDLER(select)
         signal_sync( apc->sync );
         close_handle( current->process, req->prev_apc );
         release_object( apc );
+    }
+
+    if (current->state == ENDING)
+    {
+        /* a killed thread waits no more, the wakeup ends it as kill_thread()'s does */
+        set_error( STATUS_PENDING );
+        send_thread_wakeup( current, 0, current->exit_code );
+        return;
     }
 
     reply->signaled = select_on( &select_op, op_size, req->cookie, req->flags, req->timeout );
@@ -2299,7 +2401,7 @@ DECL_HANDLER(set_thread_context)
         set_error( STATUS_INVALID_PARAMETER );
     else if (thread->is_system)
         set_error( STATUS_ACCESS_DENIED );
-    else if (thread->state == TERMINATED)
+    else if (thread->state != RUNNING)
         set_error( STATUS_UNSUCCESSFUL );
     else
     {

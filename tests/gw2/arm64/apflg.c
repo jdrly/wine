@@ -1,8 +1,6 @@
-/* gw2 (jdrly/gw2-on-mac#463): WINE_HEAT_APFLG=1 adds Apple hardware AF (NZCV bit 27,
- * 0x08000000) to the ARM64 user CPSR mask alongside PF (bit 26, 0x04000000) and clears it
- * from the host mask so signals, exceptions and thread contexts save and restore bit 27 from
- * user state. Unset, invalid, or set for another exe, ntdll keeps upstream 0xf620fc30 and
- * strips bit 27.
+/* gw2 (jdrly/gw2-on-mac#463, #503): WINE_HEAT_APFLG=1 preserves Apple hardware
+ * PF and AF in NZCV bits 26 and 27. Wine 12 also carries x64-only bits in the
+ * server context, separate from hardware PSTATE.
  *
  * Built as a native ARM64 PE binary (aarch64-w64-mingw32-clang) so NtGetContextThread,
  * NtSetContextThread and exception records expose ARM64 CONTEXT.Cpsr directly rather than
@@ -17,16 +15,32 @@
 #include <string.h>
 #include <windows.h>
 
+static unsigned int heat_mode;
+#include "heat_pstate.h"
+
 #if !defined(__aarch64__) && !defined(_M_ARM64)
 #error "apflg.c must be compiled for native ARM64"
 #endif
 
-#define BASE_USER_MASK  0xf620fc30UL
+#define BASE_USER_MASK  0xf0200000UL
+#define X64_ONLY_MASK   0x0000c020UL
 #define PFLG_BIT        0x04000000UL
 #define APFLG_BIT       0x08000000UL
-#define APFLG_USER_MASK (BASE_USER_MASK | APFLG_BIT)
+#define APFLG_USER_MASK (BASE_USER_MASK | PFLG_BIT | APFLG_BIT)
 #define NZCV_AP_MASK    0xfc000000UL
-#define NZCV_P_MASK     0xf4000000UL
+#define NZCV_MASK       0xf0000000UL
+
+static const struct
+{
+    const char *name;
+    ULONG init_nzcv;
+    ULONG set_flags;
+} rounds[] = {
+    { "both_to_none", 0x5c000000UL, 0xa0000000UL },
+    { "pf_to_af",     0x24000000UL, 0x88000000UL },
+    { "af_to_pf",     0x88000000UL, 0x24000000UL },
+    { "none_to_both", 0x50000000UL, 0xac000000UL },
+};
 
 static const char *phase = "startup";
 
@@ -42,6 +56,28 @@ static LONG (WINAPI *pNtGetContextThread)( HANDLE, CONTEXT * );
 static LONG (WINAPI *pNtSetContextThread)( HANDLE, const CONTEXT * );
 static void *pNtSignalAndWaitForSingleObject;
 static long long compat_trap;
+
+static void check_pstate_helpers( BOOL enabled )
+{
+    ULONG expected_mask = enabled ? APFLG_USER_MASK : BASE_USER_MASK;
+    ULONG h, u;
+
+    heat_mode = enabled ? HEAT_APFLG : 0;
+    if (heat_cpsr_user_mask( BASE_USER_MASK ) != expected_mask)
+        FAIL( "enabled=%d: expected mask 0x%08lx", enabled, expected_mask );
+    for (h = 0; h < 4; h++)
+        for (u = 0; u < 4; u++)
+        {
+            ULONG host = 0x50000000UL | X64_ONLY_MASK | (h << 26);
+            ULONG user = 0xa0200010UL | (u << 26);
+            ULONG want = 0xa0200000UL | X64_ONLY_MASK | ((enabled ? u : h) << 26);
+            ULONG got = heat_restore_pstate( host, user, BASE_USER_MASK );
+            if (got != want)
+                FAIL( "enabled=%d host=0x%08lx user=0x%08lx got=0x%08lx want=0x%08lx",
+                      enabled, host, user, got, want );
+        }
+    printf( "gw2 test apflg: %s: enabled=%d, 16 host/user pairs passed\n", phase, enabled );
+}
 
 static BOOL env_is( const char *name, const char *want )
 {
@@ -126,10 +162,10 @@ static DWORD WINAPI dummy_thread( void *arg )
     return 0;
 }
 
-static void check_mask_roundtrip( HANDLE thread, ULONG want_mask, BOOL want_apflg )
+static void check_mask_roundtrip( HANDLE thread, ULONG want_mask )
 {
     CONTEXT orig, ctx, got;
-    ULONG changed;
+    size_t i;
     LONG status;
 
     memset( &orig, 0xcc, sizeof(orig) );
@@ -139,25 +175,18 @@ static void check_mask_roundtrip( HANDLE thread, ULONG want_mask, BOOL want_apfl
 
     ctx = orig;
     ctx.ContextFlags = CONTEXT_CONTROL;
-    ctx.Cpsr = ~orig.Cpsr;
-    if ((status = pNtSetContextThread( thread, &ctx )))
-        FAIL( "NtSetContextThread(flip) failed: 0x%08lx", (unsigned long)status );
-
-    memset( &got, 0xcc, sizeof(got) );
-    got.ContextFlags = CONTEXT_CONTROL;
-    if ((status = pNtGetContextThread( thread, &got )))
-        FAIL( "NtGetContextThread(got) failed: 0x%08lx", (unsigned long)status );
-
-    changed = orig.Cpsr ^ got.Cpsr;
-    printf( "gw2 test apflg: %s: orig=0x%08lx flipped=0x%08lx mask=0x%08lx want=0x%08lx\n",
-            phase, (unsigned long)orig.Cpsr, (unsigned long)got.Cpsr,
-            (unsigned long)changed, (unsigned long)want_mask );
-    if (changed != want_mask)
-        FAIL( "cpsr mask 0x%08lx != expected 0x%08lx", (unsigned long)changed, (unsigned long)want_mask );
-    if (!(changed & PFLG_BIT))
-        FAIL( "bit 26 (PF) was not preserved in mask 0x%08lx", (unsigned long)changed );
-    if (!!(changed & APFLG_BIT) != want_apflg)
-        FAIL( "bit 27 (AF) mismatch: mask=0x%08lx want_apflg=%d", (unsigned long)changed, want_apflg );
+    for (i = 0; i < sizeof(rounds) / sizeof(rounds[0]); i++)
+    {
+        ctx.Cpsr = rounds[i].set_flags | ~NZCV_AP_MASK;
+        if ((status = pNtSetContextThread( thread, &ctx )))
+            FAIL( "%s: NtSetContextThread failed: 0x%08lx", rounds[i].name, (unsigned long)status );
+        got.ContextFlags = CONTEXT_CONTROL;
+        if ((status = pNtGetContextThread( thread, &got )))
+            FAIL( "%s: NtGetContextThread failed: 0x%08lx", rounds[i].name, (unsigned long)status );
+        if (got.Cpsr != (ctx.Cpsr & want_mask))
+            FAIL( "%s: server Cpsr=0x%08lx, expected 0x%08lx", rounds[i].name,
+                  (unsigned long)got.Cpsr, (unsigned long)(ctx.Cpsr & want_mask) );
+    }
 
     orig.ContextFlags = CONTEXT_CONTROL;
     if ((status = pNtSetContextThread( thread, &orig )))
@@ -276,13 +305,10 @@ static void run_syscall_round( const char *label, unsigned long long init_nzcv,
     CloseHandle( sa.stop );
 }
 
-/* User-mode spin loop that never modifies NZCV between msr and mrs:
- * SIGUSR1 interrupts it in user mode, exercising save_context() and restore_context()
- * with controlled hardware AF/PF in PSTATE_sig. */
+/* I pin NZCV until SIGUSR1, sample it in X11 and resume at the mrs in X12. */
 struct spin_args
 {
     volatile unsigned int entered;
-    volatile unsigned int stop;
     unsigned long long init_nzcv;
     unsigned long long out_nzcv;
     long long trap_kr;
@@ -297,16 +323,17 @@ static DWORD WINAPI spin_thread( void *arg )
     if (a->trap_kr != 0) return 2;
 
     __asm__ volatile(
-        "msr nzcv, %[init]\n\t"
-        "stlr %w[one], [%[entered]]\n\t"
+        "adr x12, 2f\n\t"
         "1:\n\t"
-        "yield\n\t"
-        "ldar w11, [%[stop]]\n\t"
-        "cbz w11, 1b\n\t"
+        "msr nzcv, %[init]\n\t"
+        "mrs x11, nzcv\n\t"
+        "stlr %w[one], [%[entered]]\n\t"
+        "b 1b\n\t"
+        "2:\n\t"
         "mrs %[out], nzcv\n\t"
         : [out] "=&r"(out_nzcv)
-        : [init] "r"(a->init_nzcv), [one] "r"(1u), [entered] "r"(&a->entered), [stop] "r"(&a->stop)
-        : "x11", "cc", "memory"
+        : [init] "r"(a->init_nzcv), [one] "r"(1u), [entered] "r"(&a->entered)
+        : "x11", "x12", "cc", "memory"
     );
 
     a->out_nzcv = out_nzcv;
@@ -315,10 +342,13 @@ static DWORD WINAPI spin_thread( void *arg )
 }
 
 static void run_usermode_round( const char *label, unsigned long long init_nzcv,
-                                ULONG set_nzcv, ULONG want_orig, ULONG want_out )
+                                ULONG set_nzcv, ULONG want_mask )
 {
     struct spin_args sa;
-    CONTEXT orig, ctx;
+    CONTEXT orig, ctx, got;
+    ULONG want_orig = init_nzcv & want_mask;
+    ULONG want_set = set_nzcv & want_mask;
+    ULONG out_mask = want_mask & NZCV_AP_MASK;
     HANDLE t;
     DWORD code;
     LONG status;
@@ -337,9 +367,11 @@ static void run_usermode_round( const char *label, unsigned long long init_nzcv,
     if (SuspendThread( t ) == (DWORD)-1)
         FAIL( "%s: SuspendThread failed (%lu)", label, GetLastError() );
     memset( &orig, 0xcc, sizeof(orig) );
-    orig.ContextFlags = CONTEXT_CONTROL;
+    orig.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
     if ((status = pNtGetContextThread( t, &orig )))
         FAIL( "%s: NtGetContextThread failed: 0x%08lx", label, (unsigned long)status );
+    if ((orig.X11 & NZCV_AP_MASK) != init_nzcv)
+        FAIL( "%s: raw NZCV=0x%08llx, expected 0x%08llx", label, orig.X11 & NZCV_AP_MASK, init_nzcv );
     if ((orig.Cpsr & NZCV_AP_MASK) != want_orig)
         FAIL( "%s: save_context Cpsr=0x%08lx (bits 31:26=0x%08lx), expected 0x%08lx",
               label, (unsigned long)orig.Cpsr, (unsigned long)(orig.Cpsr & NZCV_AP_MASK),
@@ -347,11 +379,17 @@ static void run_usermode_round( const char *label, unsigned long long init_nzcv,
 
     ctx = orig;
     ctx.ContextFlags = CONTEXT_CONTROL;
+    ctx.Pc = orig.X12;
     ctx.Cpsr = (orig.Cpsr & ~NZCV_AP_MASK) | set_nzcv;
     if ((status = pNtSetContextThread( t, &ctx )))
         FAIL( "%s: NtSetContextThread failed: 0x%08lx", label, (unsigned long)status );
 
-    __atomic_store_n( &sa.stop, 1u, __ATOMIC_RELEASE );
+    got.ContextFlags = CONTEXT_CONTROL;
+    if ((status = pNtGetContextThread( t, &got )))
+        FAIL( "%s: NtGetContextThread after set failed: 0x%08lx", label, (unsigned long)status );
+    if (got.Pc != ctx.Pc || (got.Cpsr & NZCV_AP_MASK) != want_set)
+        FAIL( "%s: suspended PC match=%d, Cpsr=0x%08lx, expected 0x%08lx", label,
+              got.Pc == ctx.Pc, got.Cpsr & NZCV_AP_MASK, want_set );
     if (ResumeThread( t ) == (DWORD)-1)
         FAIL( "%s: ResumeThread failed (%lu)", label, GetLastError() );
     if (WaitForSingleObject( t, 30000 ) != WAIT_OBJECT_0)
@@ -359,12 +397,12 @@ static void run_usermode_round( const char *label, unsigned long long init_nzcv,
     if (!GetExitCodeThread( t, &code ) || code)
         FAIL( "%s: spin_thread exited with %lu (trap_kr=%lld)", label, code, sa.trap_kr );
 
-    printf( "gw2 test apflg: %s/%s: orig=0x%08lx set=0x%08lx out=0x%08llx want=0x%08lx\n",
-            phase, label, (unsigned long)(orig.Cpsr & NZCV_AP_MASK), (unsigned long)set_nzcv,
-            sa.out_nzcv & NZCV_AP_MASK, (unsigned long)want_out );
-    if ((sa.out_nzcv & NZCV_AP_MASK) != want_out)
-        FAIL( "%s: restore_context NZCV=0x%08llx, expected 0x%08lx",
-              label, sa.out_nzcv & NZCV_AP_MASK, (unsigned long)want_out );
+    printf( "gw2 test apflg: %s/%s: raw=0x%08llx orig=0x%08lx set=0x%08lx server=0x%08lx out=0x%08llx mask=0x%08lx want=0x%08lx\n",
+            phase, label, orig.X11 & NZCV_AP_MASK, orig.Cpsr & NZCV_AP_MASK, set_nzcv, got.Cpsr & NZCV_AP_MASK,
+            sa.out_nzcv & NZCV_AP_MASK, out_mask, want_set );
+    if ((sa.out_nzcv & out_mask) != want_set)
+        FAIL( "%s: restore_context NZCV=0x%08llx (mask 0x%08lx), expected 0x%08lx",
+              label, sa.out_nzcv & NZCV_AP_MASK, out_mask, want_set );
 
     CloseHandle( t );
 }
@@ -412,10 +450,15 @@ int main( void )
     DWORD mode_len, trap_len, code;
     BOOL want_apflg;
     ULONG want_mask;
+    size_t i;
     long long kr;
     HANDLE t;
 
     setvbuf( stdout, NULL, _IONBF, 0 );
+
+    phase = "pstate_helpers";
+    check_pstate_helpers( FALSE );
+    check_pstate_helpers( TRUE );
 
     pNtGetContextThread = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "NtGetContextThread" );
     pNtSetContextThread = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "NtSetContextThread" );
@@ -462,7 +505,7 @@ int main( void )
     phase = "create_suspended";
     if (!(t = CreateThread( NULL, 0, dummy_thread, NULL, CREATE_SUSPENDED, NULL )))
         FAIL( "CreateThread(CREATE_SUSPENDED) failed (%lu)", GetLastError() );
-    check_mask_roundtrip( t, want_mask, want_apflg );
+    check_mask_roundtrip( t, want_mask | X64_ONLY_MASK );
     if (ResumeThread( t ) == (DWORD)-1)
         FAIL( "ResumeThread failed (%lu)", GetLastError() );
     if (WaitForSingleObject( t, 30000 ) != WAIT_OBJECT_0)
@@ -471,42 +514,20 @@ int main( void )
         FAIL( "dummy thread exited with %lu", code );
     CloseHandle( t );
 
-    /* 2. Thread suspended inside NtSignalAndWaitForSingleObject: exercises usr1_handler ->
-     *    NtSetContextThread(self) -> frame->cpsr -> __wine_syscall_dispatcher_return (msr NZCV). */
-    phase = "syscall_suspend";
-    run_syscall_round( "set_af_pf", 0x50000000ULL, 0xac000000UL,
-                       0x50000000UL, want_apflg ? 0xac000000UL : 0xa4000000UL );
-    run_syscall_round( "clear_af", 0x5c000000ULL, 0x24000000UL,
-                       want_apflg ? 0x5c000000UL : 0x54000000UL, 0x24000000UL );
+    for (i = 0; i < sizeof(rounds) / sizeof(rounds[0]); i++)
+    {
+        ULONG init = rounds[i].init_nzcv, set = rounds[i].set_flags;
+        ULONG saved = init & want_mask, restored = set & want_mask;
 
-    /* 3. Thread suspended in user mode: exercises usr1_handler -> save_context -> wait_suspend
-     *    -> restore_context with hardware AF/PF live in PSTATE_sig.
-     *    Round A (0->1) tests setting AF; Round B (1->0) tests clearing stale host AF. */
-    phase = "usermode_suspend";
-    run_usermode_round( "set_af_pf", 0x50000000ULL, 0xac000000UL,
-                        0x50000000UL, want_apflg ? 0xac000000UL : 0xa4000000UL );
-    run_usermode_round( "clear_af", 0x5c000000ULL, 0x24000000UL,
-                        want_apflg ? 0x5c000000UL : 0x54000000UL,
-                        want_apflg ? 0x24000000UL : 0x2c000000UL );
+        phase = "syscall_suspend";
+        run_syscall_round( rounds[i].name, init, set, saved, restored );
+        phase = "usermode_suspend";
+        run_usermode_round( rounds[i].name, init, set, want_mask );
+    }
 
-    /* 4. Exception + VEH + NtContinue: exercises segv_handler -> save_context ->
-     *    setup_raise_exception -> NtSetContextThread(self) -> usr2_handler across all four
-     *    (AF, PF) combinations, including setting and clearing AF. */
     phase = "exception_continue";
     {
-        static const struct
-        {
-            const char *name;
-            unsigned long long init_nzcv;
-            ULONG set_flags;
-        } rounds[] = {
-            { "af1_pf1_to_af1_pf1", 0x5c000000ULL, 0xac000000UL },
-            { "af1_pf1_to_af0_pf1", 0xac000000ULL, 0x24000000UL }, /* AF clear */
-            { "af0_pf1_to_af1_pf0", 0x24000000ULL, 0x88000000UL }, /* AF set, PF clear */
-            { "af1_pf0_to_af0_pf0", 0x88000000ULL, 0x00000000UL }, /* both clear */
-        };
         void *page, *veh;
-        size_t i;
 
         if (!(page = VirtualAlloc( NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS )))
             FAIL( "VirtualAlloc(PAGE_NOACCESS) failed (%lu)", GetLastError() );
@@ -517,8 +538,8 @@ int main( void )
         veh_hits = 0;
         for (i = 0; i < sizeof(rounds) / sizeof(rounds[0]); i++)
         {
-            ULONG want_seen = (ULONG)(rounds[i].init_nzcv & (want_apflg ? NZCV_AP_MASK : NZCV_P_MASK));
-            ULONG out_mask = want_apflg ? NZCV_AP_MASK : NZCV_P_MASK;
+            ULONG want_seen = (ULONG)(rounds[i].init_nzcv & (want_apflg ? NZCV_AP_MASK : NZCV_MASK));
+            ULONG out_mask = want_apflg ? NZCV_AP_MASK : NZCV_MASK;
             ULONG want_out = rounds[i].set_flags & out_mask;
             unsigned long long out;
 
@@ -529,7 +550,7 @@ int main( void )
                 FAIL( "%s: expected %lu VEH hits, got %ld",
                       rounds[i].name, (unsigned long)(i + 1), (long)veh_hits );
             printf( "gw2 test apflg: %s/%s: init=0x%08llx seen=0x%08lx set=0x%08lx out=0x%08llx\n",
-                    phase, rounds[i].name, rounds[i].init_nzcv,
+                    phase, rounds[i].name, (unsigned long long)rounds[i].init_nzcv,
                     (unsigned long)(veh_seen_cpsr & NZCV_AP_MASK),
                     (unsigned long)rounds[i].set_flags, out & NZCV_AP_MASK );
             if ((veh_seen_cpsr & NZCV_AP_MASK) != want_seen)

@@ -20,173 +20,93 @@
 
 #import "config.h"
 #import "macdrv.h"
+#import "gcmouse_scale.h"  /* jdrly/gw2-on-mac#59 */
 
+#include <AvailabilityMacros.h>
+#ifdef MAC_OS_VERSION_11_0
+#import <AppKit/AppKit.h>
 #import <GameController/GameController.h>
-#include <os/lock.h>
-
-#import "cocoa_app.h"
-#import "cocoa_event.h"
-#import "cocoa_window.h"
-#import "gcmouse_scale.h"
-
-#pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
-
-WINE_DEFAULT_DEBUG_CHANNEL(event);
 
 
-/* The movement a mouse reports to GameController is the raw input for it,
-   unaccelerated device counts as Windows reports them, while the movement of
-   its NSEvents is the cursor's.  An NSEvent move counts as covered by
-   GameController when a GameController mouse moved within this many
-   milliseconds of it.  Movement of a device GameController does not report
-   keeps its raw input from the cursor movement. */
-#define GCMOUSE_COVER_MS 100
-
-/* Written by the GameController handler queue and the main thread. */
-static os_unfair_lock gcmouse_lock = OS_UNFAIR_LOCK_INIT;
-static double gcmouse_accum_x, gcmouse_accum_y;  /* not yet posted, incl. fractions */
-static BOOL gcmouse_post_pending;
-/* Event time of the last GameController movement, 0 for none yet. */
-static uint32_t gcmouse_last_move;
-
-/* Main thread only. */
-static BOOL gcmouse_started;
-static dispatch_queue_t gcmouse_queue;
-static NSMutableSet* gcmouse_mice;
+static NSMutableSet<GCMouse *> *configured_mice;
 
 
-/***********************************************************************
- *              gcmouse_post_movement
- *
- * Run on the main thread: post the whole counts of the movement collected
- * since the last call as a MOUSE_MOVED_RAW event, and keep the fractions.
- */
-static void gcmouse_post_movement(void)
+static void configure_mouse(GCMouse *mouse)
 {
-    WineApplicationController* controller = [WineApplicationController sharedController];
-    WineWindow* window;
-    macdrv_event* event;
-    int x, y;
+    __block double remainder_x = 0, remainder_y = 0;
+    GCMouseInput *input;
 
-    os_unfair_lock_lock(&gcmouse_lock);
-    x = gcmouse_take_counts(&gcmouse_accum_x);
-    y = gcmouse_take_counts(&gcmouse_accum_y);
-    gcmouse_post_pending = FALSE;
-    os_unfair_lock_unlock(&gcmouse_lock);
+    if (!mouse || [configured_mice containsObject:mouse]) return;
 
-    if (!x && !y) return;
-    if (![NSApp isActive] || [NSApp isHidden]) return;
-    if (!(window = [controller rawMouseTargetWindow])) return;
+    if (!(input = [mouse mouseInput])) return;
 
-    event = macdrv_create_event(MOUSE_MOVED_RAW, window);
-    event->mouse_moved.x = x;
-    event->mouse_moved.y = y;
-    event->mouse_moved.time_ms = __atomic_load_n(&gcmouse_last_move, __ATOMIC_ACQUIRE);
-    [window.queue postEvent:event];
-    macdrv_release_event(event);
-}
+    [input setMouseMovedHandler:^(GCMouseInput *input, float delta_x, float delta_y) {
+        struct raw_mouse raw;
 
+        gcmouse_add_movement(&remainder_x, &remainder_y, delta_x, delta_y, gcmouse_scale);
+        raw.data[0].x = gcmouse_take_counts(&remainder_x);
+        raw.data[0].y = gcmouse_take_counts(&remainder_y);
 
-/***********************************************************************
- *              gcmouse_moved
- *
- * Run on gcmouse_queue for every movement a GameController mouse reports.
- * Only collects it; the main thread picks the window and posts it.
- */
-static void gcmouse_moved(float delta_x, float delta_y)
-{
-    WineApplicationController* controller = [WineApplicationController sharedController];
-    uint32_t time = [controller ticksForEventTime:[[NSProcessInfo processInfo] systemUptime]];
-    BOOL post;
-
-    if (!delta_x && !delta_y) return;
-
-    os_unfair_lock_lock(&gcmouse_lock);
-    gcmouse_add_movement(&gcmouse_accum_x, &gcmouse_accum_y, delta_x, delta_y, gcmouse_scale);
-    post = !gcmouse_post_pending;
-    gcmouse_post_pending = TRUE;
-    os_unfair_lock_unlock(&gcmouse_lock);
-
-    __atomic_store_n(&gcmouse_last_move, time ? time : 1, __ATOMIC_RELEASE);
-
-    if (post)
-        OnMainThreadAsync(^{ gcmouse_post_movement(); });
-}
-
-
-static void gcmouse_add(GCMouse* mouse)
-{
-    GCMouseInput* input = [mouse mouseInput];
-
-    if (!input || [gcmouse_mice containsObject:mouse]) return;
-
-    TRACE("adding %s\n", [[mouse description] UTF8String]);
-    [gcmouse_mice addObject:mouse];
-    [mouse setHandlerQueue:gcmouse_queue];
-    [input setMouseMovedHandler:^(GCMouseInput* moved_input, float delta_x, float delta_y){
-        gcmouse_moved(delta_x, delta_y);
+        raw.count = 1;
+        macdrv_send_mouse_input(NULL, 0, 0, 0, 0, NtGetTickCount(), &raw);
     }];
+
+    [configured_mice addObject:mouse];
 }
 
 
-static void gcmouse_remove(GCMouse* mouse)
+static void remove_mouse(GCMouse *mouse)
 {
-    if (![gcmouse_mice containsObject:mouse]) return;
+    if (!mouse || ![configured_mice containsObject:mouse]) return;
 
-    TRACE("removing %s\n", [[mouse vendorName] UTF8String]);
     [[mouse mouseInput] setMouseMovedHandler:nil];
-    [gcmouse_mice removeObject:mouse];
+    [configured_mice removeObject:mouse];
 }
 
 
-/***********************************************************************
- *              macdrv_start_gcmouse
- *
- * Run on the main thread when the application first becomes active: watch
- * the mice GameController knows, which are connected and announced
- * asynchronously.  Does nothing unless compatdb sets gcmouse to true.
- */
-void macdrv_start_gcmouse(void)
+static void start_gcmouse_input(void)
 {
-    NSNotificationCenter* center;
-    NSOperationQueue* mainQueue;
-    dispatch_queue_attr_t attr;
+    NSNotificationCenter *center;
+    GCMouse *mouse;
 
-    if (!use_gcmouse || gcmouse_started) return;
-    gcmouse_started = TRUE;
+    if (@available(macOS 14.0, *))
+    {
+        center = [NSNotificationCenter defaultCenter];
+        configured_mice = [[NSMutableSet alloc] init];
 
-    center = [NSNotificationCenter defaultCenter];
-    mainQueue = [NSOperationQueue mainQueue];
+        [center addObserverForName:GCMouseDidConnectNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification *notification) {
+            configure_mouse([notification object]);
+        }];
+        [center addObserverForName:GCMouseDidDisconnectNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification *notification) {
+            remove_mouse([notification object]);
+        }];
 
-    attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
-    gcmouse_queue = dispatch_queue_create("org.winehq.wine.winemac.gcmouse", attr);
-    gcmouse_mice = [[NSMutableSet alloc] init];
+        for (mouse in [GCMouse mice])
+            configure_mouse(mouse);
+    }
+}
 
-    [center addObserverForName:GCMouseDidConnectNotification object:nil queue:mainQueue
-                    usingBlock:^(NSNotification* note){
-        gcmouse_add([note object]);
-    }];
-    [center addObserverForName:GCMouseDidDisconnectNotification object:nil queue:mainQueue
-                    usingBlock:^(NSNotification* note){
-        gcmouse_remove([note object]);
-    }];
+#endif
 
-    for (GCMouse* mouse in [GCMouse mice])
-        gcmouse_add(mouse);
+void macdrv_start_gcmouse_input(void)
+{
+#ifdef MAC_OS_VERSION_11_0
+    dispatch_async(dispatch_get_main_queue(), ^{ start_gcmouse_input(); });
+#endif
 }
 
 
-/***********************************************************************
- *              macdrv_gcmouse_covers_movement
- *
- * Whether a GameController mouse reports the movement of a mouse event
- * from the given time, so that its raw input comes from MOUSE_MOVED_RAW.
- * Called on Wine threads.
- */
-bool macdrv_gcmouse_covers_movement(unsigned long time)
+bool macdrv_gcmouse_input_active(void)
 {
-    uint32_t last = __atomic_load_n(&gcmouse_last_move, __ATOMIC_ACQUIRE);
-
-    /* A move from before the last GameController movement counts too. */
-    return last && (int32_t)((uint32_t)time - last) < GCMOUSE_COVER_MS;
+#ifdef MAC_OS_VERSION_11_0
+    return [configured_mice count] != 0;
+#else
+    return false;
+#endif
 }

@@ -539,6 +539,7 @@ static struct macdrv_win_data *macdrv_create_win_data(HWND hwnd, const struct wi
 {
     struct macdrv_win_data *data;
     HWND parent;
+    UINT dpi;
 
     if (NtUserGetWindowThread(hwnd, NULL) != GetCurrentThreadId()) return NULL;
 
@@ -548,16 +549,13 @@ static struct macdrv_win_data *macdrv_create_win_data(HWND hwnd, const struct wi
         return NULL;
     }
 
+    dpi = NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI);
     if (!(data = alloc_win_data(hwnd))) return NULL;
     data->rects = *rects;
+    data->rects_dpi = dpi;
 
     if (parent == NtUserGetDesktopWindow())
-    {
         create_cocoa_window(data);
-        TRACE("win %p/%p window %s whole %s client %s\n",
-               hwnd, data->cocoa_window, wine_dbgstr_rect(&data->rects.window),
-               wine_dbgstr_rect(&data->rects.visible), wine_dbgstr_rect(&data->rects.client));
-    }
 
     TRACE("win %p/%p window %s whole %s client %s\n",
            hwnd, data->cocoa_window, wine_dbgstr_rect(&data->rects.window),
@@ -1038,6 +1036,39 @@ static LRESULT move_window(HWND hwnd, WPARAM wparam)
 
 
 /***********************************************************************
+ *              perform_inactive_window_command
+ */
+static void perform_inactive_window_command(HWND hwnd, WORD command, WORD hittest)
+{
+    LRESULT ma;
+
+    TRACE("win %p command 0x%04x hittest 0x%04x\n", hwnd, command, hittest);
+
+    ma = send_message(hwnd, WM_MOUSEACTIVATE, (WPARAM)NtUserGetAncestor(hwnd, GA_ROOT),
+                      MAKELPARAM(hittest, WM_NCLBUTTONDOWN));
+    switch (ma)
+    {
+        case MA_NOACTIVATEANDEAT:
+        case MA_ACTIVATEANDEAT:
+            TRACE("not changing win %p mouse-activate result %ld\n", hwnd, ma);
+            return;
+        case MA_NOACTIVATE:
+            break;
+        case MA_ACTIVATE:
+        case 0:
+            NtUserSetActiveWindow(hwnd);
+            break;
+        default:
+            WARN("unknown WM_MOUSEACTIVATE code %ld\n", ma);
+            break;
+    }
+
+    TRACE("changing win %p\n", hwnd);
+    NtUserPostMessage(hwnd, WM_SYSCOMMAND, command, 0);
+}
+
+
+/***********************************************************************
  *              perform_window_command
  */
 static void perform_window_command(HWND hwnd, unsigned int style_any, unsigned int style_none, WORD command, WORD hittest)
@@ -1054,26 +1085,10 @@ static void perform_window_command(HWND hwnd, unsigned int style_any, unsigned i
         return;
     }
 
-    if (get_active_window() != hwnd)
+    if (get_active_window(NtUserGetWindowThread(hwnd, NULL)) != hwnd)
     {
-        LRESULT ma = send_message(hwnd, WM_MOUSEACTIVATE, (WPARAM)NtUserGetAncestor(hwnd, GA_ROOT),
-                                  MAKELPARAM(hittest, WM_NCLBUTTONDOWN));
-        switch (ma)
-        {
-            case MA_NOACTIVATEANDEAT:
-            case MA_ACTIVATEANDEAT:
-                TRACE("not changing win %p mouse-activate result %ld\n", hwnd, ma);
-                return;
-            case MA_NOACTIVATE:
-                break;
-            case MA_ACTIVATE:
-            case 0:
-                NtUserSetActiveWindow(hwnd);
-                break;
-            default:
-                WARN("unknown WM_MOUSEACTIVATE code %ld\n", ma);
-                break;
-        }
+        NtUserPostMessage(hwnd, WM_MACDRV_INACTIVE_WINDOW_COMMAND, command, hittest);
+        return;
     }
 
     TRACE("changing win %p\n", hwnd);
@@ -2654,6 +2669,9 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         activate_on_following_focus();
         TRACE("WM_MACDRV_ACTIVATE_ON_FOLLOWING_FOCUS time %u\n", activate_on_focus_time);
         return 0;
+    case WM_MACDRV_INACTIVE_WINDOW_COMMAND:
+        perform_inactive_window_command(hwnd, wp, lp);
+        return 0;
     case WM_MACDRV_CREATE_REMOTE_LAYER:
         if ((data = get_win_data(hwnd)))
         {
@@ -2769,6 +2787,71 @@ bool get_fullscreen_content_rect(const struct window_rects *rects, RECT *rect)
 }
 
 
+struct rescaled_children
+{
+    UINT         dpi;
+    unsigned int count;
+    HWND        *hwnds;
+};
+
+static void collect_rescaled_child(const void *key, const void *value, void *context)
+{
+    const struct macdrv_win_data *data = value;
+    struct rescaled_children *children = context;
+
+    if (!data->cocoa_window && data->rects_dpi != children->dpi)
+        children->hwnds[children->count++] = data->hwnd;
+}
+
+/***********************************************************************
+ *              update_child_rects
+ *
+ * win32u passes the rects of a child window at the monitor scale of its
+ * toplevel. When that scale changes, as when a toplevel is moved after a
+ * display mode change that win32u emulates, only the toplevel gets new
+ * rects, and those of its child windows keep the old scale. Get them at the
+ * new scale, until a move of the child passes them again. A child's visible
+ * rect is not used. The window data lock must not be held.
+ */
+static void update_child_rects(HWND toplevel, UINT dpi)
+{
+    struct rescaled_children children = {.dpi = dpi};
+    struct macdrv_win_data *data;
+    struct window_rects rects;
+    unsigned int i;
+    HWND parent;
+
+    pthread_mutex_lock(&win_data_mutex);
+    if (win_datas && (children.hwnds = malloc(CFDictionaryGetCount(win_datas) * sizeof(*children.hwnds))))
+        CFDictionaryApplyFunction(win_datas, collect_rescaled_child, &children);
+    pthread_mutex_unlock(&win_data_mutex);
+
+    for (i = 0; i < children.count; i++)
+    {
+        HWND hwnd = children.hwnds[i];
+
+        if (NtUserGetAncestor(hwnd, GA_ROOT) != toplevel || !(parent = NtUserGetAncestor(hwnd, GA_PARENT)))
+            continue;
+        if (!NtUserGetWindowRect(hwnd, &rects.window, dpi) || !NtUserGetClientRect(hwnd, &rects.client, dpi))
+            continue;
+        NtUserMapWindowPoints(0, parent, (POINT *)&rects.window, 2, dpi);
+        NtUserMapWindowPoints(hwnd, parent, (POINT *)&rects.client, 2, dpi);
+        rects.visible = rects.window;
+
+        if (!(data = get_win_data(hwnd))) continue;
+        /* a move since then has passed the rects at this scale */
+        if (data->rects_dpi != dpi)
+        {
+            TRACE("win %p rects at dpi %u -> %u: %s\n", hwnd, data->rects_dpi, dpi, debugstr_window_rects(&rects));
+            data->rects = rects;
+            data->rects_dpi = dpi;
+        }
+        release_win_data(data);
+    }
+    free(children.hwnds);
+}
+
+
 /***********************************************************************
  *              WindowPosChanged   (MACDRV.@)
  */
@@ -2779,7 +2862,9 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
     struct macdrv_thread_data *thread_data;
     struct macdrv_win_data *data;
     unsigned int new_style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+    UINT dpi = NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI);
     struct window_rects old_rects;
+    bool rescaled;
 
     if (!(data = get_win_data(hwnd))) return;
 
@@ -2787,6 +2872,8 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
 
     old_rects = data->rects;
     data->rects = *new_rects;
+    rescaled = data->cocoa_window && data->rects_dpi != dpi;
+    data->rects_dpi = dpi;
 
     TRACE("win %p/%p new_rects %s style %08x flags %08x surface %p\n", hwnd, data->cocoa_window,
           debugstr_window_rects(new_rects), new_style, swp_flags, surface);
@@ -2835,6 +2922,7 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
 done:
     release_win_data(data);
 
+    if (rescaled) update_child_rects(hwnd, dpi);
     if (swp_flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)) update_d3dmetal_client_views(hwnd);
     update_remote_layers(hwnd);
 
@@ -2940,18 +3028,16 @@ void macdrv_window_frame_changed(HWND hwnd, const macdrv_event *event)
 
 /***********************************************************************
  *              macdrv_window_got_focus
- *
- * Handler for WINDOW_GOT_FOCUS events.
  */
-void macdrv_window_got_focus(HWND hwnd, const macdrv_event *event)
+bool macdrv_window_got_focus(HWND hwnd, bool requested)
 {
     unsigned int style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
 
-    if (!hwnd) return;
+    if (!hwnd) return false;
 
-    TRACE("win %p/%p serial %lu enabled %d visible %d style %08x focus %p active %p fg %p\n",
-          hwnd, event->window, event->window_got_focus.serial, NtUserIsWindowEnabled(hwnd),
-          NtUserIsWindowVisible(hwnd), style, get_focus(), get_active_window(), NtUserGetForegroundWindow());
+    TRACE("win %p enabled %d visible %d style %08x fg %p\n",
+          hwnd, NtUserIsWindowEnabled(hwnd), NtUserIsWindowVisible(hwnd), style,
+          NtUserGetForegroundWindow());
 
     /* Wine made this window key because Windows had made it the foreground
      * window or restored it.  Only a foreground that went to the desktop
@@ -2960,74 +3046,48 @@ void macdrv_window_got_focus(HWND hwnd, const macdrv_event *event)
      * request of its own on the way, which makes it the key window, and no
      * foreground at all is a hand-over to a thread that has not activated
      * its window yet. */
-    if (event->window_got_focus.requested)
+    if (requested)
     {
         HWND foreground = NtUserGetForegroundWindow();
 
         if (foreground != NtUserGetDesktopWindow())
         {
-            TRACE("win %p/%p requested by Wine, leaving the foreground with %p\n",
-                  hwnd, event->window, foreground);
-            return;
+            TRACE("win %p requested by Wine, leaving the foreground with %p\n", hwnd, foreground);
+            return true;
         }
     }
 
-    if (can_window_become_foreground(hwnd) && !(style & WS_MINIMIZE))
+    if (!can_window_become_foreground(hwnd))
+    {
+        TRACE("win %p rejecting focus\n", hwnd);
+        return false;
+    }
+
+    if (!(style & WS_MINIMIZE))
     {
         TRACE("setting foreground window to %p\n", hwnd);
         NtUserSetForegroundWindowInternal(hwnd);
-        return;
     }
 
-    TRACE("win %p/%p rejecting focus\n", hwnd, event->window);
-    macdrv_window_rejected_focus(event);
+    return true;
 }
 
 
 /***********************************************************************
  *              macdrv_window_lost_focus
- *
- * Handler for WINDOW_LOST_FOCUS events.
  */
-void macdrv_window_lost_focus(HWND hwnd, const macdrv_event *event)
+void macdrv_window_lost_focus(HWND hwnd)
 {
+    HWND foreground = NtUserGetForegroundWindow();
+    unsigned int style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+
     if (!hwnd) return;
 
-    TRACE("win %p/%p fg %p\n", hwnd, event->window, NtUserGetForegroundWindow());
+    TRACE("win %p style %08x fg %p\n", hwnd, style, foreground);
 
-    if (hwnd == NtUserGetForegroundWindow())
+    if (hwnd == foreground && (style & (WS_VISIBLE | WS_MINIMIZE)) == WS_VISIBLE)
     {
-        send_message(hwnd, WM_CANCELMODE, 0, 0);
-        if (hwnd == NtUserGetForegroundWindow())
-            NtUserSetForegroundWindowInternal(NtUserGetDesktopWindow());
-    }
-}
-
-
-/***********************************************************************
- *              macdrv_app_activated
- *
- * Handler for APP_ACTIVATED events.
- */
-void macdrv_app_activated(void)
-{
-    TRACE("\n");
-    macdrv_UpdateClipboard();
-}
-
-
-/***********************************************************************
- *              macdrv_app_deactivated
- *
- * Handler for APP_DEACTIVATED events.
- */
-void macdrv_app_deactivated(void)
-{
-    NtUserClipCursor(NULL);
-
-    if (get_active_window() == NtUserGetForegroundWindow())
-    {
-        TRACE("setting fg to desktop\n");
+        send_notify_message(hwnd, WM_CANCELMODE, 0, 0);
         NtUserSetForegroundWindowInternal(NtUserGetDesktopWindow());
     }
 }
@@ -3036,7 +3096,7 @@ void macdrv_app_deactivated(void)
 /***********************************************************************
  *              macdrv_window_maximize_requested
  *
- * Handler for WINDOW_MAXIMIZE_REQUESTED events.
+ * Handle a maximize request from Cocoa.
  */
 void macdrv_window_maximize_requested(HWND hwnd)
 {
@@ -3047,26 +3107,11 @@ void macdrv_window_maximize_requested(HWND hwnd)
 /***********************************************************************
  *              macdrv_window_minimize_requested
  *
- * Handler for WINDOW_MINIMIZE_REQUESTED events.
+ * Handle a minimize request from Cocoa.
  */
 void macdrv_window_minimize_requested(HWND hwnd)
 {
     perform_window_command(hwnd, WS_MINIMIZEBOX, WS_MINIMIZE, SC_MINIMIZE, HTMINBUTTON);
-}
-
-
-/***********************************************************************
- *              macdrv_window_did_minimize
- *
- * Handler for WINDOW_DID_MINIMIZE events.
- */
-void macdrv_window_did_minimize(HWND hwnd)
-{
-    TRACE("win %p\n", hwnd);
-
-    /* If all our windows are minimized, disable cursor clipping. */
-    if (!macdrv_is_any_wine_window_visible())
-        NtUserClipCursor(NULL);
 }
 
 

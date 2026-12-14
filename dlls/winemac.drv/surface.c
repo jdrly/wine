@@ -47,7 +47,9 @@ struct macdrv_window_surface
 {
     struct window_surface   header;
     WineWindow             *window;
-    CGDataProviderRef       provider;
+    IOSurfaceRef            front_buffer;
+    IOSurfaceRef            back_buffer;
+    vImage_Buffer           shape_mask;
     /* GW2 on Mac, WINE_MACDRV_SURFACE=copy,skip: the copy Cocoa was last given and what came
        with it. Only the flush and the destroy touch these, under win32u's surface lock. win32u
        allocates the struct zeroed, so a new surface has shown nothing. */
@@ -60,19 +62,42 @@ struct macdrv_window_surface
 
 static struct macdrv_window_surface *get_mac_surface(struct window_surface *surface);
 
-static CGDataProviderRef data_provider_create(size_t size, void **bits)
+IOSurfaceRef create_io_surface(int width, int height)
 {
-    CGDataProviderRef provider;
-    CFMutableDataRef data;
+    CFStringRef keys[] = { kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat };
+    CFNumberRef values[4];
+    CFDictionaryRef properties;
+    IOSurfaceRef surface;
+    uint32_t surface_width = width, surface_height = height;
+    uint32_t bytes_per_element = 4, pixel_format = 'BGRA';
 
-    if (!(data = CFDataCreateMutable(kCFAllocatorDefault, size))) return NULL;
-    CFDataSetLength(data, size);
+    values[0] = CFNumberCreate(NULL, kCFNumberSInt32Type, &surface_width);
+    values[1] = CFNumberCreate(NULL, kCFNumberSInt32Type, &surface_height);
+    values[2] = CFNumberCreate(NULL, kCFNumberSInt32Type, &bytes_per_element);
+    values[3] = CFNumberCreate(NULL, kCFNumberSInt32Type, &pixel_format);
+    properties = CFDictionaryCreate(NULL, (const void **)keys, (const void **)values, ARRAY_SIZE(keys),
+                                    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    surface = IOSurfaceCreate(properties);
+    CFRelease(properties);
+    CFRelease(values[0]);
+    CFRelease(values[1]);
+    CFRelease(values[2]);
+    CFRelease(values[3]);
+    return surface;
+}
 
-    if ((provider = CGDataProviderCreateWithCFData(data)))
-        *bits = CFDataGetMutableBytePtr(data);
-    CFRelease(data);
+static void fill_io_surface(IOSurfaceRef surface, DWORD color)
+{
+    BYTE *base;
+    size_t row_bytes, y, height;
 
-    return provider;
+    IOSurfaceLock(surface, 0, NULL);
+    base = IOSurfaceGetBaseAddress(surface);
+    row_bytes = IOSurfaceGetBytesPerRow(surface);
+    height = IOSurfaceGetHeight(surface);
+    for (y = 0; y < height; y++)
+        memset_pattern4(base + y * row_bytes, &color, IOSurfaceGetWidth(surface) * 4);
+    IOSurfaceUnlock(surface, 0, NULL);
 }
 
 /***********************************************************************
@@ -80,6 +105,24 @@ static CGDataProviderRef data_provider_create(size_t size, void **bits)
  */
 static void macdrv_surface_set_clip(struct window_surface *window_surface, const RECT *rects, UINT count)
 {
+}
+
+static void update_shape(vImage_Buffer *shape_mask, const BITMAPINFO *shape_info,
+                         const void *shape_bits)
+{
+    const BYTE *src = shape_bits;
+    UINT width = shape_mask->width, height = shape_mask->height;
+    UINT src_row_bytes = shape_info->bmiHeader.biSizeImage / abs(shape_info->bmiHeader.biHeight);
+    UINT x, y;
+
+    for (y = 0; y < height; y++)
+    {
+        const BYTE *src_row = src + y * src_row_bytes;
+        DWORD *dst_row = (DWORD *)((BYTE *)shape_mask->data + y * shape_mask->rowBytes);
+
+        for (x = 0; x < width; x++)
+            dst_row[x] = ((src_row[x / 8] >> (7 - x % 8)) & 1) ? 0xffffffff : 0;
+    }
 }
 
 /***********************************************************************
@@ -120,17 +163,54 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
                                  const BITMAPINFO *shape_info, const void *shape_bits)
 {
     struct macdrv_window_surface *surface = get_mac_surface(window_surface);
-    CGImageAlphaInfo alpha_info = (window_surface->alpha_mask ? kCGImageAlphaPremultipliedFirst : kCGImageAlphaNoneSkipFirst);
-    CGColorSpaceRef colorspace;
-    CGImageRef image;
-    struct macdrv_win_data *data = get_win_data(window_surface->hwnd);
+    IOSurfaceRef io_surface = surface->back_buffer;
+    struct surface_frame frame;
+    bool use_alpha = !!window_surface->alpha_mask;
+    struct macdrv_win_data *data;
     RECT surface_rect = *rect, dirty_rect = *dirty, view_rect = {0};
     BOOL have_view_rect = FALSE;
-    struct surface_frame frame;
-    CGDataProviderRef provider;
-    CFDataRef copy = NULL;
+    vImage_Buffer src = {
+        .data = (void *)color_bits,
+        .height = IOSurfaceGetHeight(io_surface),
+        .width = IOSurfaceGetWidth(io_surface),
+        .rowBytes = color_info->bmiHeader.biSizeImage / abs(color_info->bmiHeader.biHeight),
+    };
+    vImage_Buffer dst = {
+        .data = IOSurfaceGetBaseAddress(io_surface),
+        .height = src.height,
+        .width = src.width,
+        .rowBytes = IOSurfaceGetBytesPerRow(io_surface),
+    };
 
-    if (data)
+    if (shape_changed && shape_bits) update_shape(&surface->shape_mask, shape_info, shape_bits);
+
+    IOSurfaceLock(io_surface, 0, NULL);
+    if (use_alpha)
+    {
+        vImageClipToAlpha_BGRA8888(&src, &dst, kvImageNoFlags);
+        if (shape_bits &&
+            (window_surface->shape_region || window_surface->color_key != CLR_INVALID))
+        {
+            vImage_Buffer bytes = dst, mask = surface->shape_mask;
+
+            /* The mask repeats 0 or 255 across BGRA, so bytewise clipping clears whole pixels. */
+            bytes.width *= 4;
+            mask.width *= 4;
+            vImageClipToAlpha_Planar8(&bytes, &mask, &bytes, kvImageNoFlags);
+        }
+    }
+    else if (!shape_bits)
+    {
+        vImageOverwriteChannelsWithScalar_ARGB8888(255, &src, &dst, 0x1, kvImageNoFlags);
+    }
+    else
+    {
+        vImageSelectChannels_ARGB8888(&surface->shape_mask, &src, &dst, 0x1, kvImageNoFlags);
+        vImageClipToAlpha_BGRA8888(&dst, &dst, kvImageNoFlags);
+    }
+    IOSurfaceUnlock(io_surface, 0, NULL);
+
+    if ((data = get_win_data(window_surface->hwnd)))
     {
         have_view_rect = TRUE;
         /* The surface starts at the visible rect, which win32u widens for a
@@ -146,47 +226,23 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
     }
     OffsetRect(&dirty_rect, surface_rect.left, surface_rect.top);
 
-    /* GW2 on Mac (WINE_MACDRV_SURFACE): Cocoa draws the image later, on the main thread, without
-       the surface lock, while the caller may already draw the next frame into the surface:
-       NtUserUpdateLayeredWindow clears the dirty rect and blends the new frame in, so a layered
-       window (the GW2 launcher) could show a torn frame. With copy, Cocoa gets a copy made here,
-       under the lock the caller holds. With copy,skip a frame equal to the copy Cocoa has is not
-       handed over again; the main thread would rebuild the window's image and shadow for it.
-       Everything after the hand-over runs either way. */
-    frame = (struct surface_frame){ .bits = color_bits, .size = color_info->bmiHeader.biSizeImage,
-                                    .alpha = alpha_info, .left = surface_rect.left, .top = surface_rect.top,
-                                    .right = surface_rect.right, .bottom = surface_rect.bottom };
+    /* jdrly/gw2-on-mac#57: IOSurface already copies the pixels. Only swap on hand-over. */
+    frame = (struct surface_frame){color_bits, color_info->bmiHeader.biSizeImage, use_alpha,
+                                  surface_rect.left, surface_rect.top, surface_rect.right, surface_rect.bottom};
     if (surface_skip && surface_frame_is_shown(&surface->shown, &frame, shape_changed))
         surface->skipped++;
     else
     {
-        provider = surface->provider;
-        /* without a copy, his image over the surface's memory, and nothing to compare with */
-        if (surface_copy && (copy = CFDataCreate(kCFAllocatorDefault, color_bits, frame.size)) &&
-            !(provider = CGDataProviderCreateWithCFData(copy)))
+        if (surface_skip)
         {
-            CFRelease(copy);
-            copy = NULL;
-            provider = surface->provider;
+            if (surface->shown_bits) CFRelease(surface->shown_bits);
+            surface->shown_bits = CFDataCreate(kCFAllocatorDefault, color_bits, frame.size);
+            surface->shown = frame;
+            surface->shown.bits = surface->shown_bits ? CFDataGetBytePtr(surface->shown_bits) : NULL;
         }
-
-        colorspace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        image = CGImageCreate(color_info->bmiHeader.biWidth, abs(color_info->bmiHeader.biHeight), 8, 32,
-                              color_info->bmiHeader.biSizeImage / abs(color_info->bmiHeader.biHeight), colorspace,
-                              alpha_info | kCGBitmapByteOrder32Little, provider, NULL, retina_on, kCGRenderingIntentDefault);
-        CGColorSpaceRelease(colorspace);
-        if (copy) CGDataProviderRelease(provider);
-
-        macdrv_window_set_color_image(surface->window, image, cgrect_from_rect(surface_rect), cgrect_from_rect(dirty_rect));
-
-        /* the image holds the copy as long as Cocoa does; skip keeps it to compare with, unless
-           Cocoa got no image, so the next flush hands the frame over again */
-        if (surface->shown_bits) CFRelease(surface->shown_bits);
-        surface->shown_bits = surface_skip && image ? copy : NULL;
-        if (copy && !surface->shown_bits) CFRelease(copy);
-        CGImageRelease(image);
-        surface->shown = frame;
-        surface->shown.bits = surface->shown_bits ? CFDataGetBytePtr(surface->shown_bits) : NULL;
+        surface->back_buffer = surface->front_buffer;
+        surface->front_buffer = io_surface;
+        macdrv_window_set_io_surface(surface->window, io_surface, cgrect_from_rect(surface_rect), cgrect_from_rect(dirty_rect));
     }
 
     if (TRACE_ON(macsurface))
@@ -206,7 +262,7 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
 
     if (data)
     {
-        /* a shape change below brings the shape image, which ends a pending region */
+        /* a shape change below brings the shape, which ends a pending region */
         if (shape_changed) data->shape_pending = FALSE;
         else set_shape_pending(data, FALSE);
 
@@ -231,35 +287,8 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
     }
 
     if (shape_changed)
-    {
-        if (!shape_bits)
-            macdrv_window_set_shape_image(surface->window, NULL, FALSE);
-        else
-        {
-            const BYTE *src = shape_bits;
-            CGDataProviderRef provider;
-            CGImageRef image;
-            BYTE *dst;
-            UINT i;
-
-            if (!(provider = data_provider_create(shape_info->bmiHeader.biSizeImage, (void **)&dst)))
-            {
-                /* no shape image follows to end a pending region */
-                macdrv_window_set_shape_pending(surface->window, FALSE);
-                return TRUE;
-            }
-            for (i = 0; i < shape_info->bmiHeader.biSizeImage; i++) dst[i] = ~src[i]; /* CGImage mask bits are inverted */
-
-            image = CGImageMaskCreate(shape_info->bmiHeader.biWidth, abs(shape_info->bmiHeader.biHeight), 1, 1,
-                                      shape_info->bmiHeader.biSizeImage / abs(shape_info->bmiHeader.biHeight),
-                                      provider, NULL, retina_on);
-            CGDataProviderRelease(provider);
-
-            macdrv_window_set_shape_image(surface->window, image,
-                                          have_view_rect && shape_covers_rect(shape_info, src, &view_rect));
-            CGImageRelease(image);
-        }
-    }
+        macdrv_window_shape_changed(surface->window, !!shape_bits,
+                                    shape_bits && have_view_rect && shape_covers_rect(shape_info, shape_bits, &view_rect));
 
     return TRUE;
 }
@@ -272,8 +301,10 @@ static void macdrv_surface_destroy(struct window_surface *window_surface)
     struct macdrv_window_surface *surface = get_mac_surface(window_surface);
 
     TRACE("freeing %p\n", surface);
-    CGDataProviderRelease(surface->provider);
     if (surface->shown_bits) CFRelease(surface->shown_bits);
+    free(surface->shape_mask.data);
+    if (surface->back_buffer) CFRelease(surface->back_buffer);
+    if (surface->front_buffer) CFRelease(surface->front_buffer);
 }
 
 static const struct window_surface_funcs macdrv_surface_funcs =
@@ -298,13 +329,11 @@ static struct window_surface *create_surface(HWND hwnd, WineWindow *window, cons
     struct macdrv_window_surface *surface;
     int width = rect->right - rect->left, height = rect->bottom - rect->top;
     DWORD window_background;
-    D3DKMT_CREATEDCFROMMEMORY desc = {.Format = D3DDDIFMT_A8R8G8B8};
     char buffer[FIELD_OFFSET(BITMAPINFO, bmiColors[256])];
     BITMAPINFO *info = (BITMAPINFO *)buffer;
     struct window_surface *window_surface;
-    CGDataProviderRef provider;
-    HBITMAP bitmap = 0;
-    UINT status;
+    IOSurfaceRef io_surface1 = NULL, io_surface2 = NULL;
+    HBITMAP bitmap;
     void *bits;
 
     memset(info, 0, sizeof(*info));
@@ -316,35 +345,41 @@ static struct window_surface *create_surface(HWND hwnd, WineWindow *window, cons
     info->bmiHeader.biSizeImage   = get_dib_image_size(info);
     info->bmiHeader.biCompression = BI_RGB;
 
-    if (!(provider = data_provider_create(info->bmiHeader.biSizeImage, &bits))) return NULL;
-    window_background = macdrv_window_background_color();
-    memset_pattern4(bits, &window_background, info->bmiHeader.biSizeImage);
+    if (!(bitmap = NtGdiCreateDIBSection(0, NULL, 0, info, DIB_RGB_COLORS, 0, 0, 0, &bits)))
+        return NULL;
 
-    /* wrap the data in a HBITMAP so we can write to the surface pixels directly */
-    desc.Width = info->bmiHeader.biWidth;
-    desc.Height = abs(info->bmiHeader.biHeight);
-    desc.Pitch = info->bmiHeader.biSizeImage / abs(info->bmiHeader.biHeight);
-    desc.pMemory = bits;
-    desc.hDeviceDc = NtUserGetDCEx(hwnd, 0, DCX_CACHE | DCX_WINDOW);
-    if ((status = NtGdiDdDDICreateDCFromMemory(&desc)))
-        ERR("Failed to create HBITMAP, status %#x\n", status);
-    else
+    window_background = macdrv_window_background_color();
+
+    if (!(io_surface1 = create_io_surface(width, height)) ||
+        !(io_surface2 = create_io_surface(width, height)))
     {
-        bitmap = desc.hBitmap;
-        NtGdiDeleteObjectApp(desc.hDc);
+        if (io_surface1) CFRelease(io_surface1);
+        NtGdiDeleteObjectApp(bitmap);
+        return NULL;
     }
-    if (desc.hDeviceDc) NtUserReleaseDC(hwnd, desc.hDeviceDc);
+
+    fill_io_surface(io_surface1, window_background);
+    fill_io_surface(io_surface2, window_background);
 
     if (!(window_surface = window_surface_create(&macdrv_surface_funcs, hwnd, rect, info, bitmap)))
     {
-        if (bitmap) NtGdiDeleteObjectApp(bitmap);
-        CGDataProviderRelease(provider);
+        NtGdiDeleteObjectApp(bitmap);
+        CFRelease(io_surface1);
+        CFRelease(io_surface2);
     }
     else
     {
         surface = get_mac_surface(window_surface);
         surface->window = window;
-        surface->provider = provider;
+        surface->front_buffer = io_surface1;
+        surface->back_buffer = io_surface2;
+        if (vImageBuffer_Init(&surface->shape_mask, height, width, 32, kvImageNoFlags))
+        {
+            window_surface_release(window_surface);
+            return NULL;
+        }
+        window_background &= 0x00ffffff;
+        memset_pattern4(bits, &window_background, info->bmiHeader.biSizeImage);
     }
 
     return window_surface;

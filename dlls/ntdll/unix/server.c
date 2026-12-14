@@ -174,6 +174,27 @@ static DECLSPEC_NORETURN void server_protocol_perror( const char *err )
 }
 
 
+static BOOL main_thread_ended;
+
+static inline BOOL is_ended_main_thread(void)
+{
+    return is_macos_main_thread() && main_thread_ended;
+}
+
+/***********************************************************************
+ *           server_ended_thread
+ *
+ * The server closed the pipes of the current thread or woke it as killed.
+ * The macOS main thread keeps running, and its server calls fail from now on.
+ */
+static unsigned int server_ended_thread( int status )
+{
+    if (!is_macos_main_thread()) abort_thread( status );
+    main_thread_ended = TRUE;
+    return STATUS_THREAD_IS_TERMINATING;
+}
+
+
 /***********************************************************************
  *           send_request
  *
@@ -232,7 +253,7 @@ static unsigned int send_request( int request_fd, const struct __server_request_
         }
     }
 
-    if (errno == EPIPE) abort_thread(0);
+    if (errno == EPIPE) return server_ended_thread( 0 );
     if (errno == EFAULT) return STATUS_ACCESS_VIOLATION;
     server_protocol_perror( "write" );
 }
@@ -243,7 +264,7 @@ static unsigned int send_request( int request_fd, const struct __server_request_
  *
  * Read data from the reply buffer; helper for wait_reply.
  */
-static void read_reply_data( int reply_fd, void *buffer, size_t size )
+static unsigned int read_reply_data( int reply_fd, void *buffer, size_t size )
 {
     int ret;
 
@@ -251,7 +272,7 @@ static void read_reply_data( int reply_fd, void *buffer, size_t size )
     {
         if ((ret = read( reply_fd, buffer, size )) > 0)
         {
-            if (!(size -= ret)) return;
+            if (!(size -= ret)) return STATUS_SUCCESS;
             buffer = (char *)buffer + ret;
             continue;
         }
@@ -261,7 +282,7 @@ static void read_reply_data( int reply_fd, void *buffer, size_t size )
         server_protocol_perror("read");
     }
     /* the server closed the connection; time to die... */
-    abort_thread(0);
+    return server_ended_thread( 0 );
 }
 
 
@@ -272,9 +293,12 @@ static void read_reply_data( int reply_fd, void *buffer, size_t size )
  */
 static inline unsigned int wait_reply( int reply_fd, struct __server_request_info *req )
 {
-    read_reply_data( reply_fd, &req->u.reply, sizeof(req->u.reply) );
-    if (req->u.reply.reply_header.reply_size)
-        read_reply_data( reply_fd, req->reply_data, req->u.reply.reply_header.reply_size );
+    unsigned int ret;
+
+    if ((ret = read_reply_data( reply_fd, &req->u.reply, sizeof(req->u.reply) ))) return ret;
+    if (req->u.reply.reply_header.reply_size &&
+        (ret = read_reply_data( reply_fd, req->reply_data, req->u.reply.reply_header.reply_size )))
+        return ret;
     return req->u.reply.reply_header.error;
 }
 
@@ -286,14 +310,21 @@ unsigned int server_call_unlocked( void *req_ptr )
 {
     struct thread_data *data = get_thread_data();
     struct __server_request_info * const req = req_ptr;
-    unsigned long long start = heat_start();
-    union generic_request sent;  /* jdrly/gw2-on-mac#60: the reply overwrites the request */
-    unsigned int ret;
+    unsigned int ret = STATUS_THREAD_IS_TERMINATING;
 
-    if (start) sent = req->u.req;
-    if ((ret = send_request( data->request_fd, req ))) return ret;
-    ret = wait_reply( data->reply_fd, req );
-    if (start) heat_server_done( &sent, &req->u.reply, ret, start );
+    if (!is_ended_main_thread())
+    {
+        unsigned long long start = heat_start();
+        union generic_request sent;  /* jdrly/gw2-on-mac#60: the reply overwrites the request */
+
+        if (start) sent = req->u.req;
+        if (!(ret = send_request( data->request_fd, req )))
+        {
+            ret = wait_reply( data->reply_fd, req );
+            if (start) heat_server_done( &sent, &req->u.reply, ret, start );
+        }
+    }
+    if (is_ended_main_thread()) memset( &req->u.reply, 0, sizeof(req->u.reply) );
     return ret;
 }
 
@@ -365,7 +396,7 @@ static int wait_select_reply( int wait_fd[2], void *cookie )
         ret = read( wait_fd[0], &reply, sizeof(reply) );
         if (ret == sizeof(reply))
         {
-            if (!reply.cookie) abort_thread( reply.signaled );  /* thread got killed */
+            if (!reply.cookie) return server_ended_thread( reply.signaled );  /* thread got killed */
             if (wine_server_get_ptr(reply.cookie) == cookie) return reply.signaled;
             /* we stole another reply, wait for the real one */
             signaled = wait_select_reply( wait_fd, cookie );
@@ -785,7 +816,8 @@ unsigned int server_select( const union select_op *select_op, data_size_t size, 
                 size = offsetof( union select_op, signal_and_wait.signal );
         }
         pthread_sigmask( SIG_SETMASK, &old_set, NULL );
-        if (signaled) break;
+        /* no wakeup comes for a select that never reached the server */
+        if (signaled || is_ended_main_thread()) break;
 
         ret = wait_select_reply( data->wait_fd, &cookie );
     }
@@ -1162,6 +1194,29 @@ static int remove_fd_from_cache( HANDLE handle )
 
 
 /***********************************************************************
+ *           close_cached_fds
+ *
+ * Close every unix fd of the cache, for a process whose Windows threads are
+ * all gone, so that its sockets and files do not outlive it.
+ */
+static void close_cached_fds(void)
+{
+    union fd_cache_entry cache;
+    unsigned int entry, idx;
+
+    for (entry = 0; entry < FD_CACHE_ENTRIES; entry++)
+    {
+        if (!fd_cache[entry]) continue;
+        for (idx = 0; idx < FD_CACHE_BLOCK_SIZE; idx++)
+        {
+            cache.data = interlocked_xchg64( &fd_cache[entry][idx].data, 0 );
+            if (cache.s.fd && cache.s.type != FD_TYPE_INVALID) close( cache.s.fd - 1 );
+        }
+    }
+}
+
+
+/***********************************************************************
  *           server_get_unix_fd
  *
  * The returned unix_fd should be closed iff needs_close is non-zero.
@@ -1488,18 +1543,57 @@ static int server_connect(void)
 #include <servers/bootstrap.h>
 
 extern NTSTATUS apple_spawn_main_thread(void);
+static mach_port_t wineserver_port; /* port to send mach messages to wineserver */
+static mach_port_t message_port; /* port to receive mach messages from wineserver */
+static pthread_mutex_t mach_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void send_mach_port( mach_port_t port, obj_handle_t handle )
+{
+    struct
+    {
+        mach_msg_header_t           header;
+        obj_handle_t                handle;
+        unsigned int                tid;
+    } msg;
+    mach_msg_return_t ret;
+
+    msg.header.msgh_bits        = MACH_MSGH_BITS_SET_PORTS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_COPY_SEND, 0);
+    msg.header.msgh_size        = sizeof(msg);
+    msg.header.msgh_remote_port = wineserver_port;
+    msg.header.msgh_local_port  = port;
+    msg.handle = handle;
+    msg.tid = GetCurrentThreadId();
+
+    if ((ret = mach_msg_send( &msg.header ))) server_protocol_error( "mach_msg_send failed: 0x%08x\n", ret );
+}
+
+static mach_port_t receive_mach_port( obj_handle_t *handle )
+{
+    struct
+    {
+        mach_msg_header_t           header;
+        obj_handle_t                handle;
+        mach_msg_trailer_t          trailer;
+    } msg;
+    mach_msg_return_t ret;
+
+    msg.header.msgh_bits        = 0;
+    msg.header.msgh_size        = sizeof(msg);
+    msg.header.msgh_remote_port = MACH_PORT_NULL;
+    msg.header.msgh_local_port  = message_port;
+
+    if ((ret = mach_msg_receive( &msg.header )) != MACH_MSG_SUCCESS || msg.header.msgh_size != offsetof(typeof(msg), trailer))
+        fatal_error( "mach_msg_receive failed: 0x%08x, size %#x\n", ret, msg.header.msgh_size );
+
+    *handle = msg.handle;
+    return MACH_PORT_VALID(msg.header.msgh_remote_port) ? msg.header.msgh_remote_port : MACH_PORT_NULL;
+}
 
 /* send our task port to the server */
-static void send_server_task_port(void)
+static void init_wineserver_port(void)
 {
-    mach_port_t bootstrap_port, wineserver_port;
+    mach_port_t bootstrap_port;
     kern_return_t kret;
-
-    struct {
-        mach_msg_header_t           header;
-        mach_msg_body_t             body;
-        mach_msg_port_descriptor_t  task_port;
-    } msg;
 
     if (task_get_bootstrap_port(mach_task_self(), &bootstrap_port) != KERN_SUCCESS) return;
 
@@ -1515,22 +1609,68 @@ static void send_server_task_port(void)
 
     mach_port_deallocate(mach_task_self(), bootstrap_port);
 
-    msg.header.msgh_bits        = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) | MACH_MSGH_BITS_COMPLEX;
-    msg.header.msgh_size        = sizeof(msg);
-    msg.header.msgh_remote_port = wineserver_port;
-    msg.header.msgh_local_port  = MACH_PORT_NULL;
+    if (mach_port_allocate( mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &message_port ) != KERN_SUCCESS)
+        fatal_error( "Can't allocate port\n" );
+    if (mach_port_insert_right( mach_task_self(), message_port, message_port,
+                                MACH_MSG_TYPE_MAKE_SEND ) != KERN_SUCCESS)
+        fatal_error( "Error inserting rights\n" );
 
-    msg.body.msgh_descriptor_count  = 1;
-    msg.task_port.name              = mach_task_self();
-    msg.task_port.disposition       = MACH_MSG_TYPE_COPY_SEND;
-    msg.task_port.type              = MACH_MSG_PORT_DESCRIPTOR;
-
-    kret = mach_msg_send(&msg.header);
-    if (kret != KERN_SUCCESS)
-        server_protocol_error( "mach_msg_send failed: 0x%08x\n", kret );
-
-    mach_port_deallocate(mach_task_self(), wineserver_port);
+    send_mach_port( mach_task_self(), 1 );
+    send_mach_port( message_port, 2 );
 }
+
+/***********************************************************************
+ *           wine_server_send_mach_port
+ *
+ * Send a mach port to the server.
+ */
+void wine_server_send_mach_port( mach_port_t port )
+{
+    send_mach_port( port, port );
+}
+
+/***********************************************************************
+ *           wine_server_handle_to_mach_port
+ *
+ * Retrieve the mach port corresponding to a file handle.
+ */
+NTSTATUS wine_server_handle_to_mach_port( HANDLE handle, unsigned int wanted_access, mach_port_t *mach_port )
+{
+    unsigned int access = 0;
+    obj_handle_t token;
+    mach_port_t port;
+    sigset_t sigset;
+    NTSTATUS ret;
+
+    wanted_access &= FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA;
+
+    server_enter_uninterrupted_section( &mach_mutex, &sigset );
+
+    SERVER_START_REQ( get_handle_mach_port )
+    {
+        req->handle = wine_server_obj_handle( handle );
+        if (!(ret = wine_server_call( req )))
+        {
+            access = reply->access;
+            if ((port = receive_mach_port( &token )))
+                assert( wine_server_ptr_handle( token ) == handle );
+            else
+                ret = STATUS_TOO_MANY_OPENED_FILES;
+        }
+    }
+    SERVER_END_REQ;
+
+    server_leave_uninterrupted_section( &mach_mutex, &sigset );
+
+    if (!ret && ((access & wanted_access) != wanted_access))
+    {
+        ret = STATUS_ACCESS_DENIED;
+        mach_port_deallocate( mach_task_self(), port );
+    }
+    if (!ret) *mach_port = port;
+    return ret;
+}
+
 #endif  /* __APPLE__ */
 
 
@@ -1613,6 +1753,51 @@ void process_exit_wrapper( int status )
 
 
 /***********************************************************************
+ *           server_linger_at_exit
+ *
+ * Called by the last thread of a terminating process, when compatdb.so asked
+ * for it. While other user processes run, the Windows process ends here: the
+ * server sees fd_socket close and finishes it as on any exit, its handle
+ * included. The unix process stays until the server closes its end of the
+ * pipe, when no other user process runs any more, so that a launcher that
+ * started a game and exited does not end the macOS app the game runs under.
+ * The fds of the fd cache are closed before the wait, so that the sockets
+ * and files of the Windows process end with it; no Windows thread is left to
+ * use them. Other fds stay, since the process's unix threads, such as the
+ * Cocoa main thread, still run.
+ */
+void server_linger_at_exit(void)
+{
+    int fds[2], linger = 0;
+    ssize_t ret;
+    char c;
+
+    if (get_compat_linger_at_exit() != 1) return;
+    if (server_pipe( fds ) == -1) return;
+    wine_server_send_fd( fds[1] );
+    SERVER_START_REQ( linger_at_exit )
+    {
+        req->fd = fds[1];
+        if (!wine_server_call( req )) linger = reply->linger;
+    }
+    SERVER_END_REQ;
+    close( fds[1] );
+    if (linger)
+    {
+        close( fd_socket );
+        fd_socket = -1;
+        close_cached_fds();
+        for (;;)
+        {
+            ret = read( fds[0], &c, 1 );
+            if (!ret || (ret == -1 && errno != EINTR)) break;
+        }
+    }
+    close( fds[0] );
+}
+
+
+/***********************************************************************
  *           server_init_process
  *
  * Start the server and create the initial socket pair.
@@ -1688,6 +1873,7 @@ void server_init_process( struct thread_data *data )
     sigaction( SIGPIPE, &sig_act, NULL );
 
     reply_pipe = init_thread_pipe( data );
+    close( reply_pipe );
 
     SERVER_START_REQ( init_first_thread )
     {
@@ -1715,7 +1901,6 @@ void server_init_process( struct thread_data *data )
         }
     }
     SERVER_END_REQ;
-    close( reply_pipe );
 
     if (ret) server_protocol_error( "init_first_thread failed with status %x\n", ret );
 
@@ -1759,7 +1944,7 @@ void server_init_process_done(void)
     close( initial_cwd );
 
 #ifdef __APPLE__
-    send_server_task_port();
+    init_wineserver_port();
     if ((status = apple_spawn_main_thread()))
         ERR("Failed to spawn main thread, status %x\n", status);
 #endif
@@ -1783,7 +1968,6 @@ void server_init_process_done(void)
     assert( !status );
     /* WINE_HEAT_GAME_PRIO (jdrly/gw2-on-mac#453): reapply if init_process_done touched it */
     heat_thread_priority_init_done();
-    enable_custom_x18_abi();
     signal_start_thread( main_image_info.TransferAddress, peb, data->teb );
 }
 
@@ -1802,6 +1986,8 @@ void server_init_thread( struct thread_data *data )
     pthread_setspecific( thread_data_key, data );
 
     reply_pipe = init_thread_pipe( data );
+    close( reply_pipe );
+
     SERVER_START_REQ( init_thread )
     {
         req->unix_tid  = get_unix_tid();
@@ -1813,12 +1999,10 @@ void server_init_thread( struct thread_data *data )
         data->suspend = reply->suspend;
     }
     SERVER_END_REQ;
-    close( reply_pipe );
 
     if (data->teb)
     {
         init_teb_data( data );
-        enable_custom_x18_abi();
         signal_start_thread( data->start, data->param, data->teb );
     }
     else if (data->start)

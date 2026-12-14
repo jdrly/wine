@@ -2117,6 +2117,119 @@ static void test_section_access(void)
     }
 }
 
+static void test_stale_reloc_dir(void)
+{
+#ifdef _WIN64
+    static const WORD reloc_type = IMAGE_REL_BASED_DIR64;
+#else
+    static const WORD reloc_type = IMAGE_REL_BASED_HIGHLOW;
+#endif
+    struct reloc_data
+    {
+        ULONG_PTR self;
+        IMAGE_BASE_RELOCATION rel;
+        WORD type_off[2];
+        BYTE zeroes[0x200 - sizeof(ULONG_PTR) - sizeof(IMAGE_BASE_RELOCATION) - 2 * sizeof(WORD)];
+    } data;
+    static const struct
+    {
+        unsigned int sec;  /* section of the relocation directory */
+        DWORD offset;      /* of the directory from the start of the section */
+        BOOL at_base;
+    } tests[] =
+    {
+        /* Windows Server 2022 and 2025 were checked only with the .bss layout of the
+         * last entry. The zeroed block in the file data and the zero fill past the file
+         * data follow the same rule without a Windows run. */
+        { 0, offsetof(struct reloc_data, rel), FALSE },  /* valid directory */
+        { 0, 0x100, TRUE },  /* zeroes in the file data of .data */
+        { 0, 0x400, TRUE },  /* the zero fill of .data past its file data */
+        { 1, 0, TRUE },      /* .bss, which has no file data */
+    };
+    IMAGE_NT_HEADERS nt_header;
+    IMAGE_SECTION_HEADER sections[2];
+    PROCESS_BASIC_INFORMATION pbi;
+    PROCESS_INFORMATION pi;
+    STARTUPINFOA sti;
+    char exe_name[MAX_PATH];
+    ULONG_PTR image_base, base, self;
+    NTSTATUS status;
+    PEB child_peb;
+    unsigned int i;
+    BOOL ret;
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%u", i );
+
+        nt_header = nt_header_template;
+        nt_header.FileHeader.NumberOfSections = 2;
+        nt_header.FileHeader.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE;
+        nt_header.OptionalHeader.SectionAlignment = page_size;
+        nt_header.OptionalHeader.FileAlignment = 0x200;
+        nt_header.OptionalHeader.SizeOfImage = 3 * page_size;
+        nt_header.OptionalHeader.SizeOfHeaders = nt_header.OptionalHeader.FileAlignment;
+        nt_header.OptionalHeader.DllCharacteristics = IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE |
+                                                      IMAGE_DLLCHARACTERISTICS_NX_COMPAT;
+        image_base = nt_header.OptionalHeader.ImageBase;
+
+        memset( sections, 0, sizeof(sections) );
+        memcpy( sections[0].Name, ".data", sizeof(".data") );
+        sections[0].Misc.VirtualSize = page_size;
+        sections[0].VirtualAddress = page_size;
+        sections[0].SizeOfRawData = sizeof(data);
+        sections[0].PointerToRawData = nt_header.OptionalHeader.FileAlignment;
+        sections[0].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+        memcpy( sections[1].Name, ".bss", sizeof(".bss") );
+        sections[1].Misc.VirtualSize = page_size;
+        sections[1].VirtualAddress = 2 * page_size;
+        sections[1].Characteristics = IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+
+        /* one absolute pointer to itself, and the block that relocates it */
+        memset( &data, 0, sizeof(data) );
+        data.self = image_base + sections[0].VirtualAddress;
+        data.rel.VirtualAddress = sections[0].VirtualAddress;
+        data.rel.SizeOfBlock = sizeof(data.rel) + sizeof(data.type_off);
+        data.type_off[0] = reloc_type << 12;
+        nt_header.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress =
+            sections[tests[i].sec].VirtualAddress + tests[i].offset;
+        nt_header.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size = data.rel.SizeOfBlock;
+
+        create_test_dll_sections( &dos_header, &nt_header, sections, &data, exe_name );
+
+        memset( &sti, 0, sizeof(sti) );
+        sti.cb = sizeof(sti);
+        ret = CreateProcessA( exe_name, NULL, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &sti, &pi );
+        ok( ret, "CreateProcess failed err %lu\n", GetLastError() );
+        if (!ret)
+        {
+            DeleteFileA( exe_name );
+            winetest_pop_context();
+            continue;
+        }
+
+        status = pNtQueryInformationProcess( pi.hProcess, ProcessBasicInformation, &pbi, sizeof(pbi), NULL );
+        ok( !status, "ProcessBasicInformation got %lx\n", status );
+        ret = ReadProcessMemory( pi.hProcess, pbi.PebBaseAddress, &child_peb, sizeof(child_peb), NULL );
+        ok( ret, "ReadProcessMemory failed err %lu\n", GetLastError() );
+        base = (ULONG_PTR)child_peb.ImageBaseAddress;
+        self = 0;
+        ret = ReadProcessMemory( pi.hProcess, (char *)base + sections[0].VirtualAddress, &self, sizeof(self), NULL );
+        ok( ret, "ReadProcessMemory failed err %lu\n", GetLastError() );
+
+        if (tests[i].at_base)
+            ok( base == image_base, "mapped at %#Ix instead of %#Ix\n", base, image_base );
+        ok( self == base + sections[0].VirtualAddress, "pointer %#Ix in an image at %#Ix\n", self, base );
+
+        TerminateProcess( pi.hProcess, 0 );
+        WaitForSingleObject( pi.hProcess, 3000 );
+        CloseHandle( pi.hThread );
+        CloseHandle( pi.hProcess );
+        DeleteFileA( exe_name );
+        winetest_pop_context();
+    }
+}
+
 static void test_security_cookie_readonly(void)
 {
     /* a PE whose load-config SecurityCookie points into a
@@ -2338,7 +2451,7 @@ static void test_import_resolution(void)
         nt.OptionalHeader.SizeOfImage = 2 * page_size;
         nt.OptionalHeader.SizeOfHeaders = nt.OptionalHeader.FileAlignment;
         nt.OptionalHeader.DllCharacteristics = IMAGE_DLLCHARACTERISTICS_NX_COMPAT;
-        if (test < 6) nt.OptionalHeader.DllCharacteristics |= IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
+        if (test != 6) nt.OptionalHeader.DllCharacteristics |= IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
         nt.OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
         memset( nt.OptionalHeader.DataDirectory, 0, sizeof(nt.OptionalHeader.DataDirectory) );
         nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size = sizeof(data.descr);
@@ -2436,6 +2549,7 @@ static void test_import_resolution(void)
                 DWORD load_flags = LDR_DONT_RESOLVE_REFS;
 
                 pRtlInitUnicodeString( &name, dll_name );
+                mod = NULL;
                 status = pLdrLoadDll( NULL, &load_flags, &name, &mod );
                 ok( !status, "got %#lx.\n", status );
             }
@@ -2525,7 +2639,6 @@ static void test_import_resolution(void)
             offset.QuadPart = 0;
             status = pNtMapViewOfSection( mapping, GetCurrentProcess(), (void **)&mod, 0, 0, &offset,
                                           &size, ViewShare, 0, PAGE_READONLY );
-            todo_wine_if (test == 5)
             ok( status == (test == 6 ? STATUS_IMAGE_NOT_AT_BASE : STATUS_SUCCESS),
                 "NtMapViewOfSection failed %lx\n", status );
             ok( mod != (void *)nt.OptionalHeader.ImageBase,  "loaded at image base %p\n", mod );
@@ -2538,7 +2651,7 @@ static void test_import_resolution(void)
                     "tls relocated %p / %p\n", (void *)ptr->tls.StartAddressOfRawData,
                     (char *)nt.OptionalHeader.ImageBase + DATA_RVA( data.tls_data ));
             }
-            else todo_wine_if (test == 5)
+            else
             {
                 ok( (void *)pnt->OptionalHeader.ImageBase == mod, "not at base %p / %p\n",
                     (void *)pnt->OptionalHeader.ImageBase, mod );
@@ -3069,6 +3182,52 @@ static void test_export_forwarder_dep_chain(void)
     winetest_push_context( "dynamic import of dll already loaded with DONT_RESOLVE_DLL_REFERENCES" );
     subtest_export_forwarder_dep_chain( 2, 1, FALSE, DONT_RESOLVE_DLL_REFERENCES );
     winetest_pop_context();
+}
+
+static void test_export_forwarder_loop(void)
+{
+    char path[MAX_PATH], prev_path[MAX_PATH], loop_path[MAX_PATH];
+    HMODULE modules[34], module;
+    HANDLE files[34], file;
+    FARPROC proc;
+    unsigned int i;
+    BOOL ret;
+
+    /* A module forwarding an export to itself. */
+    GetTempPathA( ARRAY_SIZE(loop_path), loop_path );
+    strcat( loop_path, "fwdloop.dll" );
+    file = gen_forward_chain_testdll( path, loop_path, TRUE, FALSE, NULL, NULL );
+    ret = CopyFileA( path, loop_path, FALSE );
+    ok( ret, "CopyFile failed, error %lu.\n", GetLastError() );
+    module = LoadLibraryA( loop_path );
+    ok( !!module, "LoadLibrary failed, error %lu.\n", GetLastError() );
+    SetLastError( 0xdeadbeef );
+    proc = GetProcAddress( module, "forward_test_func" );
+    ok( !proc, "Got %p.\n", proc );
+    ok( GetLastError() == ERROR_BAD_EXE_FORMAT, "Got error %lu.\n", GetLastError() );
+    FreeLibrary( module );
+    DeleteFileA( loop_path );
+    CloseHandle( file );
+
+    /* At most 32 forwards are followed. */
+    for (i = 0; i < ARRAY_SIZE(modules); i++)
+    {
+        files[i] = gen_forward_chain_testdll( path, i ? prev_path : NULL, TRUE, FALSE, NULL, NULL );
+        modules[i] = LoadLibraryA( path );
+        strcpy( prev_path, path );
+        ok( !!modules[i], "LoadLibrary failed, error %lu.\n", GetLastError() );
+    }
+    proc = GetProcAddress( modules[32], "forward_test_func" );
+    ok( proc == (FARPROC)((char *)modules[0] + page_size + 0x4), "Got %p.\n", proc );
+    SetLastError( 0xdeadbeef );
+    proc = GetProcAddress( modules[33], "forward_test_func" );
+    ok( !proc, "Got %p.\n", proc );
+    ok( GetLastError() == ERROR_BAD_EXE_FORMAT, "Got error %lu.\n", GetLastError() );
+    for (i = 0; i < ARRAY_SIZE(modules); i++)
+    {
+        FreeLibrary( modules[i] );
+        CloseHandle( files[i] );
+    }
 }
 
 #define MAX_COUNT 10
@@ -5008,9 +5167,11 @@ START_TEST(loader)
     test_ResolveDelayLoadedAPI();
     test_ImportDescriptors();
     test_section_access();
+    test_stale_reloc_dir();
     test_security_cookie_readonly();
     test_import_resolution();
     test_export_forwarder_dep_chain();
+    test_export_forwarder_loop();
     test_ExitProcess();
     test_InMemoryOrderModuleList();
     test_LoadPackagedLibrary();

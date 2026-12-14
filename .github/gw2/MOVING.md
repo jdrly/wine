@@ -13,10 +13,10 @@ release's own `ntdll.so` is the only place that names the commit. Unpack the rel
 read its version string, as the workflow's "Stage" step does with my build:
 
 ```zsh
-strings -a wine/lib/wine/aarch64-unix/ntdll.so | grep -oE 'wine-[0-9]+\.[0-9]+-[0-9]+-g[0-9a-f]+'
+strings -a wine/lib/wine/aarch64-unix/ntdll.so | grep -oE 'wine-[0-9]+\.[0-9]+(-rc[0-9]+)?-[0-9]+-g[0-9a-f]+'
 ```
 
-`wine-11.21-54-g501796b0ed` means athei/wine `501796b0ed1`.
+`wine-12.0-rc1-76-gaf7a71d352` means athei/wine `af7a71d3524`.
 
 Then read `SERVER_PROTOCOL_VERSION` in that commit's `include/wine/server_protocol.h`. A release on
 the same Wine version can still change it: 0.4.0 is on 11.21 like 0.3.1, and went from 972 to 973
@@ -43,10 +43,11 @@ first table of `UPSTREAM.md` as the list of hooks to carry over. Then each of th
 - `LLVM_MINGW_VERSION` and `LLVM_MINGW_SHA256`: Mach9's `pins/redist.env` at the new tag.
 - `MACH9_VERSION` and `MACH9_SHA256`: the new tag, and the sha256 of its
   `wine-<tag>-macos-arm64.tar.xz`, computed from the download.
-- `MACOSX_DEPLOYMENT_TARGET: "26.4"` in the build job's `env:`: `MACOS_FLOOR` in Mach9's
+- `MACOSX_DEPLOYMENT_TARGET: "27.0"` in the build job's `env:`: `MACOS_FLOOR` in Mach9's
   `bin/lib/profile.sh`.
 - The configure arguments in `configure()` of `.github/gw2/wine.zsh`: Mach9's `bin/build-wine.sh`
-  and `bin/lib/profile.sh` at the new tag. `ac_cv_func_pipe2=no` follows the deployment target.
+  and `bin/lib/profile.sh` at the new tag. I removed `ac_cv_func_pipe2=no` at 27.0.
+  I check the import against the engine in `compare.py`.
   `SRC` and `BUILD` (their defaults in `wine.zsh` and the build job's `env:`) are Mach9's CI paths,
   which reach the file through its debug map; check them against the release run.
 - `core.abbrev 10` in `wine.zsh`: the number of hex digits after `-g` in the string of step 1.
@@ -137,13 +138,15 @@ file to compare my base build with. The baseline gate then has nothing to hold t
 patched compare and the tests remain. I haven't decided what replaces it. Such a move needs my
 decision first.
 
-## Why the build doesn't run on the engine's own runner
+## The runner
+
+For 0.7.0 I am back on the engine's toolchain, xcode-27 with Xcode 27.2. The strict gate applies.
 
 Until 2026-11-12 it ran on macos-26 with Xcode 26.6, and my build of the engine's commit was the
 engine's ntdll.so and winemac.so byte for byte in the header, every section of every loaded
 segment, the load commands and the link edit data (run 43109476509 of pull request #1 and run
-43156131896 of #10). Since 2026-11-12 it runs on GitHub's Xcode 27 image: no macos-26 runner was
-assigned all evening, and I have no Mac of my own for it. Xcode 27's clang isn't the engine's, so
-my files can't be the engine's byte for byte. The patched compare is the same either way, my base
+43156131896 of #10). On 2026-11-12 I moved it to GitHub's Xcode 27 image: no macos-26 runner was
+assigned all evening, and I have no Mac of my own for it. Xcode 27's clang differed from that engine's, so
+my files couldn't be that engine's byte for byte. The patched compare is the same either way, my base
 build against this commit's from one run and one toolchain, and the tests on the engine are the
 proof that files from the other compiler work.

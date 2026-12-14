@@ -52,7 +52,6 @@ enum {
 
     NSMutableArray* keyWindows;
     NSMutableSet* triedWindows;
-    unsigned long windowFocusSerial;
 
     TISInputSourceRef lastKeyboardInputSource;
     TISInputSourceRef lastKeyboardLayoutInputSource;
@@ -127,7 +126,6 @@ enum {
     - (void) computeEventTimeAdjustmentFromTicks:(unsigned long long)tickcount uptime:(uint64_t)uptime_ns;
     - (double) ticksForEventTime:(NSTimeInterval)eventTime;
 
-    - (void) invalidateGotFocusEvents;
     - (void) windowGotFocus:(WineWindow*)window;
     - (void) windowGotFocus:(WineWindow*)window requested:(BOOL)requested;
 
@@ -143,7 +141,7 @@ enum {
     - (NSPoint) flippedMouseLocation:(NSPoint)point;
 
     - (WineWindow*) frontWineWindow;
-    - (WineWindow*) rawMouseTargetWindow;
+    - (BOOL) isAnyWineWindowVisible;
     - (void) adjustWindowLevels;
     - (void) prepareToMiniaturize;
     - (void) updateFullscreenPresentation:(BOOL)active;
@@ -167,5 +165,3 @@ enum {
 
 
 void OnMainThreadAsync(dispatch_block_t block);
-
-void macdrv_start_gcmouse(void);

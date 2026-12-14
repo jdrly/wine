@@ -535,13 +535,26 @@ static void adjust_menu_item_rect( const struct menu *menu, RECT *rect )
     OffsetRect( rect, menu->items_rect.left, menu->items_rect.top - scroll_offset );
 }
 
-/* Recompute the layout of a menu bar if its height has been invalidated */
-static void update_invalid_menu_bar_layout( struct menu *menu, HWND hwnd )
+/* Recompute the layout of a menu bar if its height has been invalidated.
+ * This sends WM_MEASUREITEM for owner-drawn items, so the caller must not
+ * hold a menu pointer. */
+static void update_invalid_menu_bar_layout( HMENU handle )
 {
-    RECT rect = menu->items_rect;
+    struct menu *menu;
+    RECT rect;
+    HWND hwnd;
     HDC hdc;
 
-    if ((menu->wFlags & MF_POPUP) || menu->Height) return;
+    if (!(menu = grab_menu_ptr( handle ))) return;
+    if ((menu->wFlags & (MF_POPUP | MF_SYSMENU)) || menu->Height)
+    {
+        release_menu_ptr( menu );
+        return;
+    }
+    rect = menu->items_rect;
+    hwnd = menu->hWnd;
+    release_menu_ptr( menu );
+
     hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_WINDOW );
     NtUserDrawMenuBarTemp( hwnd, hdc, &rect, 0, 0 );
     NtUserReleaseDC( hwnd, hdc );
@@ -575,8 +588,6 @@ static enum hittest find_item_by_coords( struct menu *menu, POINT pt, UINT *pos 
     if (get_window_long( menu->hWnd, GWL_EXSTYLE ) & WS_EX_LAYOUTRTL) pt.x = rect.right - 1 - pt.x;
     else pt.x -= rect.left;
     pt.y -= rect.top;
-
-    update_invalid_menu_bar_layout( menu, menu->hWnd );
 
     if (!PtInRect( &menu->items_rect, pt ))
     {
@@ -844,6 +855,8 @@ BOOL WINAPI NtUserGetMenuItemRect( HWND hwnd, HMENU handle, UINT item, RECT *rec
     if (!rect)
         return FALSE;
 
+    update_invalid_menu_bar_layout( handle );
+
     if (!(menu = find_menu_item( handle, item, MF_BYPOSITION, &pos )))
         return FALSE;
 
@@ -853,8 +866,6 @@ BOOL WINAPI NtUserGetMenuItemRect( HWND hwnd, HMENU handle, UINT item, RECT *rec
         release_menu_ptr( menu );
         return FALSE;
     }
-
-    update_invalid_menu_bar_layout( menu, menu->hWnd );
 
     *rect = menu->items[pos].rect;
     OffsetRect( rect, menu->items_rect.left, menu->items_rect.top );
@@ -1352,7 +1363,10 @@ UINT WINAPI NtUserThunkedMenuItemInfo( HMENU handle, UINT pos, UINT flags, UINT 
         break;
 
     case NtUserSetMenuItemInfo:
-        if (!info || info->cbSize != sizeof(*info))
+        if (!info || info->cbSize != sizeof(*info) ||
+            ((info->fMask & MIIM_CHECKMARKS) &&
+             ((info->hbmpChecked && get_gdi_object_type( info->hbmpChecked ) != NTGDI_OBJ_BITMAP) ||
+              (info->hbmpUnchecked && get_gdi_object_type( info->hbmpUnchecked ) != NTGDI_OBJ_BITMAP))))
         {
             RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
             return FALSE;
@@ -1599,6 +1613,8 @@ INT WINAPI NtUserMenuItemFromPoint( HWND hwnd, HMENU handle, int x, int y )
     POINT pt = { .x = x, .y = y };
     struct menu *menu;
     UINT pos;
+
+    update_invalid_menu_bar_layout( handle );
 
     if (!(menu = grab_menu_ptr(handle))) return -1;
     if (find_item_by_coords( menu, pt, &pos ) != ht_item) pos = -1;
@@ -2240,10 +2256,13 @@ static void calc_menu_bar_size( HDC hdc, POINT pos, UINT width, struct menu *men
 UINT get_menu_bar_height( HWND hwnd, UINT width, INT org_x, INT org_y )
 {
     RECT rect = { org_x, org_y, org_x + width, 0 };
+    struct menu *menu;
     UINT height;
     HDC hdc;
 
     TRACE( "hwnd %p, width %d, at (%d, %d).\n", hwnd, width, org_x, org_y );
+
+    if ((menu = unsafe_menu_ptr( get_menu( hwnd )))) menu->Height = 0; /* force size recalculate */
 
     hdc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_WINDOW );
     height = NtUserDrawMenuBarTemp( hwnd, hdc, &rect, 0, 0 );
@@ -3570,9 +3589,12 @@ static BOOL menu_button_down( MTRACKER *pmt, UINT message, HMENU pt_menu, UINT f
 
     if (pt_menu)
     {
-        struct menu *ptmenu = unsafe_menu_ptr( pt_menu );
+        struct menu *ptmenu;
         enum hittest ht = ht_item;
         UINT pos;
+
+        update_invalid_menu_bar_layout( pt_menu );
+        ptmenu = unsafe_menu_ptr( pt_menu );
 
         if (IS_SYSTEM_MENU( ptmenu ))
         {
@@ -3613,8 +3635,11 @@ static INT menu_button_up( MTRACKER *pmt, HMENU pt_menu, UINT flags )
 
     if (pt_menu)
     {
-        struct menu *ptmenu = unsafe_menu_ptr( pt_menu );
+        struct menu *ptmenu;
         UINT pos;
+
+        update_invalid_menu_bar_layout( pt_menu );
+        ptmenu = unsafe_menu_ptr( pt_menu );
 
         if (IS_SYSTEM_MENU( ptmenu ))
             pos = 0;
@@ -3678,6 +3703,7 @@ static BOOL menu_mouse_move( MTRACKER* pmt, HMENU pt_menu, UINT flags )
 
     if (pt_menu)
     {
+        update_invalid_menu_bar_layout( pt_menu );
         ptmenu = unsafe_menu_ptr( pt_menu );
         if (IS_SYSTEM_MENU( ptmenu ))
             id = 0;
