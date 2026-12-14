@@ -21,6 +21,7 @@
 #    compatdb rule to pass (the workflow's step for jdrly/gw2-on-mac#155 runs it), or sessions.exe,
 #    which needs my mmdevapi.dll to pass (the workflow's step for jdrly/gw2-on-mac#387 runs it).
 #    I check avx.exe with NO_AVX unset, 0 in the other-exe run and 1 in its own prefix (#509).
+#    I run startup.exe once under mine with a 60 s limit for the whole burst (#513).
 # 3. (jdrly/gw2-on-mac#44) mutexall three runs under the engine's ntdll.so, each of which has to
 #    fail on the bug it shows, and three under mine, which have to pass 20,000 wait-alls each
 #    (GW2_TEST_WAIT_ALLS; the engine's runs keep mutexall's 20 s). The engine's three run unless
@@ -130,7 +131,7 @@ engine_bugs=(mutexall putback dlsuspend)
 quiet() {
   local name=$1 wine=$2 log=$3 left
   local -a programs=("$exes"/*.exe)
-  programs=(${programs:#*/(leftover|rundll|sessions).exe})
+  programs=(${programs:#*/(leftover|rundll|sessions|startup).exe})
   shift 3
   [[ $wine == "$engine" ]] && programs=(${programs:#*/(${(~j:|:)engine_bugs}).exe})
   mkdir -p "$log"
@@ -188,6 +189,7 @@ side other quiet other "$mine" "$work/log-other" WINE_HEAT_EXE=other.exe WINE_HE
   WINE_HEAT_WAKE=one,skip WINE_HEAT_EVPOOL=1 WINE_HEAT_SPIN=lock=20,event=30,sem=5 WINE_HEAT_PROF=1 WINE_HEAT_GAME_PRIO=1 WINE_HEAT_APFLG=1 FEX_PROFILESTATS=1 \
   WINE_HEAT_LOG=$work/log-other WINE_HEAT_NO_AVX=0
 side no-avx env WINE_HEAT_NO_AVX=1 GW2_TEST_AVX=hidden "$run" "$mine" "$work/prefix-no-avx" "$exes/avx.exe"
+side startup env GW2_TEST_SECONDS=60 "$run" "$mine" "$work/prefix-startup" "$exes/startup.exe"
 collect
 fi
 

@@ -30,6 +30,27 @@ puts the engine's own file back with every other change of mine gone.
   before didn't have.
 - Nothing goes to athei's repositories. If one of these is worth reporting, that is mine to do.
 
+## Mach ports on Mach9 0.7.0 (#513)
+
+I saw two template boots hang. The wineserver reads one queue for the whole prefix.
+In `server/mach.c`, `receive_mach_port` discards a port from any process other than the
+one whose request it is handling. If B's request arrives ahead of A's after A sent its
+ports, the server can wait forever for the ports it threw away.
+
+I keep the bootstrap lookup and message port creation before `apple_spawn_main_thread`.
+It creates a server thread and schedules it on the main run loop. Neither that step nor
+signal and TEB setup needs the server to have received my ports. In every process I take
+an exclusive `flock` on `mach-port.lock` in the server directory, send both ports and
+close the descriptor as soon as `init_process_done` returns.
+
+I also cover the one other sender. Mach9's win32u calls `wine_server_send_mach_port`
+and passes the same port in `d3dkmt_object_create`. I keep the entry point and defer
+the send to that request, with server signals blocked through the reply. The stock
+server takes no file lock and both handlers already have all their ports when called.
+I close the descriptor on thread abort too. It is close-on-exec and the kernel releases
+the lock on process exit. If opening or locking fails I continue unlocked, so the race
+is still possible then or with a client using the engine's own ntdll.
+
 ## Alternatives I rejected
 
 - **A switch for each fix.** The unregister had one for two days. It left the wrong behaviour on in

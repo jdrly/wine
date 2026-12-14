@@ -16,6 +16,9 @@
 - In `avx-hide` (#509) I check `WINE_HEAT_NO_AVX` (off by default) in
   `system.c`'s `init_shared_data_cpuinfo` through `heat_hide_avx()`. I can leave the
   prefix's shared page at Wine 11.21's x86 feature set for FEX (ADR 0027).
+- In `mach-ports` (#513) I keep the startup port pair and `init_process_done` together
+  under a per-prefix lock in my `ntdll.so`. I take the same lock for D3DKMT Mach ports.
+  I run `startup.exe` once in matrix block 2 against Mach9 0.7.0's wineserver.
 
 ## Historical topic decisions on Mach9 0.4.0
 
@@ -412,6 +415,7 @@ dlls/ntdll/unix/heatprof.[ch] sampler
 dlls/ntdll/unix/heatfex.h sampler
 dlls/ntdll/unix/heatreq.[ch] counters
 dlls/ntdll/unix/heatdl.h dlopen-fix
+dlls/ntdll/unix/heatmach.h mach-ports
 dlls/win32u/* win32u
 dlls/winemac.drv/nativefs*.h macdrv-nativefs
 dlls/winemac.drv/macdrv_main.c macdrv-options
@@ -431,6 +435,7 @@ counters
 game-prio
 apflg
 dlopen-fix
+mach-ports
 macdrv-options
 macdrv-surface
 macdrv-mouse-scale
@@ -462,6 +467,7 @@ macdrv-mouse-scale Mac driver: A speed factor for the GameController mouse's cou
 macdrv-nativefs Mac driver: Native fullscreen, the game's borderless window in a Space of its own
 tests Tests: The programs and the matrix under tests/gw2
 docs Docs: AGENTS.md, the switch and hook lists, MOVING.md, SERIES.md and the ADRs
+mach-ports ntdll: Serialize Mach port transfers to the wineserver
 dlopen-fix ntdll: Block suspension during by-name unixlib lookup and unload
 mmdevapi-sessions mmdevapi: Session notifications register and unregister instead of failing
 ```
