@@ -43,8 +43,10 @@ prepare() {
   # The fork has no Wine release tags, so git describe would find none: Mach9's CI fetches the tag
   # of the release the source is based on from Wine's mirror the same way.
   version=$(sed -n 's/^Wine version //p' "$SRC/VERSION")
-  git -C "$SRC" fetch --quiet --no-tags https://github.com/wine-mirror/wine \
-    "refs/tags/wine-${version}:refs/tags/wine-${version}"
+  if ! git -C "$SRC" show-ref --verify --quiet "refs/tags/wine-${version}"; then
+    git -C "$SRC" fetch --quiet --no-tags https://github.com/wine-mirror/wine \
+      "refs/tags/wine-${version}:refs/tags/wine-${version}"
+  fi
   # The engine's string has 10 digits of the commit (wine-12.0-rc1-76-gaf7a71d352). git picks the
   # length from the repository's object count, which isn't the same in my fork as in athei's.
   git -C "$SRC" config core.abbrev 10

@@ -12,7 +12,7 @@
 # <library> is ntdll.so or winemac.so (LIBRARIES), <engine-unix-dir> the engine's
 # lib/wine/aarch64-unix. Prints a Markdown report and exits 1 when a check fails. Both modes check
 # the linked file's install name, rpaths, libraries, minos and pipe2, and that it imports nothing
-# from an @rpath library that the engine's file doesn't; for ntdll.so also the seven names
+# from an @rpath library that the engine's file doesn't; for ntdll.so also the nine names
 # compatdb.so looks up and every symbol the engine's win32u.so, winemac.so and winemetal.so import
 # from it.
 #
@@ -70,7 +70,7 @@ import tempfile
 # The names compatdb.so looks up with dlsym (Mach9's docs/maintenance.md, "Wine-side contract")
 COMPATDB = ["prepend_dll_path", "add_load_order_override", "set_compat_dpi_awareness",
             "set_compat_large_address_aware", "set_compat_gcmouse", "set_compat_force_nx",
-            "set_compat_opengl"]
+            "set_compat_opengl", "set_compat_linger_at_exit", "set_compat_capture"]
 # What each library is: its link target and the directory of its unix objects in the build tree
 # (a PE object is in a subdirectory, aarch64-windows/ for instance), whether a patched build may
 # export more than the engine's, what of it the engine's other modules use, the names of another
@@ -1758,7 +1758,7 @@ def selftest(engine_dir):
     for what, change in (("a missing export", lambda m: setattr(m, "exports", [n for n in m.exports if n != unneeded])),
                          ("a changed import", lambda m: setattr(m, "imports", dict(
                              m.imports, **{next(iter(m.imports)): "/usr/lib/libother.dylib"}))),
-                         ("another minos", lambda m: setattr(m, "minos", "27.0")),
+                         ("another minos", lambda m: setattr(m, "minos", "26.4" if m.minos == "27.0" else "27.0")),
                          ("another section type", lambda m: m.sections[1].update(flags=m.sections[1]["flags"] ^ 1)),
                          ("a section attribute gone", lambda m: m.sections[0].update(
                              flags=m.sections[0]["flags"] & ~S_ATTR_PURE_INSTRUCTIONS)),
