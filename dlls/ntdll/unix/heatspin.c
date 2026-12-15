@@ -242,7 +242,8 @@ BOOL heat_pulse_spinners_slow( unsigned int obj, unsigned long long before )
 
 BOOL heat_spin_lock_slow( LONG *futex, const ULONGLONG *end )
 {
-    unsigned long long budget = heat_spin_budget( HEAT_SPIN_KIND_LOCK ), start;
+    unsigned long long budget = heat_spin_budget( HEAT_SPIN_KIND_LOCK );
+    struct heat_spin_clock clock;
     LONG expected = 0, alerts;
     LARGE_INTEGER now;
     unsigned int turn;
@@ -256,13 +257,13 @@ BOOL heat_spin_lock_slow( LONG *futex, const ULONGLONG *end )
     }
     if (!__atomic_compare_exchange_n( futex, &expected, HEAT_ALERT_SPIN, FALSE, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
         return FALSE;  /* an alert came: the sleeper's loop takes it */
-    start = heat_now();
+    clock = heat_spin_begin( budget );
     for (turn = 1; __atomic_load_n( futex, __ATOMIC_RELAXED ) == HEAT_ALERT_SPIN; turn++)
     {
-        heat_pause();
-        if (!(turn & 15) && heat_now() - start >= budget) break;
+        heat_pause( clock.isb );
+        if (!(turn & 15) && heat_spin_expired( &clock )) break;
     }
     alerts = __atomic_exchange_n( futex, 0, __ATOMIC_SEQ_CST ) & ~HEAT_ALERT_SPIN;
-    heat_spin_done( HEAT_SPIN_KIND_LOCK, alerts != 0, start );
+    heat_spin_done( HEAT_SPIN_KIND_LOCK, alerts != 0, clock.start );
     return alerts != 0;
 }

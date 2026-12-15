@@ -42,7 +42,7 @@
 #ifndef __NTDLL_UNIX_HEAT_PRIVATE_H
 #define __NTDLL_UNIX_HEAT_PRIVATE_H
 
-#include <mach/mach_time.h>
+#include "heatspin.h"
 #include "heatfex.h"
 
 #ifndef HEAT_INLINE
@@ -108,7 +108,6 @@ static const char * const heat_timer_names[HT_NB] = { HEAT_TIMERS(HEAT_NAME) };
 extern struct heat_row *heat_rows HEAT_HIDDEN;
 extern unsigned int heat_nrows HEAT_HIDDEN;
 extern __thread struct heat_row *heat_self HEAT_HIDDEN;
-extern mach_timebase_info_data_t heat_timebase HEAT_HIDDEN;
 extern struct heat_fex_clock heat_fex_started HEAT_HIDDEN;
 /* jdrly/gw2-on-mac#365: the executable sections of the process's image, 0 and 0 if it has none */
 extern ULONG_PTR heat_code_lo HEAT_HIDDEN, heat_code_hi HEAT_HIDDEN;

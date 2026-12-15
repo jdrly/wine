@@ -135,7 +135,7 @@ quiet() {
   shift 3
   [[ $wine == "$engine" ]] && programs=(${programs:#*/(${(~j:|:)engine_bugs}).exe})
   mkdir -p "$log"
-  env -u WINE_HEAT_SEM_ONE_SPIN -u WINE_HEAT_ALERT_PARK -u WINE_HEAT_NO_AVX -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO -u WINE_HEAT_APFLG -u WINE_HEAT_EXE -u WINE_HEAT_LOG -u WINE_HEAT_DUMP_MS "$@" \
+  env -u WINE_HEAT_SPIN_ISB -u WINE_HEAT_SEM_ONE_SPIN -u WINE_HEAT_ALERT_PARK -u WINE_HEAT_NO_AVX -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO -u WINE_HEAT_APFLG -u WINE_HEAT_EXE -u WINE_HEAT_LOG -u WINE_HEAT_DUMP_MS "$@" \
     GW2_TEST_AVX=visible GW2_TEST_GAMEPRIO=smoke GW2_TEST_APFLG=off GW2_TEST_COMPAT_TRAP=$compat_trap GW2_TEST_PRODUCER_SECONDS=20 GW2_TEST_WAIT_ALLS=20000 GW2_TEST_SECONDS=300 \
     "$run" "$wine" "$work/prefix-$name" $programs
   left=("$log"/*(N) /tmp/heat-*(N))
@@ -197,7 +197,7 @@ if want 2; then
 side engine quiet engine "$engine" "$work/log-engine" WINE_HEAT_LOG=$work/log-engine
 side unset quiet unset "$mine" "$work/log-unset"
 side other quiet other "$mine" "$work/log-other" WINE_HEAT_EXE=other.exe WINE_HEAT_COUNT=1 \
-  WINE_HEAT_SEM_ONE_SPIN=40 WINE_HEAT_ALERT_PARK=1 WINE_HEAT_WAKE=one,skip WINE_HEAT_EVPOOL=1 WINE_HEAT_SPIN=lock=20,event=30,sem=5 WINE_HEAT_PROF=1 WINE_HEAT_GAME_PRIO=1 WINE_HEAT_APFLG=1 FEX_PROFILESTATS=1 \
+  WINE_HEAT_SPIN_ISB=1 WINE_HEAT_SEM_ONE_SPIN=40 WINE_HEAT_ALERT_PARK=1 WINE_HEAT_WAKE=one,skip WINE_HEAT_EVPOOL=1 WINE_HEAT_SPIN=lock=20,event=30,sem=5 WINE_HEAT_PROF=1 WINE_HEAT_GAME_PRIO=1 WINE_HEAT_APFLG=1 FEX_PROFILESTATS=1 \
   WINE_HEAT_LOG=$work/log-other WINE_HEAT_NO_AVX=0
 side no-avx env WINE_HEAT_NO_AVX=1 GW2_TEST_AVX=hidden "$run" "$mine" "$work/prefix-no-avx" "$exes/avx.exe"
 side startup env GW2_TEST_SECONDS=60 "$run" "$mine" "$work/prefix-startup" "$exes/startup.exe"
@@ -320,14 +320,16 @@ fi
 # spin <name> <setting> [<wake>]: three runs of spin.exe with counting, WINE_HEAT_SPIN=<setting>
 # (unset if empty) and WINE_HEAT_WAKE=<wake> (unset if not given)
 spin() {
-  local name=$1 v=$2 w=${3:-} n park
+  local name=$1 v=$2 w=${3:-} n park isb
   for n in 1 2 3; do
     print -r -- "run $n"
     mkdir -p "$work/log-spin-$name-$n"
+    isb=
+    if [[ $n != 1 ]]; then isb=$(( n - 2 )); fi
     park=
     if [[ $n == 2 && $name == (off|app) ]]; then park=1; fi
-    env -u WINE_HEAT_ALERT_PARK -u WINE_HEAT_WAKE -u WINE_HEAT_SPIN ${park:+WINE_HEAT_ALERT_PARK=1} WINE_HEAT_EXE=spin.exe WINE_HEAT_COUNT=1 WINE_HEAT_DUMP_MS=500 \
-      WINE_HEAT_LOG=$work/log-spin-$name-$n ${v:+WINE_HEAT_SPIN=$v} ${w:+WINE_HEAT_WAKE=$w} GW2_TEST_SECONDS=300 \
+    env -u WINE_HEAT_SPIN_ISB -u WINE_HEAT_ALERT_PARK -u WINE_HEAT_WAKE -u WINE_HEAT_SPIN ${park:+WINE_HEAT_ALERT_PARK=1} WINE_HEAT_EXE=spin.exe WINE_HEAT_COUNT=1 WINE_HEAT_DUMP_MS=500 \
+      ${isb:+WINE_HEAT_SPIN_ISB=$isb} WINE_HEAT_LOG=$work/log-spin-$name-$n ${v:+WINE_HEAT_SPIN=$v} ${w:+WINE_HEAT_WAKE=$w} GW2_TEST_SECONDS=300 \
       "$run" "$mine" "$work/prefix-spin-$name" "$exes/spin.exe"
   done
 }
@@ -338,7 +340,7 @@ sem_one() {
   local name=$1 log=$work/log-sem-one-$1
   shift
   mkdir -p "$log"
-  env -u WINE_HEAT_SEM_ONE_SPIN -u WINE_HEAT_SPIN "$@" WINE_HEAT_EXE=wakes.exe WINE_HEAT_COUNT=1 \
+  env -u WINE_HEAT_SPIN_ISB -u WINE_HEAT_SEM_ONE_SPIN -u WINE_HEAT_SPIN "$@" WINE_HEAT_EXE=wakes.exe WINE_HEAT_COUNT=1 \
     WINE_HEAT_WAKE=one,skip WINE_HEAT_LOG=$log WINE_HEAT_DUMP_MS=200 GW2_TEST_SEM_ONE=1 \
     "$run" "$mine" "$work/prefix-sem-one-$name" "$exes/wakes.exe"
 }
@@ -347,9 +349,12 @@ clang -O2 -Wall -Werror -o "$work/sem_one" "${0:A:h}/native/sem_one.c"
 "$work/sem_one"
 side sem-one-off sem_one off
 collect
-side sem-one-on sem_one on WINE_HEAT_SEM_ONE_SPIN=40
+side sem-one-on sem_one on WINE_HEAT_SEM_ONE_SPIN=40 WINE_HEAT_SPIN_ISB=0
+collect
+side sem-one-isb sem_one isb WINE_HEAT_SEM_ONE_SPIN=40 WINE_HEAT_SPIN_ISB=1
 collect
 awk '
+  /^heat pid / { isb = / spin_isb / }
   /^total |^thread / {
     for (i = ($1 == "total" ? 2 : 3); i < NF; i += 2) row[$i] = $(i+1)
     if ($1 == "thread" && row["release"] >= 20000) {
@@ -361,17 +366,20 @@ awk '
     if ($1 == "total" && row["release"] >= 20000) {
       print FILENAME, "claims", row["sem1_claim"], "hits", row["sem1_hit"], "misses", row["sem1_miss"]
       hits[++runs] = row["sem1_hit"]
+      if (isb != (runs == 3)) exit 1
+      if (isb && (!row["sem1_miss"] || row["sem1_ms"] <= 0)) exit 1
       claims[runs] = row["sem1_claim"]
       if (claims[runs] != row["sem1_hit"] + row["sem1_miss"]) exit 1
     }
   }
   END {
-    if (runs != 2 || bursts[1] != 2 || bursts[2] != 2 || claims[1] || !hits[2] || wakes[2] >= wakes[1]) {
+    if (runs != 3 || bursts[1] != 2 || bursts[2] != 2 || bursts[3] != 2 ||
+        claims[1] || !hits[2] || !hits[3] || wakes[2] >= wakes[1] || wakes[3] >= wakes[1]) {
       print "FAIL  I expected fewer burst wakes and successful handoffs with one claimant (#519)"
       exit 1
     }
   }
-' "$work/log-sem-one-off"/heat-<->.log "$work/log-sem-one-on"/heat-<->.log
+' "$work/log-sem-one-off"/heat-<->.log "$work/log-sem-one-on"/heat-<->.log "$work/log-sem-one-isb"/heat-<->.log
 clang -O2 -Wall -Werror -o "$work/alert" "${0:A:h}/native/alert.c"
 "$work/alert"
 side spin-off spin off ""

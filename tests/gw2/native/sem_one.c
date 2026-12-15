@@ -1,28 +1,47 @@
 #include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach_time.h>
+#endif
 
 typedef int BOOL;
+#ifndef TRUE
 #define TRUE 1
 #define FALSE 0
+#endif
+#define YieldProcessor() ((void)0)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
-enum { HEAT_COUNT = 1, HC_SEM1_CLAIM, HC_SEM1_HIT, HC_SEM1_MISS, HC_SEM1_SKIP_WAKE, HT_SEM1 };
-static const int heat_mode = HEAT_COUNT, heat_sem_one_ns = 10000;
+enum { HEAT_COUNT = 1, HC_SEM1_CLAIM, HC_SEM1_HIT, HC_SEM1_MISS, HC_SEM1_SKIP_WAKE, HT_SEM1, HEAT_SPIN_ISB = 8 };
+static int heat_mode = HEAT_COUNT;
+static unsigned int heat_sem_one_ns = 10000;
 static int counters[HT_SEM1], paused;
 static __thread unsigned long long now = 10000000;
 struct thread_data { int stop; };
 static __thread struct thread_data self;
 static struct thread_data *get_thread_data(void) { return &self; }
-static unsigned long long heat_now(void) { return now; }
+static __thread int reads;
+static unsigned long long heat_now(void) { reads++; return now; }
+#include "../../../dlls/ntdll/unix/heatspin.h"
+#ifdef __APPLE__
+mach_timebase_info_data_t heat_timebase;
+#endif
+
 static void heat_count( int id ) { __atomic_fetch_add( &counters[id], 1, __ATOMIC_RELAXED ); }
 static void heat_time( int id, int timer, unsigned long long start )
 {
     assert( timer == HT_SEM1 && (self.stop == 2 || now - start <= heat_sem_one_ns) );
     heat_count( id );
 }
-static void heat_pause(void)
+static void test_pause( BOOL isb )
 {
+    if (isb)
+    {
+        heat_pause( TRUE );
+        return;
+    }
     if (self.stop == 1)
     {
         __atomic_store_n( &paused, 1, __ATOMIC_RELEASE );
@@ -32,7 +51,9 @@ static void heat_pause(void)
 }
 
 static struct semaphore { int count, refcount, multiple_waiters; } sem = { 0, 2, 0 };
+#define heat_pause test_pause
 #include "../../../dlls/ntdll/unix/heatsem.h"
+#undef heat_pause
 
 static void warm(void)
 {
@@ -55,6 +76,36 @@ static void *claimant( void *arg )
     pthread_cleanup_pop( 1 );
     return NULL;
 }
+
+#ifdef __aarch64__
+static unsigned long long wall_ns(void)
+{
+    struct timespec ts;
+    assert( !clock_gettime( CLOCK_MONOTONIC, &ts ) );
+    return ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+
+static void check_budget( unsigned int ns )
+{
+    unsigned long long start, elapsed, best = ~0ull;
+    int i;
+
+    heat_sem_one_ns = ns;
+    for (i = 0; i < 8; i++)
+    {
+        now += 2000000;
+        warm();
+        reads = 0;
+        start = wall_ns();
+        assert( !heat_sem_watch( 7, &sem ) );
+        elapsed = wall_ns() - start;
+        assert( reads == 2 && elapsed + 100 >= ns && !heat_sem_watching( 7 ) );
+        if (elapsed < best) best = elapsed;
+    }
+    printf( "I measured %llu ns for a %u ns spin.\n", best, ns );
+    assert( best <= ns + 5000 );
+}
+#endif
 
 int main(void)
 {
@@ -87,7 +138,9 @@ int main(void)
     now += 14000;
     assert( !heat_sem_watch( 7, &sem ) && counters[HC_SEM1_CLAIM] == 2 );
     now += 1000;
+    reads = 0;
     assert( !heat_sem_watch( 7, &sem ) && counters[HC_SEM1_MISS] == 1 );
+    assert( reads == 7 );
     for (i = 0; i < 100; i++)
     {
         now += 5000;
@@ -104,6 +157,24 @@ int main(void)
     warm();
     self.stop = 2;
     assert( !heat_sem_watch( 7, &sem ) && counters[HC_SEM1_MISS] == 2 && !heat_sem_watching( 7 ) );
+    assert( heat_spin_ticks( 100, 125, 3 ) == 3 );
+    assert( heat_spin_ticks( 1000000, 1, 0xffffffffu ) == 4294967295000000ull );
+    assert( heat_spin_ticks( 1000000, 125, 3 ) == 24000 );
+    assert( !heat_spin_reached( ~0ull, 2 ) && !heat_spin_reached( 1, 2 ) );
+    assert( heat_spin_reached( 2, 2 ) && heat_spin_reached( 0, ~0ull ) );
+#ifdef __aarch64__
+#ifdef __APPLE__
+    assert( !mach_timebase_info( &heat_timebase ) );
+#endif
+    now = heat_sem_bucket( 7 )->next;
+    self.stop = 0;
+    heat_mode |= HEAT_SPIN_ISB;
+    alarm( 5 );
+    check_budget( 1000 );
+    check_budget( 40000 );
+    check_budget( 100000 );
+    alarm( 0 );
+#endif
     puts( "I checked exclusion, cancellation, reuse, shared waits, duty, idle gaps and preemption." );
     return 0;
 }

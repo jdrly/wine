@@ -40,6 +40,7 @@ enum heat_mode_bit
     HEAT_BIT_APFLG,        /* 0x2000 WINE_HEAT_APFLG=1, jdrly/gw2-on-mac#463 */
     HEAT_BIT_ALERT_PARK,
     HEAT_BIT_SEM_ONE_SPIN,
+    HEAT_BIT_SPIN_ISB,
     HEAT_BITS
 };
 C_ASSERT( HEAT_BITS <= 32 );  /* heat_mode is an unsigned int */
@@ -60,6 +61,7 @@ extern void heat_alert_reset( DWORD tid );
 #define HEAT_EVPOOL_MASK (1u << HEAT_BIT_EVPOOL_MASK)
 
 /* jdrly/gw2-on-mac#45 */
+#define HEAT_SPIN_ISB   (1u << HEAT_BIT_SPIN_ISB)
 #define HEAT_SPIN_LOCK  (1u << HEAT_BIT_SPIN_LOCK)
 #define HEAT_SPIN_EVENT (1u << HEAT_BIT_SPIN_EVENT)
 #define HEAT_SPIN_SEM   (1u << HEAT_BIT_SPIN_SEM)
@@ -386,16 +388,6 @@ static inline BOOL heat_spin_lock( LONG *futex, const ULONGLONG *end )
 {
     return (heat_mode & HEAT_SPIN_LOCK) && !__atomic_load_n( futex, __ATOMIC_RELAXED ) &&
            heat_spin_lock_slow( futex, end );
-}
-
-/* one turn of a spin: a bare yield on arm64, without YieldProcessor()'s store barrier */
-static inline void heat_pause(void)
-{
-#ifdef __aarch64__
-    __asm__ __volatile__( "yield" ::: "memory" );
-#else
-    YieldProcessor();
-#endif
 }
 
 #endif /* __NTDLL_UNIX_HEAT_H */

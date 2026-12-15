@@ -280,7 +280,7 @@ static void read_log(void)
 }
 
 /* counter <name> in the row of thread <tid>; fails without that row */
-static long long counter( DWORD tid, const char *name )
+static const char *counter_value( DWORD tid, const char *name )
 {
     char want[32], key[64];
     const char *line, *p, *eol;
@@ -290,7 +290,12 @@ static long long counter( DWORD tid, const char *name )
     eol = strchr( line + 1, '\n' );
     snprintf( key, sizeof(key), " %s ", name );
     if (!(p = strstr( line, key )) || (eol && p > eol)) FAIL( "no %s in the row of thread %04lx", name, tid );
-    return _atoi64( p + strlen( key ) );
+    return p + strlen( key );
+}
+
+static long long counter( DWORD tid, const char *name )
+{
+    return _atoi64( counter_value( tid, name ) );
 }
 
 static long long total( const char *name )
@@ -841,6 +846,18 @@ static void check_halves(void)
     printf( "gw2 test spin: %lld of %d halves threads spin\n", ones, HALVES );
 }
 
+static void check_budget( DWORD tid, int kind )
+{
+    double us = 1000 * atof( counter_value( tid, "spin_ms" ) );
+    long long misses = counter( tid, miss_names[kind] ), budget = 0;
+    int k;
+
+    for (k = 0; k < KINDS; k++)
+        budget += spin[k].us * (counter( tid, hit_names[k] ) + counter( tid, miss_names[k] ));
+    if (!misses || us + 1 < misses * (spin[kind].us - 0.1) || us > 2 * budget + 50000)
+        FAIL( "%s took %.1f us for %lld misses, total budget %lld us", kind_names[kind], us, misses, budget );
+}
+
 static void check_counters(void)
 {
     BOOL above_spins;
@@ -848,6 +865,14 @@ static void check_counters(void)
     int k, i;
 
     read_log();
+    if (!!strstr( log_text, " spin_isb " ) !=
+        (env_is( "WINE_HEAT_SPIN_ISB", "1" ) && (spin[LOCK].on || spin[EVENT].on || spin[SEM].on)))
+        FAIL( "unexpected spin_isb mode" );
+    if (env_is( "WINE_HEAT_SPIN_ISB", "1" ))
+    {
+        if (spins( LOCK, THREAD_PRIORITY_HIGHEST )) check_budget( high.tid, LOCK );
+        if (spins( EVENT, 0 )) check_budget( pulse_tid, EVENT );
+    }
     if (early_tid)
     {
         BOOL park = env_is( "WINE_HEAT_ALERT_PARK", "1" );
