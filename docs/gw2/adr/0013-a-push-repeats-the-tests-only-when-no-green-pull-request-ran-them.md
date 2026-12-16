@@ -1,7 +1,8 @@
 # A push repeats the tests only when no green pull request ran them on its tree
 
 Decided 2026-11-12, guarded 2026-11-16. Status: superseded on 2026-11-20 by jdrly/gw2-on-mac #323:
-every push runs every test (the last consequence).
+every push ran every test (the last consequence). On 2026-12-16 I restored the skip with
+job and path checks in [ADR 0028](0028-i-check-the-jobs-before-skipping-the-push-tests.md).
 
 On 2026-11-12 GitHub disabled this fork's workflows for wasted compute, after a night of pushes that
 cancelled runs in progress, three test jobs at once and a matrix of busy producers. One of my rules
@@ -37,11 +38,11 @@ and runs every test when it finds none.
   request waited could leave a squashed tree equal to the head's that no run tested. Publish's
   summary makes the same check.
 
-- Since jdrly/gw2-on-mac #323 (2026-11-20) every push to `gw2-on-mac` runs every test, and the
-  lookup is gone from the build job and from Publish. #323 lets a pull request that changes only
+- From jdrly/gw2-on-mac #323 (2026-11-20) until ADR 0028 every push ran every test. I removed
+  the lookup from the build job and from Publish. #323 lets a pull request that changes only
   Markdown skip its build and tests, so its green run would have vouched for a tree it never
-  built, and the merge push of a change to the CI would have run only the smoke test. A push now
-  costs a pull request's full run, about 12 minutes of wall clock, each time something merges.
+  built, and the merge push of a change to the CI would have run only the smoke test. A push then
+  cost a pull request's full run, about 12 minutes of wall clock, each time something merges.
 
 ## Alternatives I rejected
 
