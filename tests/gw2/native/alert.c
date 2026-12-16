@@ -120,6 +120,19 @@ int main(void)
     scenario = INTERRUPTED;
     assert( heat_alert_wait( &word, &deadline, FALSE, &deferred ) == STATUS_TIMEOUT );
     assert( !word && waits == 2 );
+
+    /* Zero-timeout poll with pending alert, idle word, and deferred alert (jdrly/gw2-on-mac#532). */
+    elapsed = 3;
+    waits = 0;
+    assert( !heat_alert_send( &word, TID_ALERT_FROM_PROGRAM, TRUE ) );
+    assert( heat_alert_wait( &word, &deadline, FALSE, &deferred ) == STATUS_ALERTED );
+    assert( !word && !waits );
+    assert( heat_alert_wait( &word, &deadline, FALSE, &deferred ) == STATUS_TIMEOUT );
+    assert( !word && !waits );
+    deferred = TRUE;
+    assert( heat_alert_wait( &word, &deadline, FALSE, &deferred ) == STATUS_ALERTED );
+    assert( !deferred && !word && !waits );
+
     puts( "gw2 test alert: passed" );
     return 0;
 }

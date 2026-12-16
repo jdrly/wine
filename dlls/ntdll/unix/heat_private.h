@@ -138,13 +138,18 @@ HEAT_INLINE unsigned long long heat_now(void)
     return mach_absolute_time() * heat_timebase.numer / heat_timebase.denom;
 }
 
-HEAT_INLINE void heat_time( enum heat_counter c, enum heat_timer t, unsigned long long start )
+HEAT_INLINE void heat_add_ns( enum heat_counter c, enum heat_timer t, unsigned long long ns )
 {
     struct heat_row *row = heat_row();
 
     if (!row) return;
     heat_bump( &row->c[c], 1 );
-    heat_bump( &row->t[t], heat_now() - start );
+    heat_bump( &row->t[t], ns );
+}
+
+HEAT_INLINE void heat_time( enum heat_counter c, enum heat_timer t, unsigned long long start )
+{
+    heat_add_ns( c, t, heat_now() - start );
 }
 
 /***********************************************************************
@@ -222,6 +227,9 @@ extern struct heat_pool *heat_pools HEAT_HIDDEN;
 #define HEAT_PRIORITY_BIT(p) (1u << ((p) + 15))  /* base priorities -15 to 15 */
 
 extern unsigned long long heat_spin_ns[HEAT_SPIN_KINDS] HEAT_HIDDEN;
+extern unsigned long long heat_spin_ticks_budget[HEAT_SPIN_KINDS] HEAT_HIDDEN;
+extern unsigned long long heat_spin_wlock_ns HEAT_HIDDEN;
+extern unsigned long long heat_spin_wlock_ticks HEAT_HIDDEN;
 extern unsigned int heat_spin_not[HEAT_SPIN_KINDS] HEAT_HIDDEN;
 extern unsigned int heat_spin_half HEAT_HIDDEN;  /* jdrly/gw2-on-mac#368: game+halfworkers, 1 << kind */
 extern unsigned int heat_spin_pause HEAT_HIDDEN;

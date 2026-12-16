@@ -1,9 +1,10 @@
 /*
  * GW2 on Mac: the spins (WINE_HEAT_SPIN, jdrly/gw2-on-mac#45)
  *
- *   WINE_HEAT_SPIN=lock=<us>,event=<us>,sem=<us>  spin up to that long (1 to 1000 us, each kind
- *                         optional) before a lock sleep, a sleep on events only, or a single
- *                         wait's sleep on a semaphore (jdrly/gw2-on-mac#45).
+ *   WINE_HEAT_SPIN=lock=<us>,wlock=<us>,event=<us>,sem=<us>  spin up to that long (1 to 1000 us,
+ *                         each kind optional) before a lock sleep, a worker's (ABOVE_NORMAL) lock
+ *                         sleep when lock leaves it out (#532), a sleep on events only, or a
+ *                         single wait's sleep on a semaphore (jdrly/gw2-on-mac#45).
  *                         A kind may end in a scope: ":not=<p>" leaves out the threads whose
  *                         priority is p, and repeats; ":game" is ":not=1", GW2's ABOVE_NORMAL
  *                         workers; ":all", the default, leaves out none.
@@ -130,6 +131,8 @@
 #include "heat_private.h"
 
 unsigned int heat_sem_one_ns;
+unsigned long long heat_sem_one_ticks;
+unsigned long long heat_sem_cooldown_ticks;
 
 unsigned int heat_sem_one_parse( const char *value )
 {
@@ -147,8 +150,11 @@ unsigned int heat_sem_one_parse( const char *value )
 #define HEAT_ALERT_SPIN 4
 #define HEAT_SPIN_MISSES 4
 
-unsigned long long heat_spin_ns[HEAT_SPIN_KINDS];  /* the most a spin takes, 0 for off */
-unsigned int heat_spin_not[HEAT_SPIN_KINDS];       /* priorities left out, HEAT_PRIORITY_BIT */
+unsigned long long heat_spin_ns[HEAT_SPIN_KINDS];          /* the most a spin takes, 0 for off */
+unsigned long long heat_spin_ticks_budget[HEAT_SPIN_KINDS];/* precomputed cntvct_el0 ticks for ISB */
+unsigned long long heat_spin_wlock_ns;                     /* optional secondary lock spin for workers */
+unsigned long long heat_spin_wlock_ticks;                  /* precomputed cntvct_el0 ticks for wlock */
+unsigned int heat_spin_not[HEAT_SPIN_KINDS];               /* priorities left out, HEAT_PRIORITY_BIT */
 unsigned int heat_spin_half;                       /* jdrly/gw2-on-mac#368: game+halfworkers, 1 << kind */
 unsigned int heat_spin_pause = 32;
 __thread LONG heat_priority;
@@ -171,12 +177,37 @@ static BOOL heat_spin_picked( enum heat_spin_kind kind, LONG prio )
 }
 
 /* how long this thread may spin before this sleep (ns), 0 for not at all */
-unsigned long long heat_spin_budget( enum heat_spin_kind kind )
+unsigned long long heat_spin_budget( enum heat_spin_kind kind, unsigned long long *ticks )
 {
     LONG prio = heat_priority;
     BOOL scoped = prio >= -15 && prio <= 15 && (heat_spin_not[kind] & HEAT_PRIORITY_BIT( prio )) &&
                   !heat_spin_picked( kind, prio );
+    unsigned long long ns = 0, t = 0;
     struct heat_row *row;
+
+    if (kind == HEAT_SPIN_KIND_LOCK)
+    {
+        if (!scoped && heat_spin_ns[kind])
+        {
+            ns = heat_spin_ns[kind];
+            t = heat_spin_ticks_budget[kind];
+        }
+        else if (prio == 1 && heat_spin_wlock_ns)
+        {
+            ns = heat_spin_wlock_ns;
+            t = heat_spin_wlock_ticks;
+            scoped = FALSE;
+        }
+        else
+        {
+            scoped = TRUE;
+        }
+    }
+    else if (!scoped)
+    {
+        ns = heat_spin_ns[kind];
+        t = heat_spin_ticks_budget[kind];
+    }
 
     /* jdrly/gw2-on-mac#368: the row's spin, written only when it changes */
     if (kind == HEAT_SPIN_KIND_LOCK && (heat_mode & HEAT_COUNT) && (row = heat_row()) && row->spin != !scoped)
@@ -192,14 +223,19 @@ unsigned long long heat_spin_budget( enum heat_spin_kind kind )
         heat_count( HC_SPIN_OFF );
         return 0;
     }
-    return heat_spin_ns[kind];
+    if (ticks) *ticks = t;
+    return ns;
 }
 
-void heat_spin_done( enum heat_spin_kind kind, BOOL hit, unsigned long long start )
+void heat_spin_done( enum heat_spin_kind kind, BOOL hit, BOOL isb, unsigned long long start )
 {
     static const enum heat_counter hits[HEAT_SPIN_KINDS] = { HC_LSPIN_HIT, HC_ESPIN_HIT, HC_SSPIN_HIT };
 
-    if (heat_mode & HEAT_COUNT) heat_time( hit ? hits[kind] : hits[kind] + 1, HT_SPIN, start );
+    if (heat_mode & HEAT_COUNT)
+    {
+        struct heat_spin_clock clock = { start, 0, isb };
+        heat_add_ns( hit ? hits[kind] : hits[kind] + 1, HT_SPIN, heat_spin_elapsed_ns( &clock ) );
+    }
     if (hit) heat_spin_misses[kind] = 0;
     else if (++heat_spin_misses[kind] >= HEAT_SPIN_MISSES)
     {
@@ -242,10 +278,11 @@ BOOL heat_pulse_spinners_slow( unsigned int obj, unsigned long long before )
 
 BOOL heat_spin_lock_slow( LONG *futex, const ULONGLONG *end )
 {
-    unsigned long long budget = heat_spin_budget( HEAT_SPIN_KIND_LOCK );
+    unsigned long long ticks = 0, budget = heat_spin_budget( HEAT_SPIN_KIND_LOCK, &ticks );
     struct heat_spin_clock clock;
     LONG expected = 0, alerts;
     LARGE_INTEGER now;
+    BOOL clamped = FALSE;
     unsigned int turn;
 
     if (!budget) return FALSE;
@@ -253,17 +290,21 @@ BOOL heat_spin_lock_slow( LONG *futex, const ULONGLONG *end )
     {
         NtQuerySystemTime( &now );
         if ((LONGLONG)(*end - now.QuadPart) <= 0) return FALSE;
-        if (*end - now.QuadPart < budget / 100) budget = (*end - now.QuadPart) * 100;
+        if (*end - now.QuadPart < budget / 100)
+        {
+            budget = (*end - now.QuadPart) * 100;
+            clamped = TRUE;
+        }
     }
     if (!__atomic_compare_exchange_n( futex, &expected, HEAT_ALERT_SPIN, FALSE, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
         return FALSE;  /* an alert came: the sleeper's loop takes it */
-    clock = heat_spin_begin( budget );
+    clock = clamped ? heat_spin_begin( budget ) : heat_spin_begin_ticks( budget, ticks );
     for (turn = 1; __atomic_load_n( futex, __ATOMIC_RELAXED ) == HEAT_ALERT_SPIN; turn++)
     {
         heat_pause( clock.isb );
         if (!(turn & 15) && heat_spin_expired( &clock )) break;
     }
     alerts = __atomic_exchange_n( futex, 0, __ATOMIC_SEQ_CST ) & ~HEAT_ALERT_SPIN;
-    heat_spin_done( HEAT_SPIN_KIND_LOCK, alerts != 0, clock.start );
+    heat_spin_done( HEAT_SPIN_KIND_LOCK, alerts != 0, clock.isb, clock.start );
     return alerts != 0;
 }
