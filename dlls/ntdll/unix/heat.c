@@ -26,9 +26,10 @@
  *                         and NtCreateEvent takes one that has been parked for 2 ms: neither asks
  *                         the server (jdrly/gw2-on-mac#42, heatpool.c). "1,mask" blocks signals
  *                         around the pool's mutex, as 0.1.x did, instead of the per-thread flag.
- *   WINE_HEAT_SPIN=lock=<us>,event=<us>,sem=<us>  spin up to that long (1 to 1000 us, each kind
- *                         optional) before a lock sleep, a sleep on events only, or a single
- *                         wait's sleep on a semaphore (jdrly/gw2-on-mac#45, heatspin.c).
+ *   WINE_HEAT_SPIN=lock=<us>,wlock=<us>,event=<us>,sem=<us>  spin up to that long (1 to 1000 us,
+ *                         each kind optional) before a lock sleep, a worker's (ABOVE_NORMAL) lock
+ *                         sleep when lock leaves it out, a sleep on events only, or a single
+ *                         wait's sleep on a semaphore (jdrly/gw2-on-mac#45, #532).
  *                         A kind may end in a scope: ":not=<p>" leaves out the threads whose
  *                         priority is p, and repeats; ":game" is ":not=1", GW2's ABOVE_NORMAL
  *                         workers; ":all", the default, leaves out none.
@@ -112,15 +113,16 @@
  * Epoch 0 means I fall back to the first row without sites. I pack the epoch above the low 40
  * count bits so a late update from the previous thread can't add to the new thread's count.
  *
- * In heat-requests (#484) I group each interval's producer deltas by row at the dump (game,
- * workers as in heatreq.c, other). I count single and larger semaphore posts, credits,
- * prior count, multiple_waiters (multi) and reference class (ref) at release. I time first
- * and later calls separately in ns, count wake-one/all successes, empty calls and errors,
- * and count would_skip_zero when an ordered read just before the call already sees zero.
- * alert_woke, alert_empty (ENOENT, including pre-park calls) and alert_error cover alerts.
- * release_gap_us and wake_gap_us count gaps since the preceding release or wake on the same
- * thread and slot. I keep 32 slots per kind, dropping history on collision. Only a first wake
- * contributes a gap. The eight bins end at 2, 5, 10, 20, 50, 100, 500 us inclusive and above.
+ * In heat-requests (#484, #532) I group each interval's producer deltas by row at the dump (game,
+ * workers as in heatreq.c, other). With plain WINE_HEAT_COUNT=1 I record a thread's first 64
+ * sites of each kind and then sample heat_site() 1 in 31, and skip per-release/per-wake producer
+ * breakdown, gap recording and SEQ_CST would_skip_zero reads; with WINE_HEAT_COUNT=detail (or
+ * 1,detail) I record every site, single and larger semaphore posts, credits, prior count,
+ * multiple_waiters (multi) and reference class (ref) at release, first and later call times in
+ * ns, wake-one/all successes, empty calls and errors, would_skip_zero when an ordered read just
+ * before the call already sees zero, and release_gap_us/wake_gap_us. alert_woke, alert_empty
+ * (ENOENT, including pre-park calls) and alert_error cover alerts in both modes. The eight gap
+ * bins end at 2, 5, 10, 20, 50, 100, 500 us inclusive and above.
  *
  * Since jdrly/gw2-on-mac#368 a thread's line has "spin 1" or "spin 0" before "start": 1 when the
  * lock spin's scope took the thread at its last lock wait, 0 when it left it out, before its first
@@ -1015,15 +1017,37 @@ static void heat_site_add( struct heat_site *table, ULONG64 key, unsigned int h,
     }
 }
 
+static __thread unsigned int heat_site_seen[2];
+static __thread unsigned int heat_site_skip[2];
+
 /* counts this thread's site of <kind> (HEAT_SITE_LOCK or HEAT_SITE_WAKE); touches no errno */
 static void heat_site( enum heat_site_kind kind )
 {
-    struct thread_data *data = get_thread_data();
+    struct thread_data *data;
     const ULONG_PTR *sp, *top;
     const ULONG64 *frame;
     ULONG_PTR addr = 0, caller = 0;
     ULONG64 key, x, selection;
     unsigned int i, h;
+
+    if (!(heat_mode & HEAT_COUNT_DETAIL))
+    {
+        if (heat_site_seen[kind] < 64)
+        {
+            heat_site_seen[kind]++;
+        }
+        else
+        {
+            unsigned int skip = heat_site_skip[kind];
+            if (skip)
+            {
+                heat_site_skip[kind] = skip - 1;
+                return;
+            }
+            heat_site_skip[kind] = 30;  /* 1 in 31 after first 64: prime stride avoids aliasing */
+        }
+    }
+    data = get_thread_data();
 
     if (!heat_code_nsecs || !data || !data->teb || !(frame = (const ULONG64 *)get_syscall_frame( data ))) return;
     sp = (const ULONG_PTR *)((frame[HEAT_SYSCALL_SP] + 7) & ~7ull);
@@ -1240,8 +1264,9 @@ void heat_sem_release( unsigned int slot, ULONG count, ULONG prior, int multi, u
     struct heat_row *row = heat_row();
 
     if (!row) return;
-    heat_gap_record( row, slot, heat_now(), HP_release_gap, TRUE );
     heat_bump( &row->c[HC_RELEASE], 1 );
+    if (!(heat_mode & HEAT_COUNT_DETAIL)) return;
+    heat_gap_record( row, slot, heat_now(), HP_release_gap, TRUE );
     heat_bump( &row->producer[count == 1 ? HP_n_one : HP_n_many], 1 );
     heat_bump( &row->producer[HP_credits], count );
     heat_bump( &row->producer[prior ? HP_prior_positive : HP_prior_zero], 1 );
@@ -1257,6 +1282,7 @@ void heat_sem_woke( unsigned int slot, BOOL first, BOOL one, int remaining, int 
     if (!row) return;
     if (one || ret == -ENOENT) heat_bump( &row->c[ret == -ENOENT ? HC_WAKE_NONE : HC_WAKE_ONE], 1 );
     heat_bump( &row->t[HT_WAKE], elapsed );
+    if (!(heat_mode & HEAT_COUNT_DETAIL)) return;
     heat_gap_record( row, slot, start, HP_wake_gap, first );
     heat_bump( &row->producer[first ? HP_first : HP_later], 1 );
     heat_bump( &row->producer[first ? HP_first_ns : HP_later_ns], elapsed );
@@ -1361,7 +1387,10 @@ static void heat_dump( const char *game_line, unsigned int epoch )
     }
     len = snprintf( buf, sizeof(buf), "heat pid %d exe %s mode%s%s%s%s%s%s%s%s%s%s seconds %.1f threads %u%s\n%s",
                     getpid(), heat_exe,
-                    heat_mode & HEAT_COUNT_PRIO ? " count,prio" : heat_mode & HEAT_COUNT ? " count" : "",
+                    (heat_mode & (HEAT_COUNT_PRIO | HEAT_COUNT_DETAIL)) == (HEAT_COUNT_PRIO | HEAT_COUNT_DETAIL) ? " count,prio,detail" :
+                    heat_mode & HEAT_COUNT_PRIO ? " count,prio" :
+                    heat_mode & HEAT_COUNT_DETAIL ? " count,detail" :
+                    heat_mode & HEAT_COUNT ? " count" : "",
                     heat_mode & HEAT_WAKE_ONE ? " one" : "", heat_mode & HEAT_WAKE_SKIP ? " skip" : "",
                     heat_mode & HEAT_EVPOOL_MASK ? " evpool,mask" : heat_mode & HEAT_EVPOOL ? " evpool" : "",
                     heat_mode & HEAT_PROF ? " prof" : "",
@@ -1519,6 +1548,14 @@ static unsigned int heat_spin_parse( const char *spec )
     {
         if (!(p = strchr( item, '=' ))) continue;
         *p++ = 0;
+        if (!strcmp( item, "wlock" ))
+        {
+            us = strtol( p, &end, 10 );
+            if (end == p || *end || us < 1 || us > 1000) continue;
+            heat_spin_wlock_ns = (unsigned long long)us * 1000;
+            mode |= HEAT_SPIN_LOCK;
+            continue;
+        }
         for (kind = 0; kind < HEAT_SPIN_KINDS; kind++) if (!strcmp( item, heat_spin_names[kind] )) break;
         if (kind == HEAT_SPIN_KINDS) continue;
         us = strtol( p, &end, 10 );
@@ -1557,20 +1594,25 @@ static void heat_spin_describe( unsigned int mode )
 
     for (kind = 0; kind < HEAT_SPIN_KINDS && len < sizeof(heat_spin_line); kind++)
     {
-        if (!(mode & (HEAT_SPIN_LOCK << kind)))
+        if (!(mode & (HEAT_SPIN_LOCK << kind)) || !heat_spin_ns[kind])
         {
             len += snprintf( heat_spin_line + len, sizeof(heat_spin_line) - len, " %s=off", heat_spin_names[kind] );
-            continue;
         }
-        len += snprintf( heat_spin_line + len, sizeof(heat_spin_line) - len, " %s=%lluus",
-                         heat_spin_names[kind], heat_spin_ns[kind] / 1000 );
-        if (!heat_spin_not[kind] && len < sizeof(heat_spin_line))
-            len += snprintf( heat_spin_line + len, sizeof(heat_spin_line) - len, ":all" );
-        for (prio = -15; prio <= 15 && len < sizeof(heat_spin_line); prio++)
-            if (heat_spin_not[kind] & HEAT_PRIORITY_BIT( prio ))
-                len += snprintf( heat_spin_line + len, sizeof(heat_spin_line) - len, ":not=%d", prio );
-        if ((heat_spin_half & (1u << kind)) && len < sizeof(heat_spin_line))  /* jdrly/gw2-on-mac#368 */
-            len += snprintf( heat_spin_line + len, sizeof(heat_spin_line) - len, "+halfworkers" );
+        else
+        {
+            len += snprintf( heat_spin_line + len, sizeof(heat_spin_line) - len, " %s=%lluus",
+                             heat_spin_names[kind], heat_spin_ns[kind] / 1000 );
+            if (!heat_spin_not[kind] && len < sizeof(heat_spin_line))
+                len += snprintf( heat_spin_line + len, sizeof(heat_spin_line) - len, ":all" );
+            for (prio = -15; prio <= 15 && len < sizeof(heat_spin_line); prio++)
+                if (heat_spin_not[kind] & HEAT_PRIORITY_BIT( prio ))
+                    len += snprintf( heat_spin_line + len, sizeof(heat_spin_line) - len, ":not=%d", prio );
+            if ((heat_spin_half & (1u << kind)) && len < sizeof(heat_spin_line))  /* jdrly/gw2-on-mac#368 */
+                len += snprintf( heat_spin_line + len, sizeof(heat_spin_line) - len, "+halfworkers" );
+        }
+        if (kind == HEAT_SPIN_KIND_LOCK && heat_spin_wlock_ns && len < sizeof(heat_spin_line))
+            len += snprintf( heat_spin_line + len, sizeof(heat_spin_line) - len, " wlock=%lluus",
+                             heat_spin_wlock_ns / 1000 );
     }
     if (len < sizeof(heat_spin_line))
         snprintf( heat_spin_line + len, sizeof(heat_spin_line) - len, " pause %u\n", heat_spin_pause );
@@ -1612,6 +1654,29 @@ static void *heat_map( size_t size )
     return ptr == MAP_FAILED ? NULL : ptr;
 }
 
+static unsigned int heat_count_parse( const char *value )
+{
+    unsigned int mode = 0;
+    const char *p;
+
+    if (!value || !*value) return 0;
+    for (p = value; *p;)
+    {
+        size_t n = strcspn( p, "," );
+        if (n == 1 && *p == '1') mode |= HEAT_COUNT;
+        else if (n == 6 && !strncmp( p, "detail", 6 )) mode |= HEAT_COUNT | HEAT_COUNT_DETAIL;
+        else if (n == 4 && !strncmp( p, "prio", 4 )) mode |= HEAT_COUNT_PRIO;
+        else return 0;
+        p += n;
+        if (*p == ',')
+        {
+            p++;
+            if (!*p) return 0;
+        }
+    }
+    return (mode & HEAT_COUNT) ? mode : 0;
+}
+
 void heat_init(void)
 {
     const char *count = getenv( "WINE_HEAT_COUNT" ), *wake = getenv( "WINE_HEAT_WAKE" );
@@ -1621,8 +1686,7 @@ void heat_init(void)
     sigset_t all, old;
     pthread_t thread;
 
-    if (count && !strcmp( count, "1" )) mode |= HEAT_COUNT;
-    else if (count && !strcmp( count, "1,prio" )) mode |= HEAT_COUNT | HEAT_COUNT_PRIO;
+    mode |= heat_count_parse( count );
     for (p = wake; p && *p; p += strcspn( p, "," ), p += (*p == ','))
     {
         size_t n = strcspn( p, "," );
@@ -1663,7 +1727,7 @@ void heat_init(void)
     if ((mode & HEAT_WAKE_SKIP) && !(heat_waiters = heat_map( HEAT_SLOTS * sizeof(int) )))
         mode &= ~HEAT_WAKE_SKIP;
     if ((mode & HEAT_COUNT) && !(heat_rows = heat_map( HEAT_ROWS * sizeof(*heat_rows) )))
-        mode &= ~(HEAT_COUNT | HEAT_COUNT_PRIO);
+        mode &= ~(HEAT_COUNT | HEAT_COUNT_PRIO | HEAT_COUNT_DETAIL);
     if ((mode & HEAT_EVPOOL) && !(heat_pools = heat_map( 2 * sizeof(*heat_pools) )))
         mode &= ~(HEAT_EVPOOL | HEAT_EVPOOL_MASK);
     if (mode & (HEAT_EVPOOL | HEAT_SEM_ONE_SPIN)) mach_timebase_info( &heat_timebase );  /* heat_now() */
@@ -1672,7 +1736,7 @@ void heat_init(void)
         mode &= ~HEAT_SPIN_EVENT;
     /* jdrly/gw2-on-mac#60: the rows' requests, then the dumper's copy of them */
     if ((mode & HEAT_COUNT) && !(heat_reqs = heat_map( 2 * HEAT_ROWS * sizeof(*heat_reqs) )))
-        mode &= ~(HEAT_COUNT | HEAT_COUNT_PRIO);
+        mode &= ~(HEAT_COUNT | HEAT_COUNT_PRIO | HEAT_COUNT_DETAIL);
     if (mode & HEAT_COUNT)
     {
         heat_reqs_prev = heat_reqs + HEAT_ROWS;
@@ -1699,7 +1763,26 @@ void heat_init(void)
     }
 #ifdef __aarch64__
     if ((mode & (HEAT_SPIN_ANY | HEAT_SEM_ONE_SPIN)) &&
-        (p = getenv( "WINE_HEAT_SPIN_ISB" )) && !strcmp( p, "1" )) mode |= HEAT_SPIN_ISB;
+        (p = getenv( "WINE_HEAT_SPIN_ISB" )) && !strcmp( p, "1" ))
+    {
+        unsigned int numer, denom;
+        heat_timebase_ratio( &numer, &denom );
+        if (numer && denom)
+        {
+            unsigned int kind;
+            for (kind = 0; kind < HEAT_SPIN_KINDS; kind++)
+                if (heat_spin_ns[kind])
+                    heat_spin_ticks_budget[kind] = heat_spin_ticks( heat_spin_ns[kind], numer, denom );
+            if (heat_spin_wlock_ns)
+                heat_spin_wlock_ticks = heat_spin_ticks( heat_spin_wlock_ns, numer, denom );
+            if (heat_sem_one_ns)
+            {
+                heat_sem_one_ticks = heat_spin_ticks( heat_sem_one_ns, numer, denom );
+                heat_sem_cooldown_ticks = heat_spin_ticks( HEAT_SEM_COOLDOWN_NS, numer, denom );
+            }
+            mode |= HEAT_SPIN_ISB;
+        }
+    }
 #endif
     /* jdrly/gw2-on-mac#43: the sampler's thread; its handler comes once FEX is loaded and checked */
     if ((mode & HEAT_PROF) && !heat_prof_init( dir && *dir ? dir : "/tmp" )) mode &= ~HEAT_PROF;

@@ -41,18 +41,23 @@ enum heat_mode_bit
     HEAT_BIT_ALERT_PARK,
     HEAT_BIT_SEM_ONE_SPIN,
     HEAT_BIT_SPIN_ISB,
+    HEAT_BIT_COUNT_DETAIL,
     HEAT_BITS
 };
 C_ASSERT( HEAT_BITS <= 32 );  /* heat_mode is an unsigned int */
 
 #define HEAT_SEM_ONE_SPIN (1u << HEAT_BIT_SEM_ONE_SPIN)
+#define HEAT_SEM_COOLDOWN_NS 150000u  /* 150 us bucket cooldown after 4 consecutive misses */
 extern unsigned int heat_sem_one_ns;
+extern unsigned long long heat_sem_one_ticks;
+extern unsigned long long heat_sem_cooldown_ticks;
 extern unsigned int heat_sem_one_parse( const char *value );
 
 #define HEAT_ALERT_PARK  (1u << HEAT_BIT_ALERT_PARK)
 extern void heat_alert_reset( DWORD tid );
 
-#define HEAT_COUNT       (1u << HEAT_BIT_COUNT)
+#define HEAT_COUNT        (1u << HEAT_BIT_COUNT)
+#define HEAT_COUNT_DETAIL (1u << HEAT_BIT_COUNT_DETAIL)
 #define HEAT_WAKE_ONE    (1u << HEAT_BIT_WAKE_ONE)
 #define HEAT_WAKE_SKIP   (1u << HEAT_BIT_WAKE_SKIP)
 
@@ -155,6 +160,7 @@ extern void heat_init(void);
 extern void heat_add( enum heat_counter c );
 extern unsigned long long heat_now(void);
 extern void heat_time( enum heat_counter c, enum heat_timer t, unsigned long long start );
+extern void heat_add_ns( enum heat_counter c, enum heat_timer t, unsigned long long ns );
 extern void heat_yield_done( unsigned long long start );
 /* jdrly/gw2-on-mac#99 */
 extern void heat_lock_slept( unsigned long long start );
@@ -289,8 +295,8 @@ C_ASSERT( HEAT_BIT_SPIN_EVENT == HEAT_BIT_SPIN_LOCK + HEAT_SPIN_KIND_EVENT );
 C_ASSERT( HEAT_BIT_SPIN_SEM == HEAT_BIT_SPIN_LOCK + HEAT_SPIN_KIND_SEM );
 
 extern __thread LONG heat_priority;
-extern unsigned long long heat_spin_budget( enum heat_spin_kind kind );
-extern void heat_spin_done( enum heat_spin_kind kind, BOOL hit, unsigned long long start );
+extern unsigned long long heat_spin_budget( enum heat_spin_kind kind, unsigned long long *ticks );
+extern void heat_spin_done( enum heat_spin_kind kind, BOOL hit, BOOL isb, unsigned long long start );
 extern BOOL heat_spin_lock_slow( LONG *futex, const ULONGLONG *end );
 extern BOOL heat_spin_register( const int *objs, int count, BOOL begin );
 extern unsigned long long heat_pulse_begin_slow( unsigned int obj );

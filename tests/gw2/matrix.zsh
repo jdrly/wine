@@ -115,11 +115,11 @@ collect() {
   rm -rf "$work"/prefix-*(N)
 }
 
-# mode <mode>: one run of wakes.exe with counting and WINE_HEAT_WAKE=<mode>, with test 13's minute
-# of producing on one semaphore (docs/gw2/adr/0009)
+# mode <mode> [<count>]: one run of wakes.exe with counting and WINE_HEAT_WAKE=<mode>, with test 13's
+# minute of producing on one semaphore (docs/gw2/adr/0009)
 mode() {
-  local m=$1
-  env WINE_HEAT_EXE=wakes.exe WINE_HEAT_COUNT=1 WINE_HEAT_DUMP_MS=500 WINE_HEAT_WAKE=$m WINE_HEAT_LOG=$work/log-$m \
+  local m=$1 c=${2:-1}
+  env WINE_HEAT_EXE=wakes.exe WINE_HEAT_COUNT=$c WINE_HEAT_DUMP_MS=500 WINE_HEAT_WAKE=$m WINE_HEAT_LOG=$work/log-$m \
     GW2_TEST_PRODUCER_SECONDS=60 GW2_TEST_SECONDS=300 \
     "$run" "$mine" "$work/prefix-$m" "$exes/wakes.exe"
 }
@@ -159,7 +159,7 @@ fi
 if want 1; then
 for m in off one skip one,skip; do
   mkdir -p "$work/log-$m"
-  side "wake=$m" mode $m
+  side "wake=$m" mode $m $([[ $m == one ]] && print detail || print 1)
 done
 collect
 awk '
@@ -168,11 +168,21 @@ awk '
   END {
     if (!total["n_many"] || !total["would_skip_zero"] || !total["later"] ||
         !gaps["release_gap_us"] || !gaps["wake_gap_us"]) {
-      print "FAIL  missing multi-credit, consumed credit, later wake or same-slot gaps (#484)"
+      print "FAIL  missing multi-credit, consumed credit, later wake or same-slot gaps under COUNT=detail (#484, #532)"
       exit 1
     }
   }
 ' "$work/log-one"/heat-requests-*.log
+awk '
+  /^producer / { for (i = 3; i < NF; i += 2) total[$i] += $(i+1) }
+  /^release_gap_us |^wake_gap_us / { for (i = 3; i <= NF; i++) gaps[$1] += $i }
+  END {
+    if (total["would_skip_zero"] || gaps["release_gap_us"] || gaps["wake_gap_us"]) {
+      print "FAIL  lean WINE_HEAT_COUNT=1 must skip gap recording and would_skip_zero (#532)"
+      exit 1
+    }
+  }
+' "$work/log-one,skip"/heat-requests-*.log
 fi
 
 if want 1b; then
@@ -327,7 +337,7 @@ spin() {
     isb=
     if [[ $n != 1 ]]; then isb=$(( n - 2 )); fi
     park=
-    if [[ $n == 2 && $name == (off|app) ]]; then park=1; fi
+    if [[ $n == 2 && $name == (off|app|wlock) ]]; then park=1; fi
     env -u WINE_HEAT_SPIN_ISB -u WINE_HEAT_ALERT_PARK -u WINE_HEAT_WAKE -u WINE_HEAT_SPIN ${park:+WINE_HEAT_ALERT_PARK=1} WINE_HEAT_EXE=spin.exe WINE_HEAT_COUNT=1 WINE_HEAT_DUMP_MS=500 \
       ${isb:+WINE_HEAT_SPIN_ISB=$isb} WINE_HEAT_LOG=$work/log-spin-$name-$n ${v:+WINE_HEAT_SPIN=$v} ${w:+WINE_HEAT_WAKE=$w} GW2_TEST_SECONDS=300 \
       "$run" "$mine" "$work/prefix-spin-$name" "$exes/spin.exe"
@@ -359,13 +369,16 @@ awk '
     for (i = ($1 == "total" ? 2 : 3); i < NF; i += 2) row[$i] = $(i+1)
     if ($1 == "thread" && row["release"] >= 20000) {
       print FILENAME, (++bursts[runs] == 1 ? 1 : 4), "workers wake_one", row["wake_one"], \
-            "no sleeper", row["wake_skipped"], "confirmed skips", row["sem1_skip_wake"]
+            "no sleeper", row["wake_skipped"], "direct skips", row["sem1_skip_wake"]
       wakes[runs] += row["wake_one"]
     }
     if ($1 == "total" && row["release"] < 20000 && row["sem1_claim"]) exit 1
     if ($1 == "total" && row["release"] >= 20000) {
-      print FILENAME, "claims", row["sem1_claim"], "hits", row["sem1_hit"], "misses", row["sem1_miss"]
+      print FILENAME, "claims", row["sem1_claim"], "hits", row["sem1_hit"], "misses", row["sem1_miss"], \
+            "skips", row["sem1_skip_wake"], "spurious", row["spurious"]
       hits[++runs] = row["sem1_hit"]
+      skips[runs] = row["sem1_skip_wake"]
+      spurious[runs] = row["spurious"]
       if (isb != (runs == 3)) exit 1
       if (isb && (!row["sem1_miss"] || row["sem1_ms"] <= 0)) exit 1
       claims[runs] = row["sem1_claim"]
@@ -374,8 +387,10 @@ awk '
   }
   END {
     if (runs != 3 || bursts[1] != 2 || bursts[2] != 2 || bursts[3] != 2 ||
-        claims[1] || !hits[2] || !hits[3] || wakes[2] >= wakes[1] || wakes[3] >= wakes[1]) {
-      print "FAIL  I expected fewer burst wakes and successful handoffs with one claimant (#519)"
+        claims[1] || !hits[2] || !hits[3] || skips[2] != hits[2] || skips[3] != hits[3] ||
+        wakes[2] >= wakes[1] || wakes[3] >= wakes[1] ||
+        spurious[2] > spurious[1] + 5000 || spurious[3] > spurious[1] + 5000) {
+      print "FAIL  I expected fewer burst wakes, 100% direct handoff skips and no spurious-wake regression (#519, #532)"
       exit 1
     }
   }
@@ -385,6 +400,8 @@ clang -O2 -Wall -Werror -o "$work/alert" "${0:A:h}/native/alert.c"
 side spin-off spin off ""
 collect
 side spin-app spin app "lock=20:game,event=30:game"
+collect
+side spin-wlock spin wlock "lock=20:game,wlock=5,event=30:game"  # jdrly/gw2-on-mac#532
 collect
 side spin-sem spin sem "sem=5" one,skip
 collect
