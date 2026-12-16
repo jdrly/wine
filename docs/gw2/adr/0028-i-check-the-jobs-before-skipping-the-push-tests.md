@@ -1,0 +1,31 @@
+# I check the jobs before skipping the push tests
+
+Decided 2026-12-16. Status: accepted. Replaces #323's rule for pushes in ADR 0013.
+
+I kept repeating the engine tests after a green pull request because a Markdown-only
+run can pass without building anything, and I want to try changes to CI on a push.
+When GitHub couldn't find an `xcode-27` runner for a matrix lane, that second run
+held up `arm64-builds` without running a single step.
+
+On a push I now check the merged pull request while I build. I keep ADR 0013's two
+checks. The head must have the pushed tree and be strictly ahead of the pushed
+commit's first parent. I also read the jobs of a successful `gw2.yml` pull request
+run on that head. In that one run I need the build, Lint, the window lane and every
+other engine lane it lists to have passed. I need both matrix lanes unless every
+changed path is under `dlls/winemac.drv/`, `dlls/mmdevapi/` or `docs/`, or ends in
+`.md`. I count a rename under both names.
+
+I run the push tests for a Markdown-only change, any workflow, a Python or zsh
+script under `.github/gw2/`, or `.github/actionlint.yaml`. I can still skip them
+when I update the switch and upstream tables alongside the code. A failed lookup,
+an incomplete list or 300 or more changed files costs me the full push tests.
+
+With a match I skip all three lanes. I still compile from an empty cache and run
+the comparisons on the push. Publish waits for that build and Lint either way.
+A Markdown-only pull request still skips the build, tests and Publish.
+
+## Evidence
+
+- jdrly/gw2-on-mac#241, #323 and #531, ADRs 0013 and 0017.
+- jdrly/wine pull request #78, run 49594420498. I checked the lookup against its
+  squash commit `d038076424b` and the jobs of that run.

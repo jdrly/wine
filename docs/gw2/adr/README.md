@@ -24,7 +24,7 @@ decision takes the next free number.
 | [0010](0010-msync-sleep-timing-stays-at-the-call-sites.md) | 2026-11-16 | Moving the timing into `ulock_wait` would change the wake order under `skip`, so it stays. |
 | [0011](0011-the-move-to-wine-11.22-waits-for-a-mach9-release.md) | 2026-11-13, planned 2026-11-16 | I take athei's rebase as the base. The trial runs on his first Mach9 release on 11.22, the move on his second. |
 | [0012](0012-a-pull-request-runs-only-the-tests-its-change-can-reach.md) | 2026-11-16 | Tests are selected by the files a change can reach. No early stop at the first red block. Narrowed by 0015 and 0016. |
-| [0013](0013-a-push-repeats-the-tests-only-when-no-green-pull-request-ran-them.md) | 2026-11-12, guarded 2026-11-16 | A push skipped the matrix only when a green pull request ran on the same tree. Superseded by #323: every push runs every test. |
+| [0013](0013-a-push-repeats-the-tests-only-when-no-green-pull-request-ran-them.md) | 2026-11-12, guarded 2026-11-16 | A push skipped the matrix only when a green pull request ran on the same tree. I removed the skip in #323 and restored it with more checks in 0028. |
 | [0014](0014-the-project-rules-that-bind-this-fork.md) | recorded 2026-11-17 | The project-wide rules in a sentence each, pointing to the workspace ADRs. |
 | [0015](0015-a-pull-request-that-changes-only-docs-skips-the-tests.md) | 2026-11-17 | A pull request that changes only docs runs the smoke test. Since #323 it builds nothing, and any change under `tests/gw2` or `.github` sets `TESTS` again. |
 | [0016](0016-the-tests-run-as-three-lanes.md) | 2026-11-17 | The tests run as three lanes side by side, and block 7 goes with the window steps. Block 7 is gone since 0024. |
@@ -39,3 +39,4 @@ decision takes the next free number.
 | [0025](0025-mmdevapi-dll-is-a-third-file-and-a-pe-one.md) | 2026-11-27 | My `mmdevapi.dll`, an ARM64X PE file, is a third file: session notifications register instead of failing, for Blish HUD. Checked by `pe.zsh`, published as `mmdevapi-arm64-<commit>`. |
 | [0026](0026-native-fullscreen-is-a-registry-option-ported-from-swtor.md) | 2026-11-30 | SWTOR on Mac's native fullscreen comes over with its registry option `NativeFullscreen`, the one switch of mine that isn't a variable. Windowed Fullscreen qualifies, and Fullscreen when no real mode is set. |
 | [0027](0027-hide-avx-at-prefix-boot.md) | 2026-12-14 | I read `WINE_HEAT_NO_AVX` at prefix boot so I can hide AVX on the shared page and keep its clocks live. |
+| [0028](0028-i-check-the-jobs-before-skipping-the-push-tests.md) | 2026-12-16 | I skip the engine lanes on a push only after checking the paths, the tree, its ancestry and the jobs of one green pull request run. |

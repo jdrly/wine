@@ -58,6 +58,11 @@
 #   <file> <gate>" says which gate held, and its toolchain line names the runner. Its line
 #   "switches: …" names every WINE_HEAT_* (ntdll.so) or WINE_MACDRV_* (winemac.so) variable the
 #   file reads, from the sources, and the step fails unless those are exactly that kind of string in each file (.github/gw2/switches.zsh).
+# tested: on a push I check the merged pull request's tree, ancestry and individual jobs
+#   (.github/gw2/tested.py, jdrly/gw2-on-mac#531, docs/gw2/adr/0028). I need a successful build,
+#   Lint and window lane, both matrix lanes when the paths require them, and no skipped or failed
+#   lane. A change to a workflow, a CI script or actionlint's config always runs the push tests.
+#   A missing answer costs another test run. The build starts without waiting for this check.
 # tests: tests/gw2/*.c built for Win64 x86_64 with llvm-mingw. On a pull request, window.exe under
 #   the engine with my winemac.so says whether the Mac driver starts on the runner;
 #   tests/gw2/native/frames.c and mouse_scale.c, built natively, test the driver's frame decision
@@ -82,9 +87,8 @@
 #   an audio session notification as NAudio does for Blish HUD: under the engine with my
 #   mmdevapi.dll it has to pass, under the engine's own fail on E_NOTIMPL (jdrly/gw2-on-mac#387);
 #   it runs in the window lane when the change can reach mmdevapi.dll (dlls/mmdevapi, include,
-#   tools) or the tests. A push to gw2-on-mac runs every test
-#   (jdrly/gw2-on-mac#323; up to then a push whose tree a green pull request run had tested ran
-#   only smoke.exe, jdrly/gw2-on-mac#241). A pull request runs only the
+#   tools) or the tests. A push to gw2-on-mac skips all lanes when tested says green=1.
+#   Otherwise I keep the full push selection of jdrly/gw2-on-mac#323. A pull request runs only the
 #   tests of the files it can have changed: the build job's selection.env says which of ntdll.so
 #   and winemac.so the fork report or the changed paths reach, and whether the changed paths reach
 #   mmdevapi.dll, and any change under
@@ -109,11 +113,13 @@
 #   smoke first boots one prefix for each engine tree it uses, and run.zsh starts every later
 #   prefix as an APFS clone of its tree's (jdrly/gw2-on-mac#239).
 # lint: actionlint (.github/actionlint.yaml names the xcode-27 label), the Python scripts compile,
-#   compare.py's self-test on the engine's files (every address-bearing instruction changed in turn),
+#   tested.py's offline checks, compare.py's self-test on the engine's files (every address-bearing
+#   instruction changed in turn),
 #   .github/gw2/SWITCHES.md names exactly the switches the sources read, and heatreq.h's request
 #   list is enum request's (.github/gw2/heatreq.py).
-# publish: after the others are green, packs ntdll-arm64-<commit>.tar.xz,
-#   macdrv-arm64-<commit>.tar.xz and mmdevapi-arm64-<commit>.tar.xz and prints their sha256. For a
+# publish: I need a green build and Lint, and either green tests or the skip that tested approved.
+#   I pack ntdll-arm64-<commit>.tar.xz, macdrv-arm64-<commit>.tar.xz and
+#   mmdevapi-arm64-<commit>.tar.xz and print their sha256. For a
 #   push to gw2-on-mac it adds the three to
 #   the pre-release arm64-builds, the one release this workflow makes, never marked latest, keeps
 #   the 30 newest of each kind. The pre-release this workflow filled before jdrly/gw2-on-mac#121 keeps the
@@ -198,6 +204,39 @@ jobs:
           fi
           echo "docs=$docs" >>"$GITHUB_OUTPUT"
           echo "Markdown only: $docs, $why" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  tested:
+    name: Tested tree
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      green: ${{ steps.check.outputs.green || '0' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: scripts
+        if: github.event_name == 'push'
+        continue-on-error: true
+        timeout-minutes: 1
+        with:
+          ref: ${{ env.COMMIT }}
+          sparse-checkout: .github/gw2
+          persist-credentials: false
+      - name: Whether a pull request tested this tree
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CHECKOUT: ${{ steps.scripts.outcome }}
+        run: |
+          result=green=0
+          if [[ $CHECKOUT == success ]]; then
+            result=$(timeout 180 python3 -I .github/gw2/tested.py 2>>"$GITHUB_STEP_SUMMARY") || result=green=0
+          fi
+          echo "$result" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
 
   build:
     name: Build ntdll.so, winemac.so and mmdevapi.dll
@@ -782,9 +821,8 @@ jobs:
           path: ${{ runner.temp }}/ccache
 
       # What the tests job owes, as this job's outputs. run_<file>: the file, the tests or the CI
-      # changed (jdrly/gw2-on-mac#217, #387); a push sets all three. Up to jdrly/gw2-on-mac#323 a push
-      # whose tree a green pull request run had tested ran only the smoke test (#214, #241); now
-      # every push runs every test. lanes: the tests job's lanes that have a step to run, as a
+      # changed (jdrly/gw2-on-mac#217, #387); a push sets all three even when tested lets me
+      # skip the tests job (#531). lanes: the tests job's lanes that have a step to run, as a
       # JSON list for its matrix (jdrly/gw2-on-mac#229): window for the steps with a window or a
       # program of their own, matrix-a and matrix-b for the matrix's blocks,
       # and smoke alone when nothing else is owed. heat: HEAT, which "Run them" reads for blocks
@@ -962,7 +1000,8 @@ jobs:
 
   tests:
     name: Tests on the engine (${{ matrix.lane }})
-    needs: build
+    needs: [tested, build]
+    if: needs.tested.outputs.green != '1'
     runs-on: *runner
     # One job per lane the build job names, side by side: each lane came to about 7.5 minutes in
     # the runs the lanes were cut from (jdrly/gw2-on-mac#229, docs/gw2/adr/0016). A red lane
@@ -1442,7 +1481,9 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -color .github/workflows/gw2.yml
       - name: Python
-        run: python3 -I -m py_compile .github/gw2/compare.py .github/gw2/heatreq.py
+        run: |
+          python3 -I -m py_compile .github/gw2/compare.py .github/gw2/heatreq.py .github/gw2/tested.py
+          python3 -I .github/gw2/tested.py --self-test
       # .github/gw2/SWITCHES.md names every switch the sources read, and no other. The sources are
       # the Stage step's, so the index covers what VERSION's "switches:" line can name.
       - name: The switch index
@@ -1478,7 +1519,11 @@ jobs:
 
   publish:
     name: Publish
-    needs: [build, tests, lint]
+    needs: [tested, build, tests, lint]
+    if: >-
+      ${{ !cancelled() && needs.build.result == 'success' && needs.lint.result == 'success' &&
+      (needs.tests.result == 'success' ||
+      (needs.tests.result == 'skipped' && needs.tested.outputs.green == '1')) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
