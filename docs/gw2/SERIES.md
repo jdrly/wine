@@ -59,8 +59,25 @@
   Mach timebase. Even at 1,000,000 ns, multiplying by a 32-bit denominator and
   adding the numerator fits in 52 bits. I add the ticks to a raw counter sample
   and check the unsigned difference against half the counter range so the deadline
-  can wrap. I keep the nanosecond start for the counters and semaphore cooldown.
-  With the switch unset or zero I keep `yield` and check `heat_now()` as before.
+  can wrap. With the switch unset or zero I keep `yield` and check `heat_now()` as before.
+- In `spins` and `counters` (#532) I align `struct heat_sem_bucket` to 128 bytes and
+  replace post-hoc `heat_sem_consumed()` with wait-free direct atomic handoff
+  (`IDLE -> WATCHING -> HANDED`) for `count == 1`, preserving exact max-count overflow
+  and `prev_count` semantics. A hit skips touching `sem->count` and skips `__ulock_wake`
+  completely with zero spinner-caused spurious wakes; `count > 1` takes the normal
+  release path while the watcher never steals from `sem->count`. Timeout cancellation
+  uses a single `CAS(WATCHING -> IDLE)` and consumes `HANDED` if a producer won the
+  race. I drop the 3x hit-rest and per-thread 250/100 us gates in favor of 0 rest on
+  hits and a 150 us per-bucket cooldown after 4 consecutive misses, checked with
+  relaxed loads before claiming. I precompute tick budgets in `heat_init()` so
+  `HEAT_SPIN_ISB` reads `cntvct_el0` once on spin entry with zero 64-bit divisions and
+  no `heat_now()` calls, converting elapsed ticks to ns only when counting. I collapse
+  `heatalert.h` to a single `CAS(0 -> PARKING)` fast path, add `wlock=<us>` in
+  `WINE_HEAT_SPIN` for `ABOVE_NORMAL` worker lock spins when `lock` leaves them out,
+  and keep `WINE_HEAT_COUNT=1` lean by recording a thread's first 64 sites of each
+  kind then sampling `heat_site()` 1 in 31, and gating per-release/per-wake producer
+  breakdowns, `heat_gap_record()` and `SEQ_CST` `would_skip_zero` behind
+  `WINE_HEAT_COUNT=detail`.
 
 ## Historical topic decisions on Mach9 0.4.0
 
