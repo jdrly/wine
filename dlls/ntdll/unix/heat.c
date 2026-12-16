@@ -258,7 +258,7 @@ static void heat_game_prio_read( DWORD *tid, int *imp, int *err )
 
     do
     {
-        while ((s1 = __atomic_load_n( &heat_game_prio_seq, __ATOMIC_ACQUIRE )) & 1) heat_pause();
+        while ((s1 = __atomic_load_n( &heat_game_prio_seq, __ATOMIC_ACQUIRE )) & 1) heat_pause( FALSE );
         *tid = __atomic_load_n( &heat_game_prio_snap_tid, __ATOMIC_RELAXED );
         *imp = __atomic_load_n( &heat_game_prio_snap_imp, __ATOMIC_RELAXED );
         *err = __atomic_load_n( &heat_game_prio_snap_err, __ATOMIC_RELAXED );
@@ -1359,7 +1359,7 @@ static void heat_dump( const char *game_line, unsigned int epoch )
         for (j = 0; j < HC_NB; j++) total_c[j] += __atomic_load_n( &heat_rows[i].c[j], __ATOMIC_RELAXED );
         for (j = 0; j < HT_NB; j++) total_t[j] += __atomic_load_n( &heat_rows[i].t[j], __ATOMIC_RELAXED );
     }
-    len = snprintf( buf, sizeof(buf), "heat pid %d exe %s mode%s%s%s%s%s%s%s%s%s seconds %.1f threads %u%s\n%s",
+    len = snprintf( buf, sizeof(buf), "heat pid %d exe %s mode%s%s%s%s%s%s%s%s%s%s seconds %.1f threads %u%s\n%s",
                     getpid(), heat_exe,
                     heat_mode & HEAT_COUNT_PRIO ? " count,prio" : heat_mode & HEAT_COUNT ? " count" : "",
                     heat_mode & HEAT_WAKE_ONE ? " one" : "", heat_mode & HEAT_WAKE_SKIP ? " skip" : "",
@@ -1369,6 +1369,7 @@ static void heat_dump( const char *game_line, unsigned int epoch )
                     heat_mode & HEAT_APFLG ? " apflg" : "",
                     heat_mode & HEAT_ALERT_PARK ? " alert_park" : "",
                     heat_mode & HEAT_SEM_ONE_SPIN ? " sem_one_spin" : "",
+                    heat_mode & HEAT_SPIN_ISB ? " spin_isb" : "",
                     (heat_now() - heat_started) / 1e9, n, game_prio, heat_spin_line );
     /* jdrly/gw2-on-mac#43: FEX's counters of the game thread, when FEX keeps them */
     if (heat_mode & HEAT_PROF) len += heat_prof_fex_stats( buf + len, sizeof(buf) - len );
@@ -1696,6 +1697,10 @@ void heat_init(void)
         mach_timebase_info( &heat_timebase );
         heat_spin_describe( mode );
     }
+#ifdef __aarch64__
+    if ((mode & (HEAT_SPIN_ANY | HEAT_SEM_ONE_SPIN)) &&
+        (p = getenv( "WINE_HEAT_SPIN_ISB" )) && !strcmp( p, "1" )) mode |= HEAT_SPIN_ISB;
+#endif
     /* jdrly/gw2-on-mac#43: the sampler's thread; its handler comes once FEX is loaded and checked */
     if ((mode & HEAT_PROF) && !heat_prof_init( dir && *dir ? dir : "/tmp" )) mode &= ~HEAT_PROF;
     /* jdrly/gw2-on-mac#453, #468, #483: watcher thread that finds the active game thread

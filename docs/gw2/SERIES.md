@@ -54,6 +54,14 @@
   In matrix block 4 I check cancellation and duty, report wakes separately for one
   and four workers and require fewer wakes across the two bursts together.
 
+- In `spins` (#527) I use `WINE_HEAT_SPIN_ISB=1` on arm64 to pause with `isb` and
+  check `cntvct_el0` every 16 turns. I round the budget up to ticks with the cached
+  Mach timebase. Even at 1,000,000 ns, multiplying by a 32-bit denominator and
+  adding the numerator fits in 52 bits. I add the ticks to a raw counter sample
+  and check the unsigned difference against half the counter range so the deadline
+  can wrap. I keep the nanosecond start for the counters and semaphore cooldown.
+  With the switch unset or zero I keep `yield` and check `heat_now()` as before.
+
 ## Historical topic decisions on Mach9 0.4.0
 
 I wrote the tables below against `c8d41f337ee` (#55) on 2026-11-26 and added later
@@ -447,6 +455,7 @@ dlls/ntdll/unix/heatpool.c event-pool
 dlls/ntdll/unix/heatspin.c spins
 dlls/ntdll/unix/heatalert.h spins
 dlls/ntdll/unix/heatsem.h spins
+dlls/ntdll/unix/heatspin.h spins
 dlls/ntdll/unix/heatprof.[ch] sampler
 dlls/ntdll/unix/heatfex.h sampler
 dlls/ntdll/unix/heatreq.[ch] counters

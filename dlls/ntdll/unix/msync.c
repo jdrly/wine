@@ -1100,7 +1100,8 @@ static int heat_spin_objs( const int *objs, void **objs_shm, unsigned int *pulse
                            void *alert_obj_shm, const struct deadline *end )
 {
     enum heat_spin_kind kind = HEAT_SPIN_KIND_EVENT;
-    unsigned long long budget, start;
+    unsigned long long budget;
+    struct heat_spin_clock clock;
     unsigned int turn;
     uint64_t word;
     int i, ret = -1;
@@ -1120,7 +1121,7 @@ static int heat_spin_objs( const int *objs, void **objs_shm, unsigned int *pulse
     }
     if (kind == HEAT_SPIN_KIND_EVENT && !heat_spin_register( objs, count, TRUE )) return -1;
 
-    start = heat_now();
+    clock = heat_spin_begin( budget );  /* jdrly/gw2-on-mac#527 */
     for (turn = 1; ret == -1; turn++)
     {
         if (kind == HEAT_SPIN_KIND_SEM)
@@ -1140,11 +1141,11 @@ static int heat_spin_objs( const int *objs, void **objs_shm, unsigned int *pulse
             }
         }
         if (ret != -1) break;
-        heat_pause();
-        if (!(turn & 15) && heat_now() - start >= budget) break;
+        heat_pause( clock.isb );
+        if (!(turn & 15) && heat_spin_expired( &clock )) break;
     }
     if (kind == HEAT_SPIN_KIND_EVENT) heat_spin_register( objs, count, FALSE );
-    heat_spin_done( kind, ret != -1, start );
+    heat_spin_done( kind, ret != -1, clock.start );
     return ret;
 }
 
