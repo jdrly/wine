@@ -158,6 +158,7 @@ static void work_until( volatile LONG *count, LONG want )
 enum { LOCK, EVENT, SEM, KINDS };
 static const char * const kind_names[KINDS] = { "lock", "event", "sem" };
 static struct { BOOL on; long us; unsigned int not; BOOL half; } spin[KINDS];
+static long wlock_us;
 static BOOL counting;
 
 static BOOL env_is( const char *name, const char *value )
@@ -183,6 +184,13 @@ static void read_spin(void)
     {
         if (!(p = strchr( item, '=' ))) continue;
         *p++ = 0;
+        if (!strcmp( item, "wlock" ))
+        {
+            us = strtol( p, &end, 10 );
+            if (end == p || *end || us < 1 || us > 1000) continue;
+            wlock_us = us;
+            continue;
+        }
         for (k = 0; k < KINDS; k++) if (!strcmp( item, kind_names[k] )) break;
         if (k == KINDS) continue;
         us = strtol( p, &end, 10 );
@@ -211,11 +219,23 @@ static void read_spin(void)
     for (k = 0; k < KINDS; k++)
         printf( "gw2 test spin: %s %s%s\n", kind_names[k], spin[k].on ? "on" : "off",
                 spin[k].on && spin[k].half ? ", game+halfworkers" : "" );
+    if (wlock_us) printf( "gw2 test spin: wlock %ld us\n", wlock_us );
 }
 
 static BOOL spins( int kind, int priority )
 {
+    if (kind == LOCK && priority == THREAD_PRIORITY_ABOVE_NORMAL && wlock_us)
+        return TRUE;
     return spin[kind].on && !(spin[kind].not & (1u << (priority + 15)));
+}
+
+static long lock_budget_us( int priority )
+{
+    if (spin[LOCK].on && !(spin[LOCK].not & (1u << (priority + 15))))
+        return spin[LOCK].us;
+    if (priority == THREAD_PRIORITY_ABOVE_NORMAL && wlock_us)
+        return wlock_us;
+    return 0;
 }
 
 /* heat.c's log: one row per thread, read once after the cases */
@@ -599,17 +619,23 @@ static struct alerted high = { THREAD_PRIORITY_HIGHEST }, above = { THREAD_PRIOR
 static DWORD WINAPI alerter( void *arg )
 {
     struct alerted *w[2] = { &high, &above };
-    LONGLONG span = us_ticks( 2 * (spin[LOCK].on ? spin[LOCK].us : 20) );
+    LONGLONG span[2];
     LONG i;
     int j;
 
+    for (j = 0; j < 2; j++)
+    {
+        long us = lock_budget_us( w[j]->priority );
+        if (!us) us = spin[LOCK].on ? spin[LOCK].us : 20;
+        span[j] = us_ticks( 2 * us );
+    }
     for (i = 1; i <= ALERT_ROUNDS; i++)
     {
         for (j = 0; j < 2; j++)
         {
             ReleaseSemaphore( w[j]->go, 1, NULL );
             await( &w[j]->armed, i, 2000, "a waiter didn't get to its wait", i );
-            busy( span * (i % 64) / 64 );
+            busy( span[j] * (i % 64) / 64 );
             pNtAlertThreadByThreadId( ULongToHandle( w[j]->tid ) );
             if (j == 1 && w[0]->failed) FAIL( "round %ld: the HIGHEST thread's wait returned %#lx", i, w[0]->failed );
             if (w[j]->failed) FAIL( "round %ld: a wait returned %#lx, a lost alert", i, w[j]->failed );
@@ -846,32 +872,43 @@ static void check_halves(void)
     printf( "gw2 test spin: %lld of %d halves threads spin\n", ones, HALVES );
 }
 
-static void check_budget( DWORD tid, int kind )
+static void check_budget( DWORD tid, int kind, long expected_us )
 {
     double us = 1000 * atof( counter_value( tid, "spin_ms" ) );
     long long misses = counter( tid, miss_names[kind] ), budget = 0;
     int k;
 
     for (k = 0; k < KINDS; k++)
-        budget += spin[k].us * (counter( tid, hit_names[k] ) + counter( tid, miss_names[k] ));
-    if (!misses || us + 1 < misses * (spin[kind].us - 0.1) || us > 2 * budget + 50000)
-        FAIL( "%s took %.1f us for %lld misses, total budget %lld us", kind_names[kind], us, misses, budget );
+    {
+        long k_us = (k == kind) ? expected_us : spin[k].us;
+        budget += k_us * (counter( tid, hit_names[k] ) + counter( tid, miss_names[k] ));
+    }
+    if (!misses || us + 1 < misses * (expected_us - 0.1) || us > 2 * budget + 50000)
+        FAIL( "%s took %.1f us for %lld misses (budget %ld us), total budget %lld us",
+              kind_names[kind], us, misses, expected_us, budget );
 }
 
 static void check_counters(void)
 {
-    BOOL above_spins;
+    BOOL above_spins, lock_any = spin[LOCK].on || wlock_us > 0;
     long long n;
     int k, i;
 
     read_log();
     if (!!strstr( log_text, " spin_isb " ) !=
-        (env_is( "WINE_HEAT_SPIN_ISB", "1" ) && (spin[LOCK].on || spin[EVENT].on || spin[SEM].on)))
+        (env_is( "WINE_HEAT_SPIN_ISB", "1" ) && (lock_any || spin[EVENT].on || spin[SEM].on)))
         FAIL( "unexpected spin_isb mode" );
+    if (wlock_us)
+    {
+        char want[32];
+        snprintf( want, sizeof(want), " wlock=%ldus", wlock_us );
+        if (!strstr( log_text, want )) FAIL( "missing %s in spin line", want );
+    }
     if (env_is( "WINE_HEAT_SPIN_ISB", "1" ))
     {
-        if (spins( LOCK, THREAD_PRIORITY_HIGHEST )) check_budget( high.tid, LOCK );
-        if (spins( EVENT, 0 )) check_budget( pulse_tid, EVENT );
+        if (spins( LOCK, THREAD_PRIORITY_HIGHEST )) check_budget( high.tid, LOCK, lock_budget_us( THREAD_PRIORITY_HIGHEST ) );
+        if (wlock_us) check_budget( above.tid, LOCK, lock_budget_us( THREAD_PRIORITY_ABOVE_NORMAL ) );
+        if (spins( EVENT, 0 )) check_budget( pulse_tid, EVENT, spin[EVENT].us );
     }
     if (early_tid)
     {
@@ -885,7 +922,7 @@ static void check_counters(void)
             FAIL( "unexpected wake count for %d early alerts", EARLY_ALERTS );
     }
     for (k = 0; k < KINDS; k++)
-        if (!spin[k].on && (n = total( hit_names[k] ) + total( miss_names[k] )))
+        if (!(k == LOCK ? lock_any : spin[k].on) && (n = total( hit_names[k] ) + total( miss_names[k] )))
             FAIL( "%s is off, and %lld of its spins were counted", kind_names[k], n );
 
     show( "the HIGHEST alerts thread", high.tid, LOCK );

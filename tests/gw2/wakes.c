@@ -565,8 +565,9 @@ static void test_no_waiter(void)
     shared_tid = GetThreadId( releaser );
     join( releaser, 60000 );
 
-    /* counting: WINE_HEAT_COUNT=1, and WINE_HEAT_EXE names this program */
-    if (!env_is( "WINE_HEAT_COUNT", "1" ) || !env_is( "WINE_HEAT_EXE", "wakes.exe" )) return;
+    /* counting: WINE_HEAT_COUNT=1 or detail, and WINE_HEAT_EXE names this program */
+    if ((!env_is( "WINE_HEAT_COUNT", "1" ) && !env_is( "WINE_HEAT_COUNT", "detail" ) &&
+         !env_is( "WINE_HEAT_COUNT", "1,detail" )) || !env_is( "WINE_HEAT_EXE", "wakes.exe" )) return;
     if (!GetEnvironmentVariableA( "WINE_HEAT_LOG", dir, sizeof(dir) )) FAIL( "WINE_HEAT_LOG isn't set" );
     skip = env_has( "WINE_HEAT_WAKE", "skip" );
     Sleep( dump_wait() );  /* until the counters are written again */
@@ -616,13 +617,24 @@ static DWORD WINAPI concurrent_producer( void *arg )
     return 0;
 }
 
+static DWORD WINAPI multi_producer( void *arg )
+{
+    int i;
+    for (i = 0; i < 5000; i++)
+    {
+        release( jobs_sem, 2 );
+        if (!(i % 16)) Sleep( 0 );
+    }
+    return 0;
+}
+
 static void test_sem_one(void)
 {
-    HANDLE workers[4], first, second;
+    HANDLE workers[4], first, second, multi;
     unsigned int i;
 
     start( "single claimant" );
-    jobs_sem = private_semaphore( JOBS + WORKERS );
+    jobs_sem = private_semaphore( 3 * JOBS + WORKERS );
     for (i = 0; i < ARRAYSIZE(workers); i++)
     {
         workers[i] = thread( job_worker, NULL );
@@ -634,13 +646,15 @@ static void test_sem_one(void)
     }
     first = thread( concurrent_producer, NULL );
     second = thread( concurrent_producer, NULL );
+    multi = thread( multi_producer, NULL );
     join( first, 10000 );
     join( second, 10000 );
-    await( &jobs_taken, 3 * JOBS, 10000 );
+    join( multi, 10000 );
+    await( &jobs_taken, 3 * JOBS + 10000, 10000 );
     InterlockedExchange( &jobs_done, 1 );
     release( jobs_sem, ARRAYSIZE(workers) );
     for (i = 0; i < ARRAYSIZE(workers); i++) join( workers[i], 10000 );
-    if (jobs_taken != 3 * JOBS || WaitForSingleObject( jobs_sem, 0 ) != WAIT_TIMEOUT)
+    if (jobs_taken != 3 * JOBS + 10000 || WaitForSingleObject( jobs_sem, 0 ) != WAIT_TIMEOUT)
         FAIL( "%ld jobs taken or credits left over", jobs_taken );
     CloseHandle( jobs_sem );
     Sleep( dump_wait() );
