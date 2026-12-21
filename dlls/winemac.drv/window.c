@@ -1932,6 +1932,8 @@ static void macdrv_client_surface_update(struct client_surface *client)
 
     TRACE("%s\n", debugstr_client_surface(client));
 
+    if (surface->remote) macdrv_set_offscreen_swapchain_bounds(surface->metal_swapchain, cgrect_from_rect(client->monitor_rect));
+
     /* The client views of a toplevel's child windows share a superview, so
      * order them as their windows are ordered. Raising the view on every
      * update instead swaps the views of child windows that present in turn. */
@@ -2048,35 +2050,57 @@ struct client_surface *macdrv_CreateClientSurface(HWND hwnd, int pixel_format, B
     return surface ? &surface->client : NULL;
 }
 
+/* Whether hwnd and its toplevel are windows of this process, so that a view
+ * of this process can show in the toplevel's Cocoa window at the window's
+ * client area (macdrv_client_surface_update). The window data lock must not
+ * be held. */
+static bool can_show_client_view(HWND hwnd)
+{
+    struct macdrv_win_data *data;
+
+    if (!(data = get_win_data(hwnd))) return false;
+    release_win_data(data);
+    if (!(data = get_win_data(NtUserGetAncestor(hwnd, GA_ROOT)))) return false;
+    release_win_data(data);
+    return true;
+}
+
+/* Create a layer that the process of the toplevel of hwnd hosts at the
+ * window's client area (macdrv_create_remote_layer), for a window that
+ * can_show_client_view rules out. */
+static WineMetalSwapChain_id create_remote_swapchain(HWND hwnd, bool follow_window)
+{
+    CGRect bounds;
+
+    if (!macdrv_get_remote_layer_bounds(hwnd, &bounds)) return NULL;
+    return macdrv_create_offscreen_swapchain(hwnd, bounds, follow_window);
+}
+
+/* The size of the layer of create_remote_swapchain: the client rect of hwnd. */
+bool macdrv_get_remote_layer_bounds(void *hwnd, CGRect *bounds)
+{
+    RECT rect;
+
+    if (!NtUserGetClientRect(hwnd, &rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI))) return false;
+    *bounds = cgrect_from_rect(rect);
+    return true;
+}
+
 bool macdrv_client_surface_acquire_metal_swapchain(struct macdrv_client_surface *surface)
 {
     HWND hwnd = surface->client.hwnd;
-    struct macdrv_win_data *data;
 
     if (surface->metal_swapchain) return true;
 
-    if ((data = get_win_data(hwnd)))
-    {
-        release_win_data(data);
+    if (can_show_client_view(hwnd))
         surface->metal_swapchain = macdrv_create_view_swapchain(surface->cocoa_view);
-    }
     else
     {
-        HWND toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
-        DWORD pid, toplevel_pid;
-        RECT rect;
-
-        /* The window's process hosts the layer in its toplevel's Cocoa window,
-         * see WM_MACDRV_CREATE_REMOTE_LAYER, so only when it owns that toplevel. */
-        if (toplevel != hwnd && (!NtUserGetWindowThread(hwnd, &pid) ||
-                                 !NtUserGetWindowThread(toplevel, &toplevel_pid) || pid != toplevel_pid))
-        {
-            FIXME("Metal swapchains for a child window of another process than its toplevel are not implemented\n");
-            return false;
-        }
-
-        if (!NtUserGetClientRect(hwnd, &rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI))) return false;
-        surface->metal_swapchain = macdrv_create_offscreen_swapchain(hwnd, cgrect_from_rect(rect));
+        /* MoltenVK and KosmicKrisp take drawables on threads of their own,
+         * which must not call win32u, so macdrv_client_surface_update sizes
+         * the layer instead of nextDrawable */
+        surface->metal_swapchain = create_remote_swapchain(hwnd, false);
+        surface->remote = surface->metal_swapchain != NULL;
     }
 
     return surface->metal_swapchain != NULL;
@@ -2166,6 +2190,260 @@ static void place_remote_layers(HWND hwnd)
     release_win_data(data);
 }
 
+/* A layer that a process renders into a child window of another process
+ * than this one, in a toplevel of this process, which has no window data for
+ * the child (WM_MACDRV_CREATE_REMOTE_LAYER with the child in wparam), as
+ * WebView2's GPU process renders into a window of msedgewebview2 under the
+ * host program's toplevel. */
+struct foreign_layer
+{
+    HWND             toplevel;
+    HWND             hwnd;
+    unsigned int     context_id;
+    unsigned int     serial;        /* of the newest placement that started, see place_foreign_layers */
+    WineContentView *view;
+};
+
+/* guarded by the window data lock */
+static struct foreign_layer *foreign_layers;
+static unsigned int foreign_layer_count, foreign_layer_serial;
+
+struct foreign_layer_placement
+{
+    HWND         hwnd;
+    unsigned int context_id;
+    unsigned int serial;
+};
+
+/* Stop hosting the foreign layers of the toplevel that match hwnd, unless
+ * NULL, and context_id, unless 0, and dispose of their views. */
+static void remove_foreign_layers(HWND toplevel, HWND hwnd, unsigned int context_id)
+{
+    WineContentView **views = NULL;
+    unsigned int i, count = 0;
+
+    pthread_mutex_lock(&win_data_mutex);
+    if (foreign_layer_count && (views = malloc(foreign_layer_count * sizeof(*views))))
+    {
+        for (i = 0; i < foreign_layer_count;)
+        {
+            struct foreign_layer *layer = &foreign_layers[i];
+
+            if (layer->toplevel != toplevel || (hwnd && layer->hwnd != hwnd) ||
+                (context_id && layer->context_id != context_id))
+            {
+                i++;
+                continue;
+            }
+            views[count++] = layer->view;
+            memmove(layer, layer + 1, (foreign_layer_count - i - 1) * sizeof(*layer));
+            foreign_layer_count--;
+        }
+        if (!foreign_layer_count)
+        {
+            free(foreign_layers);
+            foreign_layers = NULL;
+        }
+    }
+    pthread_mutex_unlock(&win_data_mutex);
+
+    for (i = 0; i < count; i++) macdrv_dispose_view(views[i]);
+    free(views);
+}
+
+/* Whether a placement of place_foreign_layers is the newest of the layer. The
+ * caller holds the window data lock. */
+static bool is_newest_placement(const struct foreign_layer *layer, const struct foreign_layer_placement *placements,
+                                unsigned int count)
+{
+    unsigned int i;
+
+    for (i = 0; i < count; i++)
+        if (placements[i].hwnd == layer->hwnd && placements[i].context_id == layer->context_id)
+            return placements[i].serial == layer->serial;
+    return false;
+}
+
+/***********************************************************************
+ *              place_foreign_window_layers
+ *
+ * Put the views of the foreign layers of hwnd where place_remote_layers
+ * puts those of a child window of this process, from the window's rects as
+ * win32u has them. Hide them while the window or an ancestor below the
+ * toplevel is hidden, or while the window is not in the toplevel. The
+ * window data lock must not be held.
+ */
+static void place_foreign_window_layers(HWND toplevel, HWND hwnd, const struct foreign_layer_placement *placements,
+                                        unsigned int placement_count)
+{
+    const struct macdrv_win_data *toplevel_data, *above_data;
+    WineContentView *above_view = NULL, *superview = NULL;
+    WineWindow *window = NULL;
+    unsigned int i, count;
+    HWND chain[32], above_hwnd = NULL;
+    RECT rect = {0};
+    UINT dpi;
+    bool hidden;
+
+    count = get_window_ancestors(hwnd, chain, ARRAY_SIZE(chain));
+    hidden = count < 2 || chain[count - 1] != toplevel || !is_chain_visible(chain, count - 1);
+    if (!hidden)
+    {
+        dpi = NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI);
+        if (NtUserGetClientRect(hwnd, &rect, dpi))
+        {
+            NtUserMapWindowPoints(hwnd, toplevel, (POINT *)&rect, 2, dpi);
+            above_view = find_client_view_above(hwnd, toplevel, &above_hwnd);
+        }
+        else hidden = true;
+    }
+
+    pthread_mutex_lock(&win_data_mutex);
+    if (!hidden && win_datas && (toplevel_data = CFDictionaryGetValue(win_datas, toplevel)) &&
+        toplevel_data->cocoa_window)
+    {
+        window = toplevel_data->cocoa_window;
+        superview = toplevel_data->client_view;
+        /* from the toplevel's client area to its content view, as client view frames are */
+        OffsetRect(&rect, toplevel_data->rects.client.left - toplevel_data->rects.visible.left,
+                   toplevel_data->rects.client.top - toplevel_data->rects.visible.top);
+    }
+    if (!window) hidden = true;
+
+    /* the window data lock keeps the view found above alive while it is passed on */
+    if (above_view && (!(above_data = CFDictionaryGetValue(win_datas, above_hwnd)) ||
+                       get_lowest_client_view(above_data) != above_view))
+        above_view = NULL;
+
+    TRACE("%p: foreign layers in %p/%p at %s below %p%s\n", hwnd, window, superview,
+          window ? wine_dbgstr_rect(&rect) : "(none)", above_view, hidden ? ", hidden" : "");
+    for (i = foreign_layer_count; i--;)
+    {
+        struct foreign_layer *layer = &foreign_layers[i];
+
+        if (layer->toplevel != toplevel || layer->hwnd != hwnd) continue;
+        if (!is_newest_placement(layer, placements, placement_count)) continue;
+        if (window)
+        {
+            macdrv_set_view_superview(layer->view, superview, window, above_view, NULL);
+            macdrv_set_view_frame(layer->view, cgrect_from_rect(rect));
+        }
+        macdrv_set_view_hidden(layer->view, hidden);
+        above_view = layer->view;
+    }
+    pthread_mutex_unlock(&win_data_mutex);
+}
+
+/* Place the foreign layers of the toplevel. Placements can finish out of
+ * order: only the one that started last places a layer. The window data
+ * lock must not be held. */
+static void place_foreign_layers(HWND toplevel)
+{
+    struct foreign_layer_placement *placements = NULL;
+    unsigned int i, j, count = 0;
+
+    pthread_mutex_lock(&win_data_mutex);
+    if (foreign_layer_count && (placements = malloc(foreign_layer_count * sizeof(*placements))))
+    {
+        for (i = 0; i < foreign_layer_count; i++)
+        {
+            if (foreign_layers[i].toplevel != toplevel) continue;
+            foreign_layers[i].serial = ++foreign_layer_serial;
+            placements[count].hwnd = foreign_layers[i].hwnd;
+            placements[count].context_id = foreign_layers[i].context_id;
+            placements[count].serial = foreign_layers[i].serial;
+            count++;
+        }
+    }
+    pthread_mutex_unlock(&win_data_mutex);
+
+    for (i = 0; i < count; i++)
+    {
+        /* the layers of a window are placed together */
+        for (j = 0; j < i; j++) if (placements[j].hwnd == placements[i].hwnd) break;
+        if (j < i) continue;
+        /* a window that went with its process, or that left the toplevel */
+        if (!NtUserGetWindowThread(placements[i].hwnd, NULL) ||
+            NtUserGetAncestor(placements[i].hwnd, GA_ROOT) != toplevel)
+            remove_foreign_layers(toplevel, placements[i].hwnd, 0);
+        else place_foreign_window_layers(toplevel, placements[i].hwnd, placements, count);
+    }
+    free(placements);
+}
+
+/* Place the foreign layers of the toplevel of hwnd, after hwnd moved, changed
+ * its size, was shown or hidden, or after the client view of the toplevel
+ * changed. The window data lock must not be held. */
+static void update_foreign_layers(HWND hwnd)
+{
+    unsigned int count;
+
+    pthread_mutex_lock(&win_data_mutex);
+    count = foreign_layer_count;
+    pthread_mutex_unlock(&win_data_mutex);
+
+    if (count) place_foreign_layers(NtUserGetAncestor(hwnd, GA_ROOT));
+}
+
+/* Host the layer that another process renders into hwnd, a child window of
+ * yet another process, in the toplevel, on the thread of the toplevel. */
+static void add_foreign_layer(HWND toplevel, HWND hwnd, unsigned int context_id)
+{
+    struct foreign_layer *layers;
+    WineContentView *view;
+
+    /* macdrv_create_view and macdrv_view_create_ca_layer_host wait for the
+     * main thread, so not while the window data is held */
+    if (!(view = macdrv_create_view(CGRectZero))) return;
+    macdrv_view_create_ca_layer_host(view, context_id);
+
+    pthread_mutex_lock(&win_data_mutex);
+    if (!(layers = realloc(foreign_layers, (foreign_layer_count + 1) * sizeof(*layers))))
+    {
+        pthread_mutex_unlock(&win_data_mutex);
+        macdrv_dispose_view(view);
+        return;
+    }
+    foreign_layers = layers;
+    layers[foreign_layer_count].toplevel = toplevel;
+    layers[foreign_layer_count].hwnd = hwnd;
+    layers[foreign_layer_count].context_id = context_id;
+    layers[foreign_layer_count].serial = 0;
+    layers[foreign_layer_count].view = view;
+    foreign_layer_count++;
+    pthread_mutex_unlock(&win_data_mutex);
+
+    place_foreign_layers(toplevel);
+}
+
+/* A process of a toplevel that hosts the layers other processes render
+ * into a child window of this process (add_foreign_layer) learns nothing of
+ * the moves of that window or of its ancestors in this process, so tell it.
+ * The window data lock must not be held. */
+static void notify_foreign_toplevel(HWND hwnd)
+{
+    struct macdrv_win_data *data, *toplevel_data;
+    HWND toplevel, old_toplevel = NULL;
+
+    if ((toplevel = NtUserGetAncestor(hwnd, GA_ROOT)) == hwnd) toplevel = NULL;
+    if (toplevel && (toplevel_data = get_win_data(toplevel)))
+    {
+        release_win_data(toplevel_data);
+        toplevel = NULL;
+    }
+    /* macdrv_DestroyWindow tells the toplevel when the window goes, which
+     * it no longer can look up then */
+    if ((data = get_win_data(hwnd)))
+    {
+        old_toplevel = data->foreign_toplevel;
+        data->foreign_toplevel = toplevel;
+        release_win_data(data);
+    }
+    if (old_toplevel && old_toplevel != toplevel)
+        NtUserPostMessage(old_toplevel, WM_MACDRV_UPDATE_REMOTE_LAYERS, 0, 0);
+    if (toplevel) NtUserPostMessage(toplevel, WM_MACDRV_UPDATE_REMOTE_LAYERS, 0, 0);
+}
+
 struct remote_layer_windows
 {
     unsigned int count;
@@ -2180,9 +2458,9 @@ static void collect_remote_layer_window(const void *key, const void *value, void
     if (data->remote_layer_count) list->hwnds[list->count++] = data->hwnd;
 }
 
-/* Place the remote layers of hwnd and of its descendants, after hwnd moved,
- * changed its size or was shown or hidden. The window data lock must not be
- * held. */
+/* Place the remote layers of hwnd and of its descendants, and the foreign
+ * layers of its toplevel, after hwnd moved, changed its size or was shown or
+ * hidden. The window data lock must not be held. */
 static void update_remote_layers(HWND hwnd)
 {
     struct remote_layer_windows list = {0};
@@ -2202,6 +2480,8 @@ static void update_remote_layers(HWND hwnd)
         if (!count || j < count) place_remote_layers(list.hwnds[i]);
     }
     free(list.hwnds);
+
+    update_foreign_layers(hwnd);
 }
 
 /* Host the layer that another process renders into the child window hwnd,
@@ -2341,6 +2621,7 @@ void macdrv_DestroyWindow(HWND hwnd)
     CFMutableArrayRef d3dmetal_client_surfaces;
     struct remote_layer *remote_layers;
     unsigned int i, remote_layer_count;
+    HWND foreign_toplevel;
     bool child;
 
     TRACE("%p\n", hwnd);
@@ -2361,6 +2642,7 @@ void macdrv_DestroyWindow(HWND hwnd)
     remote_layers = data->remote_layers;
     remote_layer_count = data->remote_layer_count;
     if (remote_layer_count) remote_layer_window_count--;
+    foreign_toplevel = data->foreign_toplevel;
 
     CFDictionaryRemoveValue(win_datas, hwnd);
     release_win_data(data);
@@ -2369,6 +2651,11 @@ void macdrv_DestroyWindow(HWND hwnd)
 
     for (i = 0; i < remote_layer_count; i++) macdrv_dispose_view(remote_layers[i].view);
     free(remote_layers);
+    if (!child) remove_foreign_layers(hwnd, NULL, 0);
+    /* the toplevel's process drops the layers it hosts for this window, also
+     * when the window goes with its thread and the renderer does not release
+     * them */
+    if (foreign_toplevel) NtUserPostMessage(foreign_toplevel, WM_MACDRV_RELEASE_REMOTE_LAYER, (WPARAM)hwnd, 0);
 
     /* Releasing a client surface takes win32u's surface lock, and the other
      * holders of that lock (detach_client_surfaces, update_client_surfaces)
@@ -2526,6 +2813,7 @@ void macdrv_SetWindowStyle(HWND hwnd, INT offset, STYLESTRUCT *style)
     {
         update_d3dmetal_client_views(hwnd);
         update_remote_layers(hwnd);
+        notify_foreign_toplevel(hwnd);
     }
 }
 
@@ -2673,7 +2961,12 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         perform_inactive_window_command(hwnd, wp, lp);
         return 0;
     case WM_MACDRV_CREATE_REMOTE_LAYER:
-        if ((data = get_win_data(hwnd)))
+        if (wp)
+        {
+            TRACE("WM_MACDRV_CREATE_REMOTE_LAYER context_id %u, child %p\n", (unsigned int)lp, (HWND)wp);
+            add_foreign_layer(hwnd, (HWND)wp, (unsigned int)lp);
+        }
+        else if ((data = get_win_data(hwnd)))
         {
             bool child = !data->cocoa_window;
 
@@ -2684,7 +2977,12 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_MACDRV_RELEASE_REMOTE_LAYER:
-        if ((data = get_win_data(hwnd)))
+        if (wp)
+        {
+            TRACE("WM_MACDRV_RELEASE_REMOTE_LAYER context_id %u, child %p\n", (unsigned int)lp, (HWND)wp);
+            remove_foreign_layers(hwnd, (HWND)wp, (unsigned int)lp);
+        }
+        else if ((data = get_win_data(hwnd)))
         {
             TRACE("WM_MACDRV_RELEASE_REMOTE_LAYER context_id %u\n", (unsigned int)lp);
             if (data->cocoa_window) macdrv_window_release_ca_layer_host_view(data->cocoa_window, (unsigned int)lp);
@@ -2696,6 +2994,9 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MACDRV_REATTACH_CLIENT_VIEWS:
         reattach_d3dmetal_client_views(hwnd, false);
         return 0;
+    case WM_MACDRV_UPDATE_REMOTE_LAYERS:
+        place_foreign_layers(hwnd);
+        return 0;
     }
 
     FIXME("unrecognized window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (unsigned long)wp, lp);
@@ -2703,15 +3004,34 @@ LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 
-void macdrv_create_remote_layer(void* hwnd_ptr, unsigned int context_id)
+/***********************************************************************
+ *              macdrv_create_remote_layer
+ *
+ * Have a process with a Cocoa window to show it in host the layer rendered
+ * into hwnd: the window's own for a toplevel or for a child in a toplevel of
+ * the same process, otherwise the toplevel's, which gets the child in
+ * wparam. Returns the window the request went to, which
+ * macdrv_release_remote_layer takes.
+ */
+void* macdrv_create_remote_layer(void* hwnd_ptr, unsigned int context_id)
 {
-    NtUserPostMessage((HWND)hwnd_ptr, WM_MACDRV_CREATE_REMOTE_LAYER, 0, context_id);
+    HWND hwnd = hwnd_ptr, toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
+    DWORD pid, toplevel_pid;
+
+    if (toplevel && toplevel != hwnd && NtUserGetWindowThread(hwnd, &pid) &&
+        NtUserGetWindowThread(toplevel, &toplevel_pid) && pid != toplevel_pid)
+    {
+        NtUserPostMessage(toplevel, WM_MACDRV_CREATE_REMOTE_LAYER, (WPARAM)hwnd, context_id);
+        return toplevel;
+    }
+    NtUserPostMessage(hwnd, WM_MACDRV_CREATE_REMOTE_LAYER, 0, context_id);
+    return hwnd;
 }
 
 
-void macdrv_release_remote_layer(void* hwnd_ptr, unsigned int context_id)
+void macdrv_release_remote_layer(void* host, void* hwnd, unsigned int context_id)
 {
-    NtUserPostMessage((HWND)hwnd_ptr, WM_MACDRV_RELEASE_REMOTE_LAYER, 0, context_id);
+    NtUserPostMessage((HWND)host, WM_MACDRV_RELEASE_REMOTE_LAYER, host == hwnd ? 0 : (WPARAM)hwnd, context_id);
 }
 
 
@@ -2925,6 +3245,7 @@ done:
     if (rescaled) update_child_rects(hwnd, dpi);
     if (swp_flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)) update_d3dmetal_client_views(hwnd);
     update_remote_layers(hwnd);
+    notify_foreign_toplevel(hwnd);
 
     /* the window may have been shown, hidden, moved or reordered above a
      * client view, or the client view may have moved */
@@ -3630,6 +3951,34 @@ void macdrv_client_surface_presented(const macdrv_event *event)
 
     /* a view that starts to show frames goes into the client overlay */
     if (update) update_client_overlay(hwnd, false);
+}
+
+/***********************************************************************
+ *              macdrv_create_remote_metal_layer
+ *
+ * For DXMT: a CAMetalLayer whose picture shows at the client area of hwnd,
+ * hosted by the process of the window's toplevel as for OpenGL and Vulkan
+ * (macdrv_create_remote_layer), for a window that can_show_client_view
+ * rules out, as a window of another process or a child in a toplevel of
+ * another process is. NULL for any other window, which the views of
+ * macdrv_functions serve, and on failure. The layer lives as long as
+ * *swapchain, which macdrv_release_remote_metal_layer releases.
+ */
+__attribute__((visibility("default"))) CAMetalLayer *macdrv_create_remote_metal_layer(HWND hwnd, WineMetalSwapChain_id *swapchain)
+{
+    TRACE("%p\n", hwnd);
+
+    *swapchain = NULL;
+    if (can_show_client_view(hwnd)) return NULL;
+    if (!(*swapchain = create_remote_swapchain(hwnd, true))) return NULL;
+    return macdrv_swapchain_get_layer(*swapchain);
+}
+
+__attribute__((visibility("default"))) void macdrv_release_remote_metal_layer(WineMetalSwapChain_id swapchain)
+{
+    TRACE("%p\n", swapchain);
+
+    macdrv_destroy_swapchain(swapchain);
 }
 
 struct macdrv_functions_table

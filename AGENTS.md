@@ -5,9 +5,9 @@ This fork belongs to GW2 on Mac, my app for Guild Wars 2 on Apple Silicon. Its b
 `ntdll.so`, `winemac.so` and the PE file `mmdevapi.dll` (`docs/gw2/adr/0025`). My app drops the
 first two into Mach9's engine in place of its own, and doesn't install the third yet. Up to
 2026-11-27 there was a `win32u.so` as well (`docs/gw2/adr/0024`). The branch starts at athei/wine
-`af7a71d3524` (wine-12.0-rc1-76), the commit Mach9 0.7.0's engine was built from, which
-`.github/workflows/gw2.yml` names as `BASE_COMMIT`. My earlier bases were `501796b0ed1`
-(Mach9 0.4.0) and `53def89293a` (Mach9 0.3.1).
+`ba2c1c0c41e` (wine-12.0-rc2-99), the commit Mach9 0.8.1's engine was built from, which
+`.github/workflows/gw2.yml` names as `BASE_COMMIT`. My earlier bases were `af7a71d3524`
+(Mach9 0.7.0), `501796b0ed1` (Mach9 0.4.0) and `53def89293a` (Mach9 0.3.1).
 
 - Nothing goes to athei's repositories or to WineHQ: no pull request, issue, comment or mail from
   this fork's work. The changes here are AI-written. A finding upstream should hear about goes to

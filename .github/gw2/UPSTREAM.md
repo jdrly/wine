@@ -8,7 +8,7 @@ My own files (`dlls/ntdll/unix/heat*`, `dlls/winemac.drv/gcmouse_scale.h`, `surf
 `nativefs*.h`, `dlls/mmdevapi/sessionnotify.h`) aren't listed. Issue numbers are in jdrly/gw2-on-mac. To list the hunks:
 
 ```zsh
-git diff af7a71d3524 HEAD -U0 -- dlls server include | grep -E '^(diff --git|@@)'
+git diff ba2c1c0c41e HEAD -U0 -- dlls server include | grep -E '^(diff --git|@@)'
 ```
 
 ## Hooks
@@ -72,7 +72,7 @@ without its `WINE_HEAT_` or `WINE_MACDRV_` prefix.
 ## Fixes without a switch
 
 Changes to athei's or Wine's behaviour that are always on. I checked the "Upstream has it" column
-against athei/wine `af7a71d3524`, the commit of Mach9 0.7.0, on 2026-12-14.
+against athei/wine `ba2c1c0c41e`, the commit of Mach9 0.8.1, on 2026-12-21.
 I dropped the AutoFill, Rosetta, yield, sleep, cursor warp, display mode and window restore
 backports. I use the engine's builtin unixlib lifetime handling (`a5c9836`) and keep my signal
 mask only for by-name loads and unloads. The initializer runs with the caller's mask.

@@ -54,6 +54,9 @@ typedef struct _CertificateChainEngine
     DWORD      dwUrlRetrievalTimeout;
     DWORD      MaximumCachedCertificates;
     DWORD      CycleDetectionModulus;
+    /* Whether hRoot is the system's Root store, which takes the roots of
+     * the shipped root list that a chain needs (CRYPT_AddAuthRoot). */
+    BOOL       system_root;
 } CertificateChainEngine;
 
 static inline void CRYPT_AddStoresToCollection(HCERTSTORE collection,
@@ -121,6 +124,7 @@ HCERTCHAINENGINE CRYPT_CreateChainEngine(HCERTSTORE root, DWORD system_store, co
 {
     CertificateChainEngine *engine;
     HCERTSTORE worldStores[4];
+    BOOL system_root = FALSE;
 
     if (root) {
         root = CertDuplicateStore(root);
@@ -130,7 +134,10 @@ HCERTCHAINENGINE CRYPT_CreateChainEngine(HCERTSTORE root, DWORD system_store, co
         else if (config->hRestrictedRoot)
             root = CertDuplicateStore(config->hRestrictedRoot);
         else
+        {
             root = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, system_store, L"Root");
+            system_root = TRUE;
+        }
     }
 
     if(!root)
@@ -144,6 +151,7 @@ HCERTCHAINENGINE CRYPT_CreateChainEngine(HCERTSTORE root, DWORD system_store, co
 
     engine->ref = 1;
     engine->hRoot = root;
+    engine->system_root = system_root;
     engine->hWorld = CertOpenStore(CERT_STORE_PROV_COLLECTION, 0, 0, CERT_STORE_CREATE_NEW_FLAG, NULL);
     worldStores[0] = CertDuplicateStore(engine->hRoot);
     worldStores[1] = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, system_store, L"CA");
@@ -2253,15 +2261,37 @@ static LPCSTR debugstr_filetime(LPFILETIME pTime)
     return wine_dbg_sprintf("%p (%s)", pTime, filetime_to_str(pTime));
 }
 
+/* When chain ends at no trusted root and the engine uses the system's Root
+ * store, adds the roots of the shipped root list that chain needs to the
+ * AuthRoot store, which the Root store includes, and returns whether it did.
+ * chain has been checked, so a chain that ends at a trusted root costs a test
+ * of its status. */
+static BOOL CRYPT_AddRootForChain(CertificateChainEngine *engine,
+ const CERT_SIMPLE_CHAIN *chain)
+{
+    PCCERT_CONTEXT last = chain->rgpElement[chain->cElement - 1]->pCertContext;
+    DWORD status = chain->TrustStatus.dwErrorStatus;
+
+    if (!engine->system_root ||
+     !(status & (CERT_TRUST_IS_UNTRUSTED_ROOT | CERT_TRUST_IS_PARTIAL_CHAIN)) ||
+     CRYPT_IsSimpleChainCyclic(chain))
+        return FALSE;
+    if (!CRYPT_AddAuthRoot(last, !(status & CERT_TRUST_IS_PARTIAL_CHAIN)))
+        return FALSE;
+    CertControlStore(engine->hRoot, 0, CERT_STORE_CTRL_RESYNC, NULL);
+    return TRUE;
+}
+
 static BOOL CRYPT_GetSimpleChainForCert(CertificateChainEngine *engine,
  HCERTSTORE world, PCCERT_CONTEXT cert, LPFILETIME pTime, DWORD flags,
  PCERT_SIMPLE_CHAIN *ppChain)
 {
-    BOOL ret = FALSE;
+    BOOL ret = FALSE, added_root = FALSE;
     PCERT_SIMPLE_CHAIN chain;
 
     TRACE("(%p, %p, %p, %s)\n", engine, world, cert, debugstr_filetime(pTime));
 
+again:
     chain = CryptMemAlloc(sizeof(CERT_SIMPLE_CHAIN));
     if (chain)
     {
@@ -2273,6 +2303,13 @@ static BOOL CRYPT_GetSimpleChainForCert(CertificateChainEngine *engine,
             ret = CRYPT_BuildSimpleChain(engine, world, flags, chain);
             if (ret)
                 CRYPT_CheckSimpleChain(engine, chain, pTime);
+            if (ret && !added_root && CRYPT_AddRootForChain(engine, chain))
+            {
+                /* Build it again, with the root the Root store has now. */
+                CRYPT_FreeSimpleChain(chain);
+                added_root = TRUE;
+                goto again;
+            }
         }
         if (!ret)
         {
@@ -2776,8 +2813,171 @@ static void CRYPT_VerifyChainRevocation(PCERT_CHAIN_CONTEXT chain,
     }
 }
 
-static void CRYPT_CheckUsages(PCERT_CHAIN_CONTEXT chain,
- const CERT_CHAIN_PARA *pChainPara)
+/* The enhanced key usage in property id of cert, or NULL when it is absent
+ * or cannot be decoded. Free it with LocalFree. */
+static CERT_ENHKEY_USAGE *get_usage_prop(PCCERT_CONTEXT cert, DWORD id)
+{
+    CERT_ENHKEY_USAGE *usage = NULL;
+    DWORD size;
+    BYTE *buf;
+
+    if (!CertGetCertificateContextProperty(cert, id, NULL, &size)) return NULL;
+    if (!(buf = CryptMemAlloc(size))) return NULL;
+    if (CertGetCertificateContextProperty(cert, id, buf, &size))
+        CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ENHANCED_KEY_USAGE, buf, size,
+         CRYPT_DECODE_ALLOC_FLAG, NULL, &usage, &size);
+    CryptMemFree(buf);
+    return usage;
+}
+
+static BOOL has_prop(PCCERT_CONTEXT cert, DWORD id)
+{
+    DWORD size;
+
+    return CertGetCertificateContextProperty(cert, id, NULL, &size);
+}
+
+static BOOL get_filetime_prop(PCCERT_CONTEXT cert, DWORD id, FILETIME *time)
+{
+    DWORD size = sizeof(*time);
+
+    return CertGetCertificateContextProperty(cert, id, time, &size) &&
+     size == sizeof(*time);
+}
+
+/* The copy of cert in the engine's root store, which holds the root program
+ * properties, or cert itself when the store does not have it: a chain can
+ * take its root from a signed message's own certificates. Free it. */
+static PCCERT_CONTEXT get_trust_cert(HCERTSTORE root, PCCERT_CONTEXT cert)
+{
+    PCCERT_CONTEXT found = CRYPT_FindCertInStore(root, cert);
+
+    return found ? found : CertDuplicateCertificateContext(cert);
+}
+
+static BOOL usage_lists(const CERT_ENHKEY_USAGE *usage, const char *oid)
+{
+    DWORD i;
+
+    for (i = 0; usage && i < usage->cUsageIdentifier; i++)
+        if (!strcmp(usage->rgpszUsageIdentifier[i], oid)) return TRUE;
+    return FALSE;
+}
+
+/* Whether the root program properties of the certificates in chain, which
+ * Microsoft's root list sets on its roots, let it be used for oid at time
+ * at, the chain's time (the time of a signature's timestamp, when it has one):
+ *  - CERT_ENHKEY_USAGE_PROP_ID lists the usages a certificate is trusted for;
+ *  - CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID lists the usages it is no longer
+ *    trusted for, from CERT_DISALLOWED_FILETIME_PROP_ID on when that is set;
+ *  - certificates it issued after CERT_NOT_BEFORE_FILETIME_PROP_ID are not
+ *    trusted for the usages in CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID, or for
+ *    any without it, unless at is before that time.
+ * Microsoft's definitions of the root program
+ * (TrustedRootProgram/Program-Requirements, "Deprecation Definitions") say of
+ * Disable: "digital signatures with a timestamp prior to the disable date
+ * will continue to validate successfully", and of NotBefore: "Certificates
+ * issued AFTER the NotBefore date will no longer be trusted, however
+ * certificates issued BEFORE to the NotBefore date will continue to be
+ * trusted. Digital signatures with a timestamp set before the NotBefore date
+ * will continue to successfully validate."
+ * A property that cannot be decoded allows nothing. */
+static BOOL CRYPT_PropertiesAllowUsage(HCERTSTORE root, const CERT_SIMPLE_CHAIN *chain,
+ const FILETIME *at, const char *oid)
+{
+    BOOL allowed = TRUE;
+    DWORD i, j;
+
+    for (i = 0; allowed && i < chain->cElement; i++)
+    {
+        PCCERT_CONTEXT cert = get_trust_cert(root, chain->rgpElement[i]->pCertContext);
+        CERT_ENHKEY_USAGE *usage;
+        FILETIME time;
+
+        if (has_prop(cert, CERT_ENHKEY_USAGE_PROP_ID))
+        {
+            usage = get_usage_prop(cert, CERT_ENHKEY_USAGE_PROP_ID);
+            allowed = usage_lists(usage, oid);
+            LocalFree(usage);
+        }
+        if (allowed && has_prop(cert, CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID) &&
+         (!get_filetime_prop(cert, CERT_DISALLOWED_FILETIME_PROP_ID, &time) ||
+         CompareFileTime(at, &time) >= 0))
+        {
+            usage = get_usage_prop(cert, CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID);
+            allowed = usage && !usage_lists(usage, oid);
+            LocalFree(usage);
+        }
+        if (allowed && get_filetime_prop(cert, CERT_NOT_BEFORE_FILETIME_PROP_ID, &time) &&
+         CompareFileTime(at, &time) >= 0)
+        {
+            BOOL issued_after = FALSE;
+
+            for (j = 0; j < i; j++)
+                if (CompareFileTime(&chain->rgpElement[j]->pCertContext->pCertInfo->NotBefore,
+                 &time) > 0)
+                    issued_after = TRUE;
+            if (issued_after && has_prop(cert, CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID))
+            {
+                usage = get_usage_prop(cert, CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID);
+                allowed = usage && !usage_lists(usage, oid);
+                LocalFree(usage);
+            }
+            else if (issued_after)
+                allowed = FALSE;
+        }
+        CertFreeCertificateContext(cert);
+    }
+    return allowed;
+}
+
+static BOOL CRYPT_PropertiesAllowUsages(HCERTSTORE root, const CERT_SIMPLE_CHAIN *chain,
+ const FILETIME *at, const CERT_USAGE_MATCH *match)
+{
+    DWORD i;
+
+    for (i = 0; i < match->Usage.cUsageIdentifier; i++)
+    {
+        BOOL allowed = CRYPT_PropertiesAllowUsage(root, chain, at,
+         match->Usage.rgpszUsageIdentifier[i]);
+
+        if (match->dwType == USAGE_MATCH_TYPE_AND && !allowed) return FALSE;
+        if (match->dwType != USAGE_MATCH_TYPE_AND && allowed) return TRUE;
+    }
+    return match->dwType == USAGE_MATCH_TYPE_AND;
+}
+
+/* A certificate whose CERT_DISALLOWED_FILETIME_PROP_ID is not after at, the
+ * chain's time, without a CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID that limits it
+ * to some usages, is disabled: a chain through it is not trusted, as if its
+ * root were not. A signature timestamped before that time still verifies
+ * (see CRYPT_PropertiesAllowUsage). */
+static void CRYPT_CheckDisabledCerts(HCERTSTORE root, PCERT_CHAIN_CONTEXT chain,
+ const FILETIME *at)
+{
+    PCERT_SIMPLE_CHAIN simple = chain->rgpChain[0];
+    FILETIME time;
+    DWORD i;
+
+    for (i = 0; i < simple->cElement; i++)
+    {
+        PCERT_CHAIN_ELEMENT element = simple->rgpElement[i];
+        PCCERT_CONTEXT cert = get_trust_cert(root, element->pCertContext);
+
+        if (get_filetime_prop(cert, CERT_DISALLOWED_FILETIME_PROP_ID, &time) &&
+         CompareFileTime(at, &time) >= 0 &&
+         !has_prop(cert, CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID))
+        {
+            element->TrustStatus.dwErrorStatus |= CERT_TRUST_IS_UNTRUSTED_ROOT;
+            simple->TrustStatus.dwErrorStatus |= CERT_TRUST_IS_UNTRUSTED_ROOT;
+            chain->TrustStatus.dwErrorStatus |= CERT_TRUST_IS_UNTRUSTED_ROOT;
+        }
+        CertFreeCertificateContext(cert);
+    }
+}
+
+static void CRYPT_CheckUsages(HCERTSTORE root, PCERT_CHAIN_CONTEXT chain,
+ const CERT_CHAIN_PARA *pChainPara, const FILETIME *at)
 {
     if (pChainPara->cbSize >= sizeof(CERT_CHAIN_PARA_NO_EXTRA_FIELDS) &&
      pChainPara->RequestedUsage.Usage.cUsageIdentifier)
@@ -2869,6 +3069,9 @@ static void CRYPT_CheckUsages(PCERT_CHAIN_CONTEXT chain,
             TRACE_(chain)("requested usage from certificate with no usages\n");
             validForUsage = TRUE;
         }
+        if (validForUsage)
+            validForUsage = CRYPT_PropertiesAllowUsages(root, chain->rgpChain[0],
+             at, &pChainPara->RequestedUsage);
         if (!validForUsage)
         {
             chain->TrustStatus.dwErrorStatus |=
@@ -2949,7 +3152,12 @@ BOOL WINAPI CertGetCertificateChain(HCERTCHAINENGINE hChainEngine,
     {
         CertificateChain *alternate = NULL;
         PCERT_CHAIN_CONTEXT pChain;
+        FILETIME at;
 
+        if (pTime)
+            at = *pTime;
+        else
+            GetSystemTimeAsFileTime(&at);
         do {
             alternate = CRYPT_BuildAlternateContextFromChain(engine,
              pTime, hAdditionalStore, dwFlags, chain);
@@ -2967,7 +3175,8 @@ BOOL WINAPI CertGetCertificateChain(HCERTCHAINENGINE hChainEngine,
         pChain = (PCERT_CHAIN_CONTEXT)chain;
         CRYPT_VerifyChainRevocation(pChain, pTime, hAdditionalStore,
          pChainPara, dwFlags);
-        CRYPT_CheckUsages(pChain, pChainPara);
+        CRYPT_CheckUsages(engine->hRoot, pChain, pChainPara, &at);
+        CRYPT_CheckDisabledCerts(engine->hRoot, pChain, &at);
         TRACE_(chain)("error status: %08lx\n",
          pChain->TrustStatus.dwErrorStatus);
         if (ppChainContext)
@@ -3029,6 +3238,19 @@ static void find_element_with_error(PCCERT_CHAIN_CONTEXT chain, DWORD error,
             }
 }
 
+static void find_simple_chain_with_error(PCCERT_CHAIN_CONTEXT chain,
+ DWORD error, LONG *iChain)
+{
+    DWORD i;
+
+    for (i = 0; i < chain->cChain; i++)
+        if (chain->rgpChain[i]->TrustStatus.dwErrorStatus & error)
+        {
+            *iChain = i;
+            return;
+        }
+}
+
 static BOOL find_chain_first_element_with_error(PCCERT_CHAIN_CONTEXT chain, DWORD error, LONG *chain_idx,
                                                 LONG *element_idx)
 {
@@ -3072,6 +3294,17 @@ static BOOL WINAPI verify_base_policy(LPCSTR szPolicyOID,
          &pPolicyStatus->lChainIndex, &pPolicyStatus->lElementIndex);
         /* For a cyclic chain, which element is a cycle isn't meaningful */
         pPolicyStatus->lElementIndex = -1;
+    }
+    else if (pChainContext->TrustStatus.dwErrorStatus &
+     CERT_TRUST_IS_PARTIAL_CHAIN &&
+     !(checks & CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG))
+    {
+        /* The missing issuer is an error of the simple chain, no element has
+         * it, so the element index stays -1.
+         */
+        pPolicyStatus->dwError = CERT_E_CHAINING;
+        find_simple_chain_with_error(pChainContext,
+         CERT_TRUST_IS_PARTIAL_CHAIN, &pPolicyStatus->lChainIndex);
     }
     if (!pPolicyStatus->dwError &&
      pChainContext->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT &&

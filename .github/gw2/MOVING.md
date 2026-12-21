@@ -16,7 +16,10 @@ read its version string, as the workflow's "Stage" step does with my build:
 strings -a wine/lib/wine/aarch64-unix/ntdll.so | grep -oE 'wine-[0-9]+\.[0-9]+(-rc[0-9]+)?-[0-9]+-g[0-9a-f]+'
 ```
 
-`wine-12.0-rc1-76-gaf7a71d352` means athei/wine `af7a71d3524`.
+`wine-12.0-rc2-99-gba2c1c0c41e` means athei/wine `ba2c1c0c41e`.
+Since Mach9 0.8.0 the installed Wine tree lives at `wine/wine.app/Contents/SharedSupport/wine`
+with `wine/bin`, `wine/lib` and `wine/share` as symlinks into it, so selective `tar -xf`
+extracts `wine/wine.app/Contents/SharedSupport/wine/lib/wine/...` with `--strip-components 5`.
 
 Then read `SERVER_PROTOCOL_VERSION` in that commit's `include/wine/server_protocol.h`. A release on
 the same Wine version can still change it: 0.4.0 is on 11.21 like 0.3.1, and went from 972 to 973
@@ -50,7 +53,7 @@ first table of `UPSTREAM.md` as the list of hooks to carry over. Then each of th
   I check the import against the engine in `compare.py`.
   `SRC` and `BUILD` (their defaults in `wine.zsh` and the build job's `env:`) are Mach9's CI paths,
   which reach the file through its debug map; check them against the release run.
-- `core.abbrev 10` in `wine.zsh`: the number of hex digits after `-g` in the string of step 1.
+- `core.abbrev 11` in `wine.zsh`: the number of hex digits after `-g` in the string of step 1.
 - The comment on FreeType in the build job's step "Install Homebrew's bison, freetype, gnutls and
   SDL": the version in Mach9's new release run. The build takes whatever Homebrew has and names it
   in `VERSION`.
@@ -140,7 +143,7 @@ decision first.
 
 ## The runner
 
-For 0.7.0 I am back on the engine's toolchain, xcode-27 with Xcode 27.2. The strict gate applies.
+For 0.8.1 I stay on the engine's toolchain, xcode-27 with Xcode 27.2. The strict gate applies.
 
 Until 2026-11-12 it ran on macos-26 with Xcode 26.6, and my build of the engine's commit was the
 engine's ntdll.so and winemac.so byte for byte in the header, every section of every loaded

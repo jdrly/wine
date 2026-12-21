@@ -2600,6 +2600,11 @@ static const WCHAR CERT_PHYSICAL_STORE_AUTH_ROOT_NAME[] =
 
 #define CERT_SIGN_HASH_CNG_ALG_PROP_ID             89
 
+#define CERT_DISALLOWED_FILETIME_PROP_ID           104
+#define CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID       122
+#define CERT_NOT_BEFORE_FILETIME_PROP_ID           126
+#define CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID       127
+
 #define CERT_FIRST_RESERVED_PROP_ID                130
 #define CERT_LAST_RESERVED_PROP_ID                 0x00007fff
 #define CERT_FIRST_USER_PROP_ID                    0x00008000
@@ -2912,6 +2917,8 @@ typedef struct _CTL_FIND_SUBJECT_PARA
 #define szOID_RSA_SMIMEalgESDH              "1.2.840.113549.1.9.16.3.5"
 #define szOID_RSA_SMIMEalgCMS3DESwrap       "1.2.840.113549.1.9.16.3.6"
 #define szOID_RSA_SMIMEalgCMSRC2wrap        "1.2.840.113549.1.9.16.3.7"
+#define szOID_TIMESTAMP_TOKEN               "1.2.840.113549.1.9.16.1.4"
+#define szOID_RFC3161_counterSign           "1.3.6.1.4.1.311.3.3.1"
 #define szOID_RSA_MD2                       "1.2.840.113549.2.2"
 #define szOID_RSA_MD4                       "1.2.840.113549.2.4"
 #define szOID_RSA_MD5                       "1.2.840.113549.2.5"
@@ -3094,6 +3101,9 @@ typedef struct _CTL_FIND_SUBJECT_PARA
 #define szOID_KP_DOCUMENT_SIGNING            "1.3.6.1.4.1.311.10.3.12"
 #define szOID_KP_LIFETIME_SIGNING            "1.3.6.1.4.1.311.10.3.13"
 #define szOID_KP_MOBILE_DEVICE_SOFTWARE      "1.3.6.1.4.1.311.10.3.14"
+#define szOID_DISALLOWED_LIST                "1.3.6.1.4.1.311.10.3.30"
+#define szOID_CERT_PROP_ID_PREFIX            "1.3.6.1.4.1.311.10.11."
+#define szOID_CERT_SIGNATURE_HASH_PROP_ID    "1.3.6.1.4.1.311.10.11.15"
 #define szOID_YESNO_TRUST_ATTR               "1.3.6.1.4.1.311.10.4.1"
 #ifndef szOID_DRM
 #define szOID_DRM                            "1.3.6.1.4.1.311.10.5.1"

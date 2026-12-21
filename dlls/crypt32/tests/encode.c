@@ -588,6 +588,18 @@ static const BYTE bin37[] = {
     0x18,0x04, '2','1','4','5'};
 static const BYTE bin38[] = {
     0x18,0x08, '2','1','4','5','0','6','0','6'};
+static const BYTE generalized_fraction1[] = {
+    0x18,0x11,'1','9','4','5','0','6','0','6','1','6','1','0','0','0','.','5','Z'};
+static const BYTE generalized_fraction2[] = {
+    0x18,0x12,'1','9','4','5','0','6','0','6','1','6','1','0','0','0','.','1','2','Z'};
+static const BYTE generalized_fraction3[] = {
+    0x18,0x13,'1','9','4','5','0','6','0','6','1','6','1','0','0','0','.','1','2','3','Z'};
+static const BYTE generalized_fraction4[] = {
+    0x18,0x15,'1','9','4','5','0','6','0','6','1','6','1','0','0','0','.','4','5','6','7','8','Z'};
+static const BYTE generalized_fraction2_offset[] = {
+    0x18,0x16,'1','9','4','5','0','6','0','6','1','6','1','0','0','0','.','2','5','+','0','1','0','0'};
+static const BYTE generalized_no_fraction_digit[] = {
+    0x18,0x10,'1','9','4','5','0','6','0','6','1','6','1','0','0','0','.','Z'};
 
 static void test_decodeFiletime(DWORD dwEncoding)
 {
@@ -604,6 +616,11 @@ static void test_decodeFiletime(DWORD dwEncoding)
      { { 2045, 6, 1, 6, 15, 10, 0, 0 },   bin32 },
      { { 2045, 6, 1, 6, 17, 10, 0, 0 },   bin33 },
      { { 2045, 6, 1, 6, 15, 10, 0, 0 },   bin34 },
+     { { 1945, 6, 1, 6, 16, 10, 0, 500 }, generalized_fraction1 },
+     { { 1945, 6, 1, 6, 16, 10, 0, 120 }, generalized_fraction2 },
+     { { 1945, 6, 1, 6, 16, 10, 0, 123 }, generalized_fraction3 },
+     { { 1945, 6, 1, 6, 16, 10, 0, 456 }, generalized_fraction4 },
+     { { 1945, 6, 1, 6, 17, 10, 0, 250 }, generalized_fraction2_offset },
     };
     /* An oddball case that succeeds in Windows, but doesn't seem correct
      { { 2145, 6, 1, 2, 11, 31, 0, 0 },   "\x18" "\x13" "21450606161000-9999" },
@@ -616,6 +633,7 @@ static void test_decodeFiletime(DWORD dwEncoding)
      bin36,
      bin37,
      bin38,
+     generalized_no_fraction_digit,
     };
     DWORD i, size;
     FILETIME ft1 = { 0 }, ft2 = { 0 };
@@ -5429,6 +5447,10 @@ static const BYTE ctlWithOneEntry[] = {
 0x30,0x2a,0x30,0x00,0x18,0x0f,0x31,0x36,0x30,0x31,0x30,0x31,0x30,0x31,0x30,
 0x30,0x30,0x30,0x30,0x30,0x5a,0x30,0x02,0x06,0x00,0x30,0x11,0x30,0x0f,0x04,
 0x01,0x01,0x31,0x0a,0x30,0x08,0x06,0x02,0x2a,0x03,0x31,0x02,0x30,0x00 };
+static const BYTE ctlWithOneEntryNoAttributes[] = {
+0x30,0x1e,0x30,0x00,0x18,0x0f,0x31,0x36,0x30,0x31,0x30,0x31,0x30,0x31,0x30,
+0x30,0x30,0x30,0x30,0x30,0x5a,0x30,0x02,0x06,0x00,0x30,0x05,0x30,0x03,0x04,
+0x01,0x01 };
 static const BYTE ctlWithTwoEntries[] = {
 0x30,0x41,0x30,0x00,0x18,0x0f,0x31,0x36,0x30,0x31,0x30,0x31,0x30,0x31,0x30,
 0x30,0x30,0x30,0x30,0x30,0x5a,0x30,0x02,0x06,0x00,0x30,0x28,0x30,0x0f,0x04,
@@ -5911,6 +5933,21 @@ static void test_decodeCTL(DWORD dwEncoding)
         LocalFree(buf);
         buf = NULL;
     }
+    /* The attributes of an entry are optional; Microsoft's disallowed list
+     * has none. */
+    ctlEntry[0].cAttribute = 0;
+    ctlEntry[0].rgAttribute = NULL;
+    ret = CryptDecodeObjectEx(dwEncoding, PKCS_CTL, ctlWithOneEntryNoAttributes,
+     sizeof(ctlWithOneEntryNoAttributes), CRYPT_DECODE_ALLOC_FLAG, NULL, &buf, &size);
+    ok(ret, "CryptDecodeObjectEx failed: %08lx\n", GetLastError());
+    if (ret)
+    {
+        compareCTLInfo("CTL with one entry without attributes", &info, (CTL_INFO *)buf);
+        LocalFree(buf);
+        buf = NULL;
+    }
+    ctlEntry[0].cAttribute = 1;
+    ctlEntry[0].rgAttribute = &attr1;
     value2.cbData = sizeof(encodedIPAddr);
     value2.pbData = (LPBYTE)encodedIPAddr;
     attr2.pszObjId = oid2;

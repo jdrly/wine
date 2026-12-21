@@ -4479,22 +4479,66 @@ void macdrv_view_release_metal_view(WineMetalView *view)
 
 @end
 
+/* Give the layer of a WineCAContextSwapChain the size of the window's client
+ * area, which the host's view has (macdrv_create_remote_layer), so that the
+ * picture fills that view. The renderer's threads have no run loop to commit
+ * the change, so the main thread makes it. */
+static void set_offscreen_layer_bounds(CAMetalLayer *layer, CGRect bounds)
+{
+    bounds = cgrect_mac_from_win(CGRectMake(0, 0, bounds.size.width, bounds.size.height));
+    if (CGRectEqualToRect(layer.bounds, bounds)) return;
+
+    [layer retain];
+    OnMainThreadAsync(^{
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        layer.bounds = bounds;
+        [CATransaction commit];
+        [layer release];
+    });
+}
+
+@interface WineOffscreenMetalLayer : CAMetalLayer
+{
+@public
+    void* follow_hwnd;
+}
+@end
+
+@implementation WineOffscreenMetalLayer
+
+    /* A renderer without a client surface (DXMT, through
+     * macdrv_create_remote_metal_layer) has no macdrv_client_surface_update
+     * to size the layer, so size it for every frame. DXMT calls this on a
+     * Wine thread. */
+    - (id<CAMetalDrawable>) nextDrawable
+    {
+        CGRect bounds;
+
+        if (follow_hwnd && macdrv_get_remote_layer_bounds(follow_hwnd, &bounds))
+            set_offscreen_layer_bounds(self, bounds);
+        return [super nextDrawable];
+    }
+
+@end
+
 @interface WineCAContextSwapChain : NSObject <WineMetalSwapChain>
 {
     void* hwnd;
+    void* host;     /* the window macdrv_create_remote_layer asked to host the layer */
     id<MTLDevice> device;
-    CAMetalLayer* offscreen_layer;
+    WineOffscreenMetalLayer* offscreen_layer;
     CAContext* remote_context;
     CAContextID context_id;
 }
 
-- (instancetype) initWithHwnd:(void*)hwnd bounds:(CGRect)bounds;
+- (instancetype) initWithHwnd:(void*)hwnd bounds:(CGRect)bounds followWindow:(BOOL)follow;
 
 @end
 
 @implementation WineCAContextSwapChain
 
-- (instancetype) initWithHwnd:(void*)newHwnd bounds:(CGRect)bounds
+- (instancetype) initWithHwnd:(void*)newHwnd bounds:(CGRect)bounds followWindow:(BOOL)follow
 {
     self = [super init];
     if (!self) return nil;
@@ -4506,7 +4550,7 @@ void macdrv_view_release_metal_view(WineMetalView *view)
         return nil;
     }
 
-    offscreen_layer = [[CAMetalLayer alloc] init];
+    offscreen_layer = [[WineOffscreenMetalLayer alloc] init];
     if (!offscreen_layer)
     {
         macdrv_release_metal_device(device);
@@ -4522,9 +4566,10 @@ void macdrv_view_release_metal_view(WineMetalView *view)
     offscreen_layer.contentsScale = retina_on ? 2.0 : 1.0;
     [offscreen_layer setBounds:cgrect_mac_from_win(bounds)];
     [offscreen_layer setAnchorPoint:CGPointMake(0, 0)];
+    if (follow) offscreen_layer->follow_hwnd = hwnd;
 
     /* Export the CAMetalLayer from the rendering process, then have the
-     * target HWND's owner host it using CALayerHost. */
+     * process of the target HWND's toplevel host it using CALayerHost. */
     OnMainThread(^{
         remote_context = [[CAContext contextWithCGSConnection:CGSMainConnectionID()
                                                       options:[NSDictionary dictionary]] retain];
@@ -4538,7 +4583,7 @@ void macdrv_view_release_metal_view(WineMetalView *view)
         return nil;
     }
 
-    macdrv_create_remote_layer(hwnd, context_id);
+    host = macdrv_create_remote_layer(hwnd, context_id);
     return self;
 }
 
@@ -4549,7 +4594,7 @@ void macdrv_view_release_metal_view(WineMetalView *view)
 
 - (void) dealloc
 {
-    if (context_id) macdrv_release_remote_layer(hwnd, context_id);
+    if (host) macdrv_release_remote_layer(host, hwnd, context_id);
     CAContext *context = remote_context;
     CAMetalLayer *layer = offscreen_layer;
     id<MTLDevice> dev = device;
@@ -4574,11 +4619,19 @@ id<WineMetalSwapChain> macdrv_create_view_swapchain(WineContentView *view)
 }
 }
 
-id<WineMetalSwapChain> macdrv_create_offscreen_swapchain(void* hwnd, CGRect bounds)
+id<WineMetalSwapChain> macdrv_create_offscreen_swapchain(void* hwnd, CGRect bounds, bool follow_window)
 {
 @autoreleasepool
 {
-    return [[WineCAContextSwapChain alloc] initWithHwnd:hwnd bounds:bounds];
+    return [[WineCAContextSwapChain alloc] initWithHwnd:hwnd bounds:bounds followWindow:follow_window];
+}
+}
+
+void macdrv_set_offscreen_swapchain_bounds(id<WineMetalSwapChain> swapchain, CGRect bounds)
+{
+@autoreleasepool
+{
+    set_offscreen_layer_bounds([swapchain layer], bounds);
 }
 }
 

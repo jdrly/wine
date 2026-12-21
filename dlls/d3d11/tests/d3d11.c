@@ -16435,7 +16435,7 @@ static void test_swapchain_flip(void)
     {
         ID3D11DeviceContext_ClearRenderTargetView(context, backbuffer_1_rtv_srgb, grey);
         color = get_texture_color(backbuffer_0, 320, 240); /* grey */
-        todo_wine ok(compare_color(color, 0x80bcbcbc, 1), "Got unexpected srgb color 0x%08lx.\n", color);
+        ok(compare_color(color, 0x80bcbcbc, 1), "Got unexpected srgb color 0x%08lx.\n", color);
         ID3D11RenderTargetView_Release(backbuffer_1_rtv_srgb);
     }
 
@@ -35624,6 +35624,27 @@ static void test_shared_resource(D3D_FEATURE_LEVEL feature_level)
         {
             ok(hr == E_INVALIDARG || broken(hr == E_NOTIMPL) /* Win7 software device */, "got %#lx.\n", hr);
             ok(!h || broken(h == (HANDLE)0xdeadbeef) /* Win7 software device */, "got %p.\n", h);
+        }
+
+        if (nthandle)
+        {
+            SECURITY_ATTRIBUTES sa = {.nLength = sizeof(sa), .bInheritHandle = TRUE};
+            DWORD flags = 0xdeadbeef;
+
+            /* the NT handle is inheritable only when the security attributes ask for it */
+            bret = GetHandleInformation(handle, &flags);
+            ok(bret, "failed, err %lu.\n", GetLastError());
+            ok(!(flags & HANDLE_FLAG_INHERIT), "got flags %#lx.\n", flags);
+
+            h2 = NULL;
+            hr = IDXGIResource1_CreateSharedHandle(res1, &sa, GENERIC_ALL | DXGI_SHARED_RESOURCE_READ
+                    | DXGI_SHARED_RESOURCE_WRITE, NULL, &h2);
+            ok(hr == S_OK, "got %#lx.\n", hr);
+            flags = 0;
+            bret = GetHandleInformation(h2, &flags);
+            ok(bret, "failed, err %lu.\n", GetLastError());
+            ok(flags & HANDLE_FLAG_INHERIT, "got flags %#lx.\n", flags);
+            CloseHandle(h2);
         }
 
         if (!desc.MiscFlags)

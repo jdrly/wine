@@ -304,7 +304,8 @@ static struct monitor_info *get_monitor_from_rect( struct winstation *winstation
 
     for (monitor = winstation->monitors, end = monitor + winstation->monitor_count; monitor < end; monitor++)
     {
-        struct rectangle intersect, target = is_raw ? monitor->raw : monitor->virt;
+        /* a raw point in the bars beside a mode belongs to the display it is on, as in win32u */
+        struct rectangle intersect, target = is_raw ? monitor->raw_display : monitor->virt;
 
         if (monitor->flags & (MONITOR_FLAG_CLONE | MONITOR_FLAG_INACTIVE)) continue;
 
@@ -706,7 +707,7 @@ static struct window *create_window( struct window *parent, struct window *owner
     struct obj_locator class_locator;
     unsigned int fnid;
 
-    if (!(desktop = get_thread_desktop( current, DESKTOP_CREATEWINDOW ))) return NULL;
+    if (!(desktop = get_thread_desktop( current, 0 ))) return NULL;
 
     if (!(class = grab_class( current->process, atom, class_instance, &class_locator )))
     {

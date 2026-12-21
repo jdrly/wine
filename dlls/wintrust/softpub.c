@@ -96,9 +96,6 @@ static DWORD SOFTPUB_OpenFile(CRYPT_PROVIDER_DATA *data)
         else
             err = GetLastError();
     }
-    if (!err)
-        GetFileTime(data->pWintrustData->pFile->hFile, &data->sftSystemTime,
-         NULL, NULL);
     TRACE("returning %ld\n", err);
     return err;
 }
@@ -480,19 +477,15 @@ static DWORD SOFTPUB_LoadCertMessage(CRYPT_PROVIDER_DATA *data)
             BOOL ret;
 
             /* Add a signer with nothing but the time to verify, so we can
-             * add a cert to it
+             * add a cert to it. The SDK says of psftVerifyAsOf: "if not
+             * null, each cert will be validated as of this time."
              */
             if (WVT_ISINSTRUCT(WINTRUST_CERT_INFO,
              data->pWintrustData->pCert->cbStruct, psftVerifyAsOf) &&
              data->pWintrustData->pCert->psftVerifyAsOf)
-                data->sftSystemTime = signer.sftVerifyAsOf;
+                signer.sftVerifyAsOf = *data->pWintrustData->pCert->psftVerifyAsOf;
             else
-            {
-                SYSTEMTIME sysTime;
-
-                GetSystemTime(&sysTime);
-                SystemTimeToFileTime(&sysTime, &signer.sftVerifyAsOf);
-            }
+                signer.sftVerifyAsOf = data->sftSystemTime;
             ret = data->psPfns->pfnAddSgnr2Chain(data, FALSE, 0, &signer);
             if (ret)
             {
@@ -686,6 +679,61 @@ static BOOL WINTRUST_GetTimeFromCounterSigner(
     return foundTimeStamp;
 }
 
+/* An RFC 3161 timestamp token is a CMS SignedData message whose content is a
+ * TSTInfo: version, policy, messageImprint, serialNumber, genTime, followed
+ * by optional fields.
+ */
+static BOOL WINTRUST_GetTimeFromTimestampToken(const CRYPT_ATTR_BLOB *token,
+ FILETIME *time)
+{
+    static const DWORD encoding = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+    CRYPT_SEQUENCE_OF_ANY *tst_info = NULL;
+    CRYPT_DATA_BLOB *octets = NULL;
+    BYTE *content = NULL;
+    char type[sizeof(szOID_TIMESTAMP_TOKEN)];
+    DWORD size = sizeof(type);
+    const BYTE *data;
+    BOOL ret = FALSE;
+    HCRYPTMSG msg;
+
+    if (!(msg = CryptMsgOpenToDecode(encoding, 0, 0, 0, NULL, NULL)))
+        return FALSE;
+    if (!CryptMsgUpdate(msg, token->pbData, token->cbData, TRUE) ||
+     !CryptMsgGetParam(msg, CMSG_INNER_CONTENT_TYPE_PARAM, 0, type, &size) ||
+     strcmp(type, szOID_TIMESTAMP_TOKEN) ||
+     !CryptMsgGetParam(msg, CMSG_CONTENT_PARAM, 0, NULL, &size) ||
+     !(content = malloc(size)) ||
+     !CryptMsgGetParam(msg, CMSG_CONTENT_PARAM, 0, content, &size))
+        goto done;
+    data = content;
+    /* The CMS content is an OCTET STRING (tag 0x04), which crypt32 leaves
+     * encoded for types other than data.
+     */
+    if (size && content[0] == 0x04)
+    {
+        if (!CryptDecodeObjectEx(encoding, X509_OCTET_STRING, content, size,
+         CRYPT_DECODE_ALLOC_FLAG, NULL, &octets, &size))
+            goto done;
+        data = octets->pbData;
+        size = octets->cbData;
+    }
+    if (CryptDecodeObjectEx(encoding, X509_SEQUENCE_OF_ANY, data, size,
+     CRYPT_DECODE_ALLOC_FLAG, NULL, &tst_info, &size) && tst_info->cValue >= 5)
+    {
+        size = sizeof(*time);
+        ret = CryptDecodeObjectEx(encoding, X509_CHOICE_OF_TIME,
+         tst_info->rgValue[4].pbData, tst_info->rgValue[4].cbData, 0, NULL,
+         time, &size);
+    }
+
+done:
+    LocalFree(tst_info);
+    LocalFree(octets);
+    free(content);
+    CryptMsgClose(msg);
+    return ret;
+}
+
 static LPCSTR filetime_to_str(const FILETIME *time)
 {
     static char date[80];
@@ -732,6 +780,17 @@ static FILETIME WINTRUST_GetTimeFromSigner(const CRYPT_PROVIDER_DATA *data,
                     LocalFree(counterSignerInfo);
                 }
             }
+        }
+        else if (!strcmp(signerInfo->UnauthAttrs.rgAttr[i].pszObjId,
+         szOID_RFC3161_counterSign))
+        {
+            const CRYPT_ATTRIBUTE *attr = &signerInfo->UnauthAttrs.rgAttr[i];
+            DWORD j;
+
+            /* FIXME: need to verify the timestamp's signature and imprint too */
+            for (j = 0; !foundTimeStamp && j < attr->cValue; j++)
+                foundTimeStamp = WINTRUST_GetTimeFromTimestampToken(
+                 &attr->rgValue[j], &time);
         }
     }
     if (!foundTimeStamp)
@@ -1182,7 +1241,22 @@ HRESULT WINAPI WintrustCertificateTrust(CRYPT_PROVIDER_DATA *data)
         WTD_GENERIC_CHAIN_POLICY_CREATE_INFO createInfo;
         CERT_CHAIN_PARA chainPara;
 
+        static char oid_code_signing[] = szOID_PKIX_KP_CODE_SIGNING;
+        char *code_signing[] = { oid_code_signing };
+
         WINTRUST_CreateChainPolicyCreateInfo(data, &createInfo, &chainPara);
+        /* The signer of a file, catalog or blob signs code, so its chain must
+         * be valid for code signing. That also holds the chain to the usages
+         * its root is trusted for. */
+        if (!data->pRequestUsage && data->pWintrustData &&
+         (data->pWintrustData->dwUnionChoice == WTD_CHOICE_FILE ||
+         data->pWintrustData->dwUnionChoice == WTD_CHOICE_CATALOG ||
+         data->pWintrustData->dwUnionChoice == WTD_CHOICE_BLOB))
+        {
+            chainPara.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
+            chainPara.RequestedUsage.Usage.cUsageIdentifier = 1;
+            chainPara.RequestedUsage.Usage.rgpszUsageIdentifier = code_signing;
+        }
         err = ERROR_SUCCESS;
         for (i = 0; !err && i < data->csSigners; i++)
             err = WINTRUST_CreateChainForSigner(data, i, &createInfo,
@@ -1242,6 +1316,49 @@ end:
     return !err ? S_OK : S_FALSE;
 }
 
+/* Whether the Disallowed store holds cert, or a CTL such as Microsoft's
+ * disallowedcert.stl that lists its signature hash. The signature hash has the
+ * size of the certificate's own hash algorithm, 32 bytes for SHA-256. */
+static BOOL WINTRUST_IsDisallowed(HCERTSTORE disallowed, PCCERT_CONTEXT cert)
+{
+    CRYPT_HASH_BLOB hash = { 0 };
+    PCCERT_CONTEXT found;
+    PCCTL_CONTEXT ctl = NULL;
+    BOOL ret = FALSE;
+    DWORD i;
+
+    if (!CertGetCertificateContextProperty(cert, CERT_SIGNATURE_HASH_PROP_ID,
+     NULL, &hash.cbData) || !(hash.pbData = malloc(hash.cbData)) ||
+     !CertGetCertificateContextProperty(cert, CERT_SIGNATURE_HASH_PROP_ID,
+     hash.pbData, &hash.cbData))
+    {
+        free(hash.pbData);
+        return FALSE;
+    }
+    if ((found = CertFindCertificateInStore(disallowed, X509_ASN_ENCODING, 0,
+     CERT_FIND_SIGNATURE_HASH, &hash, NULL)))
+    {
+        CertFreeCertificateContext(found);
+        ret = TRUE;
+    }
+    while (!ret && (ctl = CertEnumCTLsInStore(disallowed, ctl)))
+    {
+        const CTL_INFO *info = ctl->pCtlInfo;
+
+        if (!info->SubjectAlgorithm.pszObjId ||
+         strcmp(info->SubjectAlgorithm.pszObjId, szOID_CERT_SIGNATURE_HASH_PROP_ID))
+            continue;
+        for (i = 0; !ret && i < info->cCTLEntry; i++)
+            ret = info->rgCTLEntry[i].SubjectIdentifier.cbData == hash.cbData &&
+             !memcmp(info->rgCTLEntry[i].SubjectIdentifier.pbData, hash.pbData,
+             hash.cbData);
+    }
+    if (ctl)
+        CertFreeCTLContext(ctl);
+    free(hash.pbData);
+    return ret;
+}
+
 HRESULT WINAPI SoftpubAuthenticode(CRYPT_PROVIDER_DATA *data)
 {
     BOOL ret;
@@ -1257,6 +1374,8 @@ HRESULT WINAPI SoftpubAuthenticode(CRYPT_PROVIDER_DATA *data)
         ret = FALSE;
         policyStatus.dwError = TRUST_E_NOSIGNATURE;
     }
+    else if (data->pWintrustData->dwProvFlags & WTD_HASH_ONLY_FLAG)
+        ret = TRUE;
     else
     {
         DWORD i;
@@ -1264,35 +1383,26 @@ HRESULT WINAPI SoftpubAuthenticode(CRYPT_PROVIDER_DATA *data)
         ret = TRUE;
         for (i = 0; ret && i < data->csSigners; i++)
         {
-            BYTE hash[20];
-            DWORD size = sizeof(hash);
+            HCERTSTORE disallowed = CertOpenStore(CERT_STORE_PROV_SYSTEM_W,
+             X509_ASN_ENCODING, 0, CERT_SYSTEM_STORE_CURRENT_USER,
+             L"Disallowed");
 
-            /* First make sure cert isn't disallowed */
-            if ((ret = CertGetCertificateContextProperty(
-             data->pasSigners[i].pasCertChain[0].pCert,
-             CERT_SIGNATURE_HASH_PROP_ID, hash, &size)))
+            /* First make sure no certificate of the chain is disallowed. */
+            if (disallowed)
             {
-                static const WCHAR disallowedW[] =
-                 { 'D','i','s','a','l','l','o','w','e','d',0 };
-                HCERTSTORE disallowed = CertOpenStore(CERT_STORE_PROV_SYSTEM_W,
-                 X509_ASN_ENCODING, 0, CERT_SYSTEM_STORE_CURRENT_USER,
-                 disallowedW);
+                DWORD j;
 
-                if (disallowed)
+                for (j = 0; ret && j < data->pasSigners[i].csCertChain; j++)
                 {
-                    PCCERT_CONTEXT found = CertFindCertificateInStore(
-                     disallowed, X509_ASN_ENCODING, 0, CERT_FIND_SIGNATURE_HASH,
-                     hash, NULL);
-
-                    if (found)
+                    if (WINTRUST_IsDisallowed(disallowed,
+                     data->pasSigners[i].pasCertChain[j].pCert))
                     {
                         /* Disallowed!  Can't verify it. */
                         policyStatus.dwError = TRUST_E_SUBJECT_NOT_TRUSTED;
                         ret = FALSE;
-                        CertFreeCertificateContext(found);
                     }
-                    CertCloseStore(disallowed, 0);
                 }
+                CertCloseStore(disallowed, 0);
             }
             if (ret)
             {

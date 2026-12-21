@@ -39,6 +39,7 @@
 WINE_DEFAULT_DEBUG_CHANNEL(system);
 
 #define WINE_ENUM_PHYSICAL_SETTINGS  ((DWORD) -3)
+#define WINE_ENUM_REQUESTED_SETTINGS ((DWORD) -4)
 
 static LONG dpi_context; /* process DPI awareness context */
 
@@ -79,6 +80,7 @@ static const WCHAR mode_countW[] = {'M','o','d','e','C','o','u','n','t',0};
 static const WCHAR dpiW[] = {'D','p','i',0};
 static const WCHAR depthW[] = {'D','e','p','t','h',0};
 static const WCHAR physicalW[] = {'P','h','y','s','i','c','a','l',0};
+static const WCHAR requestedW[] = {'R','e','q','u','e','s','t','e','d',0};
 
 static const char  guid_devclass_displayA[] = "{4D36E968-E325-11CE-BFC1-08002BE10318}";
 static const WCHAR guid_devclass_displayW[] =
@@ -509,15 +511,27 @@ static BOOL is_detached_mode( const DEVMODEW *mode )
            mode->dmPelsHeight == 0;
 }
 
+/* Whether two modes have one size and rate, a rate of 0 or 1 matching any as in find_display_mode. */
+static BOOL is_same_size_and_rate( const DEVMODEW *a, const DEVMODEW *b )
+{
+    UINT a_rate = devmode_get( a, DM_DISPLAYFREQUENCY ), b_rate = devmode_get( b, DM_DISPLAYFREQUENCY );
+
+    return devmode_get( a, DM_PELSWIDTH ) == devmode_get( b, DM_PELSWIDTH ) &&
+           devmode_get( a, DM_PELSHEIGHT ) == devmode_get( b, DM_PELSHEIGHT ) &&
+           (a_rate == b_rate || a_rate <= 1 || b_rate <= 1);
+}
+
 static BOOL write_source_mode( HKEY hkey, UINT index, const DEVMODEW *mode )
 {
     WCHAR bufferW[MAX_PATH] = {0};
 
-    assert( index == ENUM_CURRENT_SETTINGS || index == ENUM_REGISTRY_SETTINGS || index == WINE_ENUM_PHYSICAL_SETTINGS );
+    assert( index == ENUM_CURRENT_SETTINGS || index == ENUM_REGISTRY_SETTINGS || index == WINE_ENUM_PHYSICAL_SETTINGS ||
+            index == WINE_ENUM_REQUESTED_SETTINGS );
 
     if (index == ENUM_CURRENT_SETTINGS) asciiz_to_unicode( bufferW, "Current" );
     else if (index == ENUM_REGISTRY_SETTINGS) asciiz_to_unicode( bufferW, "Registry" );
     else if (index == WINE_ENUM_PHYSICAL_SETTINGS) asciiz_to_unicode( bufferW, "Physical" );
+    else if (index == WINE_ENUM_REQUESTED_SETTINGS) asciiz_to_unicode( bufferW, "Requested" );
     else return FALSE;
 
     return set_reg_value( hkey, bufferW, REG_BINARY, &mode->dmFields, sizeof(*mode) - offsetof(DEVMODEW, dmFields) );
@@ -529,11 +543,13 @@ static BOOL read_source_mode( HKEY hkey, UINT index, DEVMODEW *mode )
     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)value_buf;
     const char *key;
 
-    assert( index == ENUM_CURRENT_SETTINGS || index == ENUM_REGISTRY_SETTINGS || index == WINE_ENUM_PHYSICAL_SETTINGS );
+    assert( index == ENUM_CURRENT_SETTINGS || index == ENUM_REGISTRY_SETTINGS || index == WINE_ENUM_PHYSICAL_SETTINGS ||
+            index == WINE_ENUM_REQUESTED_SETTINGS );
 
     if (index == ENUM_CURRENT_SETTINGS) key = "Current";
     else if (index == ENUM_REGISTRY_SETTINGS) key = "Registry";
     else if (index == WINE_ENUM_PHYSICAL_SETTINGS) key = "Physical";
+    else if (index == WINE_ENUM_REQUESTED_SETTINGS) key = "Requested";
     else return FALSE;
 
     if (!query_reg_ascii_value( hkey, key, value, sizeof(value_buf) )) return FALSE;
@@ -604,6 +620,24 @@ static BOOL source_set_current_settings( const struct source *source, const DEVM
 
     release_display_device_init_mutex( mutex );
     return ret;
+}
+
+/* Keep the mode an application set through the driver while it differs from the registry mode.
+ * The driver can set it again on its own, as the Mac driver does when the application is
+ * activated, and add_modes must not take that for a change of the host's mode. The caller
+ * holds the display device init mutex. */
+static void source_set_requested_settings( const struct source *source, const DEVMODEW *mode )
+{
+    DEVMODEW registry = {.dmSize = sizeof(DEVMODEW)};
+    HKEY hkey;
+
+    if (!(hkey = reg_open_ascii_key( config_key, source->path ))) return;
+    if (is_detached_mode( mode ) || (read_source_mode( hkey, ENUM_REGISTRY_SETTINGS, &registry ) &&
+                                     is_same_size_and_rate( mode, &registry )))
+        reg_delete_value( hkey, requestedW );
+    else
+        write_source_mode( hkey, WINE_ENUM_REQUESTED_SETTINGS, mode );
+    NtClose( hkey );
 }
 
 static int mode_compare(const void *p1, const void *p2)
@@ -2210,16 +2244,32 @@ static DEVMODEW *get_virtual_modes( const DEVMODEW *initial, const DEVMODEW *max
     return modes;
 }
 
-static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEVMODEW *host_modes, void *param )
+/* Whether the host reports another mode than the one stored at index, which is the host's mode as
+ * of the last update, and than the one an application last set through the driver. */
+static BOOL host_mode_changed( HKEY key, UINT index, const DEVMODEW *host )
 {
-    struct device_manager_ctx *ctx = param;
-    DEVMODEW dummy, physical, detached = *current, virtual, *virtual_modes = NULL;
+    DEVMODEW stored = {.dmSize = sizeof(DEVMODEW)};
+
+    if (!read_source_mode( key, index, &stored ) || is_detached_mode( &stored )) return FALSE;
+    if (is_same_size_and_rate( &stored, host )) return FALSE;
+    if (read_source_mode( key, WINE_ENUM_REQUESTED_SETTINGS, &stored ) && is_same_size_and_rate( &stored, host ))
+        return FALSE;
+    return TRUE;
+}
+
+/* from_host is FALSE for the modes of a source win32u makes up, whose current mode is the one
+ * stored and changes only through apply_display_settings. */
+static void add_source_modes( const DEVMODEW *current, UINT host_modes_count, const DEVMODEW *host_modes,
+                              BOOL from_host, struct device_manager_ctx *ctx )
+{
+    DEVMODEW dummy, physical, detached = *current, virtual, registry, *virtual_modes = NULL;
     UINT virtual_count, modes_count = host_modes_count;
     const DEVMODEW *modes = host_modes;
+    BOOL host_changed = FALSE;
     struct source *source;
 
-    TRACE( "current %s, host_modes_count %u, host_modes %p, param %p\n", debugstr_devmodew( current ),
-           host_modes_count, host_modes, param );
+    TRACE( "current %s, host_modes_count %u, host_modes %p, from_host %u\n", debugstr_devmodew( current ),
+           host_modes_count, host_modes, from_host );
 
     if (list_empty( &sources ))
     {
@@ -2241,14 +2291,28 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     detached.dmPelsHeight = 0;
     if (!(source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) current = &detached;
 
+    /* A change of the host's mode that no application made, such as one in the host's display
+     * settings, changes the user's desktop mode: the registry mode, which ChangeDisplaySettings
+     * with no mode returns to. */
     if (modes_count > 1 || current == &detached)
     {
+        /* The current mode is the host's. */
+        if (from_host && current != &detached)
+            host_changed = host_mode_changed( source->key, ENUM_CURRENT_SETTINGS, &physical );
         reg_delete_value( source->key, physicalW );
         virtual_modes = NULL;
     }
     else
     {
+        /* The physical mode is the host's, and the current one is emulated. */
+        if (from_host) host_changed = host_mode_changed( source->key, WINE_ENUM_PHYSICAL_SETTINGS, &physical );
+
         if (!read_source_mode( source->key, ENUM_CURRENT_SETTINGS, &virtual ) || is_detached_mode( &virtual ))
+            virtual = physical;
+        /* At the registry mode, no application's mode is in place, and the desktop follows the host. */
+        else if (host_changed && read_source_mode( source->key, ENUM_REGISTRY_SETTINGS, &registry ) &&
+                 is_same_size_and_rate( &virtual, &registry ) &&
+                 devmode_get( &virtual, DM_BITSPERPEL ) == devmode_get( &registry, DM_BITSPERPEL ))
             virtual = physical;
 
         if ((virtual_modes = get_virtual_modes( current, &physical, host_modes, host_modes_count, &virtual_count )))
@@ -2263,6 +2327,11 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
 
     if (current == &detached || !read_source_mode( source->key, ENUM_REGISTRY_SETTINGS, &dummy ))
         write_source_mode( source->key, ENUM_REGISTRY_SETTINGS, current );
+    else if (host_changed)
+    {
+        TRACE( "host mode changed to %s\n", debugstr_devmodew( &physical ) );
+        write_source_mode( source->key, ENUM_REGISTRY_SETTINGS, &physical );
+    }
     write_source_mode( source->key, ENUM_CURRENT_SETTINGS, current );
 
     assert( !modes_count || modes->dmDriverExtra == 0 );
@@ -2273,6 +2342,11 @@ static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEV
     source->physical = physical;
 
     free( virtual_modes );
+}
+
+static void add_modes( const DEVMODEW *current, UINT host_modes_count, const DEVMODEW *host_modes, void *param )
+{
+    add_source_modes( current, host_modes_count, host_modes, TRUE, param );
 }
 
 static const struct gdi_device_manager device_manager =
@@ -2581,6 +2655,16 @@ static void monitor_get_info( struct monitor *monitor, MONITORINFO *info, UINT d
     }
 }
 
+/* display_lock must be held
+ *
+ * The raw rect of a monitor that the server keeps: where its current mode is shown, the whole
+ * display for an inactive monitor. */
+static RECT monitor_get_raw_mode_rect( struct monitor *monitor )
+{
+    if (!is_monitor_active( monitor )) return monitor_get_rect( monitor, 0, MDT_RAW_DPI );
+    return map_monitor_rect_virt_to_raw( monitor, monitor_get_rect( monitor, 0, MDT_EFFECTIVE_DPI ), 0 );
+}
+
 /* display_lock must be held */
 static void set_winstation_monitors( BOOL increment )
 {
@@ -2595,7 +2679,9 @@ static void set_winstation_monitors( BOOL increment )
     TRACE( "increment %u\n", increment );
     LIST_FOR_EACH_ENTRY( monitor, &monitors, struct monitor, entry )
     {
-        RECT virt = monitor_get_rect( monitor, 0, MDT_EFFECTIVE_DPI ), raw;
+        RECT virt = monitor_get_rect( monitor, 0, MDT_EFFECTIVE_DPI );
+        RECT raw = monitor_get_raw_mode_rect( monitor );
+        RECT raw_display = monitor_get_rect( monitor, 0, MDT_RAW_DPI );
 
         if (is_monitor_primary( monitor )) info->flags |= MONITOR_FLAG_PRIMARY;
         if (!is_monitor_active( monitor )) info->flags |= MONITOR_FLAG_INACTIVE;
@@ -2604,12 +2690,13 @@ static void set_winstation_monitors( BOOL increment )
         info->scale = min_ratio( x, y );
         info->virt = wine_server_rectangle( virt );
         /* the server maps between raw and virtual coordinates by scaling one rect onto the
-         * other, so raw is where the current mode is shown, not the whole physical display */
-        if (info->flags & MONITOR_FLAG_INACTIVE) raw = monitor_get_rect( monitor, 0, MDT_RAW_DPI );
-        else raw = map_monitor_rect_virt_to_raw( monitor, virt, 0 );
+         * other, so raw is where the current mode is shown, not the whole physical display;
+         * it looks up the monitor of a raw point in the whole display, as get_monitor_from_rect() */
         info->raw = wine_server_rectangle( raw );
-        TRACE( "  flags %#x virt %s dpi %u raw %s scale %s\n", info->flags, wine_dbgstr_rect( (RECT *)&info->virt ),
-               info->dpi, wine_dbgstr_rect( (RECT *)&info->raw ), debugstr_ratio( info->scale ) );
+        info->raw_display = wine_server_rectangle( raw_display );
+        TRACE( "  flags %#x virt %s dpi %u raw %s raw_display %s scale %s\n", info->flags,
+               wine_dbgstr_rect( (RECT *)&info->virt ), info->dpi, wine_dbgstr_rect( (RECT *)&info->raw ),
+               wine_dbgstr_rect( (RECT *)&info->raw_display ), debugstr_ratio( info->scale ) );
         info++;
     }
 
@@ -2848,7 +2935,7 @@ static NTSTATUS default_update_display_devices( struct device_manager_ctx *ctx )
     monitor.rc_work.bottom = mode.dmPelsHeight;
 
     add_monitor( &monitor, ctx );
-    add_modes( &mode, ARRAY_SIZE(modes), modes, ctx );
+    add_source_modes( &mode, ARRAY_SIZE(modes), modes, FALSE, ctx );
 
     return STATUS_SUCCESS;
 }
@@ -2952,7 +3039,7 @@ static BOOL add_virtual_source( struct device_manager_ctx *ctx )
 
     /* Expose the virtual source display modes as physical modes, to avoid DPI scaling */
     if (!(modes = get_virtual_modes( &initial, &maximum, NULL, 0, &modes_count ))) return STATUS_NO_MEMORY;
-    add_modes( &current, modes_count, modes, ctx );
+    add_source_modes( &current, modes_count, modes, FALSE, ctx );
     free( modes );
 
     return STATUS_SUCCESS;
@@ -3296,6 +3383,31 @@ RECT map_rect_raw_to_virt( RECT rect, UINT dpi_to )
 
     if (!lock_display_devices( FALSE )) return rect;
     if ((monitor = get_monitor_from_rect( pos, MONITOR_DEFAULTTONEAREST, 0, MDT_RAW_DPI )))
+        rect = map_monitor_rect_raw_to_virt( monitor, rect, dpi_to );
+    unlock_display_devices();
+
+    return rect;
+}
+
+/* map the cursor clip from MDT_RAW_DPI to MDT_DEFAULT coordinates */
+RECT map_clip_rect_raw_to_virt( RECT rect, UINT dpi_to )
+{
+    RECT pos = {rect.left, rect.top, rect.left, rect.top}, raw_union = {0}, monitor_rect;
+    struct monitor *monitor;
+
+    if (!lock_display_devices( FALSE )) return rect;
+
+    /* a clip that covers the server's raw rects of all monitors, as a cleared clip does, is the
+     * virtual screen; mapped through a single monitor it would not be, with several monitors */
+    LIST_FOR_EACH_ENTRY( monitor, &monitors, struct monitor, entry )
+    {
+        if (!is_monitor_active( monitor ) || monitor->is_clone) continue;
+        monitor_rect = monitor_get_raw_mode_rect( monitor );
+        union_rect( &raw_union, &raw_union, &monitor_rect );
+    }
+
+    if (EqualRect( &rect, &raw_union )) rect = monitors_get_union_rect( dpi_to, MDT_DEFAULT );
+    else if ((monitor = get_monitor_from_rect( pos, MONITOR_DEFAULTTONEAREST, 0, MDT_RAW_DPI )))
         rect = map_monitor_rect_raw_to_virt( monitor, rect, dpi_to );
     unlock_display_devices();
 
@@ -4631,6 +4743,7 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
     struct source *primary, *source;
     DEVMODEW *mode, *displays;
     HWND restorer_window;
+    HANDLE mutex = 0;
     LONG ret;
 
     if (!lock_display_devices( FALSE )) return DISP_CHANGE_FAILED;
@@ -4660,7 +4773,13 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
 
     /* use the default implementation in virtual desktop mode */
     if (is_virtual_desktop() || emulate_modeset) ret = DISP_CHANGE_SUCCESSFUL;
-    else ret = user_driver->pChangeDisplaySettings( displays, primary_name, hwnd, flags, lparam );
+    else
+    {
+        /* The desktop process can see the host's new mode before it is stored below. The mutex
+         * keeps its add_modes from taking that for a change no application made. */
+        mutex = get_display_device_init_mutex();
+        ret = user_driver->pChangeDisplaySettings( displays, primary_name, hwnd, flags, lparam );
+    }
 
     if (ret == DISP_CHANGE_SUCCESSFUL)
     {
@@ -4669,9 +4788,11 @@ static LONG apply_display_settings( struct source *target, const DEVMODEW *devmo
         {
             if (!source_set_current_settings( source, mode ))
                 WARN( "Failed to write source %u current mode.\n", source->id );
+            if (mutex) source_set_requested_settings( source, mode );
             mode = NEXT_DEVMODEW(mode);
         }
     }
+    if (mutex) release_display_device_init_mutex( mutex );
     unlock_display_devices();
 
     free( displays );
@@ -6253,6 +6374,14 @@ void sysparams_init(void)
         emulate_modeset = IS_OPTION_TRUE( buffer[0] );
 
 #undef IS_OPTION_TRUE
+
+    /* a compatdb.so rule wins over the registry */
+    switch (ntdll_get_compat_emulate_modeset())
+    {
+    case 1: emulate_modeset = TRUE; break;
+    case 0: emulate_modeset = FALSE; break;
+    default: break;
+    }
 
     /* CW Hack 24067: a compatdb.so rule is applied first, so it wins over
      * the AppCompatFlags layer below and over the manifest */

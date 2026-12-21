@@ -249,6 +249,10 @@ UINT macdrv_egl_init(const struct opengl_funcs *opengl_funcs, const struct openg
     macdrv_egl_driver_funcs.p_init_egl_platform = macdrv_egl_init_egl_platform;
     macdrv_egl_driver_funcs.p_surface_create = macdrv_egl_surface_create;
     macdrv_egl_driver_funcs.scale_virtualized_windows = TRUE;
+    /* The surface of a window of another process renders into a layer that the window's
+       process hosts (macdrv_client_surface_acquire_metal_swapchain), as Vulkan does. The
+       swapchain path would need that process to import IOSurfaces, which EGL cannot. */
+    macdrv_egl_driver_funcs.present_remote_windows = TRUE;
 
     *driver_funcs = &macdrv_egl_driver_funcs;
     return STATUS_SUCCESS;
