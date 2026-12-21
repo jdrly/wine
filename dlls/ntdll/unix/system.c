@@ -823,11 +823,13 @@ void init_shared_data_cpuinfo( KUSER_SHARED_DATA *data )
         features[PF_XMMI64_INSTRUCTIONS_AVAILABLE] = TRUE;
         features[PF_SSE3_INSTRUCTIONS_AVAILABLE]   = TRUE;
         features[PF_COMPARE_EXCHANGE128]           = TRUE;
-        features[PF_XSAVE_ENABLED]                 = TRUE;
         features[PF_RDTSCP_INSTRUCTION_AVAILABLE]  = TRUE;
         features[PF_SSSE3_INSTRUCTIONS_AVAILABLE]  = TRUE;
         features[PF_SSE4_1_INSTRUCTIONS_AVAILABLE] = TRUE;
         features[PF_SSE4_2_INSTRUCTIONS_AVAILABLE] = TRUE;
+
+        if (heat_hide_avx()) return;  /* I read the prefix switch before compatdb (#509). */
+        features[PF_XSAVE_ENABLED]                 = TRUE;
         features[PF_AVX_INSTRUCTIONS_AVAILABLE]    = TRUE;
         features[PF_AVX2_INSTRUCTIONS_AVAILABLE]   = TRUE;
 
