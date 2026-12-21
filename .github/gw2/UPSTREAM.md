@@ -1,0 +1,87 @@
+# My lines in upstream files
+
+Every line of mine in a file that athei's Wine has is a possible conflict when I rebase onto a
+newer engine, so a rebase starts here, and so does `MOVING.md`. A change that adds or removes a
+line of mine in an upstream file changes its row in this file.
+
+My own files (`dlls/ntdll/unix/heat*`, `dlls/winemac.drv/gcmouse_scale.h`, `surface_frame.h`,
+`nativefs*.h`, `dlls/mmdevapi/sessionnotify.h`) aren't listed. Issue numbers are in jdrly/gw2-on-mac. To list the hunks:
+
+```zsh
+git diff af7a71d3524 HEAD -U0 -- dlls server include | grep -E '^(diff --git|@@)'
+```
+
+## Hooks
+
+Calls into my files and the state they need. The Switch column names the switch each serves,
+without its `WINE_HEAT_` or `WINE_MACDRV_` prefix.
+
+| File | Function | What the hook does | Switch | Issue |
+|---|---|---|---|---|
+| `dlls/ntdll/Makefile.in` | `SOURCES` | Builds the six `heat*.c` | all `WINE_HEAT_*` | #40 |
+| `dlls/ntdll/unix/unix_private.h` | after `mutex_unlock` | Includes `heat.h` in every unix file | all `WINE_HEAT_*` | #40 |
+| `dlls/ntdll/unix/unix_private.h` | `server_async` | The pool forgets an event the server sets when the I/O ends | `EVPOOL` | #42 |
+| `dlls/ntdll/unix/loader.c` | `start_main_thread` | Calls `heat_init()` right after `load_compatdb()` | all `WINE_HEAT_*` except `NO_AVX` | #40 |
+| `dlls/ntdll/unix/system.c` | `init_shared_data_cpuinfo` | I check `heat_hide_avx()` before setting XSAVE, AVX, AVX2 and XState for x86 on Arm | `NO_AVX` | #509 |
+| `dlls/ntdll/unix/file.c` | `NtSetInformationObject` | The pool forgets a handle that may become inheritable | `EVPOOL` | #42 |
+| `dlls/ntdll/unix/registry.c` | `NtNotifyChangeMultipleKeys` | The pool forgets the event the server sets on a change | `EVPOOL` | #42 |
+| `dlls/ntdll/unix/socket.c` | `sock_ioctl` | The pool forgets the event the server sets on a socket event | `EVPOOL` | #42 |
+| `dlls/ntdll/unix/server.c` | `server_call_unlocked` | Snapshots the request before the reply overlays it, inside the ended-main-thread guard | `COUNT` | #60 |
+| `dlls/ntdll/unix/server.c` | `NtDuplicateObject` | Counts a close of the source in this process and clears its event mark, and the pool answers for a parked handle | `COUNT`, `EVPOOL` | #40, #42 |
+| `dlls/ntdll/unix/server.c` | `NtClose` | Counts the close and clears the handle's event mark, and the pool parks an event instead of closing it | `EVPOOL`, `COUNT` | #40, #42 |
+| `dlls/ntdll/unix/server.c` | `server_init_process_done` | Reapplies the game thread's Mach precedence if `init_process_done` changed it | `GAME_PRIO` | #453, #468 |
+| `dlls/ntdll/unix/sync.c` | `heat_inproc_sync_idle` (new) | Says whether no thread of this process holds the handle's in-process sync | `EVPOOL` | #42 |
+| `dlls/ntdll/unix/sync.c` | `NtCreateEvent` | Takes a parked event, offers a new one to the pool, counts creations | `EVPOOL`, `COUNT` | #40, #42 |
+| `dlls/ntdll/unix/sync.c` | `NtPulseEvent` | The pool forgets an event that may keep an untaken pulse | `EVPOOL` | #42 |
+| `dlls/ntdll/unix/sync.c` | `NtYieldExecution` | Times the yield, the `swtch()` call of WineHQ's `53ba24d` (ADR 0022) | `COUNT` | #40, #342 |
+| `dlls/ntdll/unix/sync.c` | `NtQueryPerformanceCounter` | Counts calls | `COUNT` | #40 |
+| `dlls/ntdll/unix/sync.c` | `NtAlertThreadByThreadId` | Counts alerts, times the wake call, and passes on the wake error so I can separate empty calls from other failures. Outside FEX, `heat.c` also records the call's site. With `ALERT_PARK` I wake only on the first source added to PARKING | `COUNT`, `ALERT_PARK` | #99, #365, #484, #517 |
+| `dlls/ntdll/unix/sync.c` | `NtWaitForAlertByThreadId` | Counts each call on entry, spins before the first sleep, outside the emulator, and times the sleeps. `heat.c` leaves FEX's own waits out of the entry count, the guest sleeps and their sites. I include `heatalert.h` for the optional wait on PARKING after the spin | `SPIN=lock`, `COUNT`, `ALERT_PARK` | #45, #99, #365, #517 |
+| `dlls/ntdll/unix/msync.c` | `msync_wait_single` | Times the sleep, and counts the sleepers on a semaphore | `COUNT`, `WAKE=skip` | #40, #99 |
+| `dlls/ntdll/unix/msync.c` | `msync_wait_multiple` | Times the sleep, and counts the contention bailout's unregister, which athei's msync makes since Mach9 0.4.0 | `COUNT` | #44, #99 |
+| `dlls/ntdll/unix/msync.c` | `signal_all` | Takes a semaphore release's count for `one` and `skip`, and times each wake call. Under `COUNT=detail` I sample remaining credits before each semaphore wake. `skip` decides by msync's reference count and this process's sleepers | `WAKE`, `COUNT` | #40, #99, #249, #484, #532 |
+| `dlls/ntdll/unix/msync.c` | `msync_release_semaphore_obj`, `msync_set_event_obj`, `msync_release_mutex_obj` | Pass `signal_all` its count (0 for an event or a mutex), and count releases and sets. With `SEM_ONE_SPIN` I try wait-free direct atomic handoff for `count == 1` before touching `sem->count` or calling `__ulock_wake`. Under `COUNT=detail` I record credits, prior count, multiple waiters and references | `WAKE`, `COUNT`, `SEM_ONE_SPIN` | #40, #99, #484, #519, #532 |
+| `dlls/ntdll/unix/msync.c` | after `struct semaphore`, `msync_abort_thread` | I include `heatsem.h` and drop claims held by a killed thread | `SEM_ONE_SPIN` | #519, #532 |
+| `dlls/ntdll/unix/msync.c` | `msync_pulse_event_obj` | Keeps a pulse that a spinner may take | `SPIN=event` | #45 |
+| `dlls/ntdll/unix/msync.c` | `heat_spin_objs` (new) | I spin on events and on a semaphore with precomputed tick budgets under `SPIN_ISB` | `SPIN=event`, `SPIN=sem`, `SPIN_ISB` | #45, #527, #532 |
+| `dlls/ntdll/unix/msync.c` | `msync_wait_objs` | Counts waits and wakeups, spins once before the first sleep, and with `one` a wait-all woken on a semaphore passes the wake on. With `SEM_ONE_SPIN`, a direct handoff returns `WAIT_0` immediately. Its three fixes are in the second table | `COUNT`, `SPIN`, `WAKE=one`, `SEM_ONE_SPIN` | #40, #45, #99, #519, #532 |
+| `dlls/ntdll/unix/signal_arm64.c` | `save_context`, `restore_context`, `NtSetContextThread`, `save_syscall_entry_frame`, `usr2_handler` | Uses `heat_cpsr_user_mask()` and `heat_restore_pstate()` so NZCV bits 26 and 27 stay in saved ARM64 flags when on | `APFLG` | #463 |
+| `dlls/ntdll/unix/thread.c`, `dlls/ntdll/unix/sync.c` | `create_server_thread`, `heat_alert_reset` (new) | I clear any old alert word before I start a thread with a reused ID | `ALERT_PARK` | #517 |
+| `dlls/ntdll/unix/thread.c` | includes | Includes `heatprof.h` | `PROF` | #43 |
+| `dlls/ntdll/unix/thread.c` | `context_to_server` | Uses `heat_cpsr_user_mask()` together with `cpsr_x64_only_mask` for ARM64 server contexts | `APFLG` | #463 |
+| `dlls/ntdll/unix/thread.c` | `pthread_exit_wrapper`, `spawn_thread` | Keeps the sampler's and game-thread watcher's lists of threads, and drops `game_prio` on target exit | `PROF`, `GAME_PRIO`, `COUNT` | #43, #468, #483 |
+| `dlls/ntdll/unix/thread.c` | `abort_thread` | Releases the game-priority mutex if a thread is killed mid-server call | `GAME_PRIO` | #453 |
+| `dlls/ntdll/unix/thread.c` | `set_native_thread_name` | Gives the counters the thread's name | `COUNT` | #99 |
+| `dlls/ntdll/unix/thread.c` | `NtSetInformationThread` | Records the base priority a thread sets for itself, for the spin's scope and `ABOVE_NORMAL` exclusion, and keeps the game thread's Mach precedence across priority and boost changes | `SPIN`, `GAME_PRIO` | #45, #453, #468 |
+| `dlls/winemac.drv/macdrv_main.c` | includes, globals, `setup_options` | Reads every `WINE_MACDRV_*` | all `WINE_MACDRV_*` | #57, #59 |
+| `dlls/winemac.drv/macdrv_main.c` | includes, the `nativefs` channel, globals, `setup_options`, `macdrv_init` | Reads the registry option `NativeFullscreen`, takes `warn+nativefs` for the Cocoa side and says "on" there (ADR 0026) | `NativeFullscreen`, a registry value | #422 |
+| `dlls/winemac.drv/cocoa_window.m` | includes: `nativefs_window.h` after the `WineContentView` interface, `nativefs_methods.h` inside `@implementation WineWindow` | Native fullscreen's decision, the window's fields for it and its methods | `NativeFullscreen` | #422 |
+| `dlls/winemac.drv/cocoa_window.m` | `createWindowWithFeatures:`, `setWindowFeatures:`, `setFrameFromWine:` | Record Wine's style and frame requests. While AppKit holds the window in its Space they apply neither, and the way out does | `NativeFullscreen` | #422 |
+| `dlls/winemac.drv/cocoa_window.m` | `setWindowFeatures:`, `setMacDrvState:`, `orderBelow:orAbove:activate:`, `doOrderOut`, `setFrameFromWine:`, `setMacDrvParentWindow:` | Ask the decision again at their end | `NativeFullscreen` | #422 |
+| `dlls/winemac.drv/cocoa_window.m` | `adjustFullScreenBehavior:`, `minimumLevelForActive:`, `window:willUseFullScreenPresentationOptions:` | FullScreenPrimary for a window that qualifies, the normal level in the Space, and the Space hides the Dock and menu bar | `NativeFullscreen` | #422 |
+| `dlls/winemac.drv/cocoa_window.m` | `sendResizeStartQuery`, `window:willUseFullScreenContentSize:`, `windowDidEndLiveResize:`, `windowWillResize:toSize:`, `windowWillStartLiveResize:`, `windowWillUseStandardFrame:defaultFrame:`, `windowDidResize:skipSizeMove:` | No query to the window's thread and no frame to Wine while the driver's transition runs or the window is in its Space | `NativeFullscreen` | #422 |
+| `dlls/winemac.drv/cocoa_window.m` | `doOrderOut`, `windowWillEnterFullScreen:`, `windowDidEnterFullScreen:`, `windowWillExitFullScreen:`, `windowDidExitFullScreen:`, `windowDidFailToEnterFullScreen:`, `windowDidFailToExitFullScreen:` | Start and end the driver's transitions, and take over the player's own | `NativeFullscreen` | #422 |
+| `dlls/winemac.drv/cocoa_window.m` | `validateMenuItem:`, `toggleFullScreen:` | The Window menu's full screen item and its shortcut work for the game's maximized fullscreen window, which the driver's own check refuses for a maximized window | `NativeFullscreen` | #435 |
+| `dlls/winemac.drv/cocoa_window.m` | `checkTransparency`, `macdrv_set_window_alpha` | Ask the decision again when the window became see-through or stopped being so | `NativeFullscreen` | #435 |
+| `dlls/winemac.drv/cocoa_app.m` | includes, `activeSpaceDidChange`, `cgDisplay:wasReconfiguredWithFlags:`, `applicationDidBecomeActive:`, `applicationDidResignActive:` | Every window asks the decision again, and after a display change waits a second first | `NativeFullscreen` | #422 |
+| `dlls/winemac.drv/cocoa_app.m`, `cocoa_app.h` | `windowDidChangeNativeFullscreen:` (new) | After a transition: the next mouse move absolute, the cursor clip, the levels and the cursor location assistance bit set again | `NativeFullscreen` | #422 |
+| `dlls/winemac.drv/cocoa_gcmouse.m` | `configure_mouse` | Scales the counts through `gcmouse_scale.h` and carries the fractions per mouse | `MOUSE_SCALE` | #59 |
+| `dlls/winemac.drv/surface.c` | `struct macdrv_window_surface`, `macdrv_surface_flush`, `macdrv_surface_destroy` | Keeps the IOSurface front buffer for an equal frame, and counts flushes on the `macsurface` channel | `SURFACE` | #57 |
+| `dlls/mmdevapi/audiosessionmanager.c` | includes, `struct session_mgr`, `ASM_Release`, `ASM_RegisterSessionNotification`, `ASM_UnregisterSessionNotification`, `AudioSessionManager_Create` | Keeps the manager's session notifications through `sessionnotify.h`, a fix without a switch (the second table) | none | #387 |
+
+## Fixes without a switch
+
+Changes to athei's or Wine's behaviour that are always on. I checked the "Upstream has it" column
+against athei/wine `af7a71d3524`, the commit of Mach9 0.7.0, on 2026-12-14.
+I dropped the AutoFill, Rosetta, yield, sleep, cursor warp, display mode and window restore
+backports. I use the engine's builtin unixlib lifetime handling (`a5c9836`) and keep my signal
+mask only for by-name loads and unloads. The initializer runs with the caller's mask.
+
+| File, function | What | Issue | Commit | Upstream has it |
+|---|---|---|---|---|
+| `dlls/ntdll/unix/msync.c`, `msync_wait_objs` | The wait-all's rollback releases only the mutexes this pass took | #44 | `f6097722b99` | no |
+| `dlls/ntdll/unix/msync.c`, `msync_wait_objs` | A relative timeout's deadline is computed before the first spin or sleep, not at the wait's start | #101 | `41ca59151dc` | no |
+| `dlls/ntdll/unix/msync.c`, `msync_wait_objs` | A wait-all that puts an object back wakes its waiters, all of them in every `WINE_HEAT_WAKE` mode since #249 | #219, #249 | `30c65fd5a6d` | athei: no |
+| `dlls/ntdll/unix/loader.c`, `load_unixlib_by_name` and `dlls/ntdll/unix/virtual.c`, `NtQueryVirtualMemory` | Block server signals across allocation, path lookup, `dlopen`, symbol lookup, failure cleanup and unload for by-name loads (ADR 0020) | #304, #367 | at merge | no |
+| `dlls/ntdll/unix/server.c`, `init_wineserver_port`, `server_init_process_done`, `wine_server_send_mach_port`, `server_call_unlocked`, and `thread.c`, `abort_thread` | I lock the prefix's Mach queue from the first send through the reply for startup and D3DKMT. I close the lock fd on thread abort too (`heatmach.h`, ADR 0006) | #513 | at merge | no |
+| `dlls/mmdevapi/audiosessionmanager.c`, `ASM_RegisterSessionNotification`, `ASM_UnregisterSessionNotification`, `ASM_Release`, `AudioSessionManager_Create` | A session notification registers and unregisters with `S_OK` instead of `E_NOTIMPL`: the manager keeps a reference until the unregister or its own release (`sessionnotify.h`, the hook above). An unknown pointer gets `E_INVALIDARG`. No session event is sent. In `mmdevapi.dll`, a PE file of its own (ADR 0025). Its test is `test_session_notification` in `dlls/mmdevapi/tests/render.c`, which the fork doesn't build, and `tests/gw2/sessions.c` | #387 | at merge | athei: no. WineHQ: no, master `ecca8e75524` on 2026-11-26 |

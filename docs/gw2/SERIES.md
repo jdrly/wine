@@ -1,0 +1,544 @@
+# My Wine fork as a patch series
+
+- Fork: jdrly/wine, branch `gw2-on-mac`.
+- I build on athei/wine `af7a71d3524` (wine-12.0-rc1-76), Mach9 0.7.0, protocol 996.
+- I verified the old inventory at `c574df23723` after putting #70 (`bb219181788`) in
+  `upstream-picks`. The 75 commits gave 195 slices. Both the series and its replay on
+  `501796b0ed1` gave the original tree `f0da01c554ab`.
+- I ported 21 commits in 18 topics. The engine now has `upstream-picks` (#55 and #70)
+  and `macdrv-restore`. I kept `win32u` and `macdrv-calls` out (ADR 0024).
+- I use the engine's builtin unixlib lifetime handling. My `dlopen-fix` protects the
+  by-name path. My `apflg` adds both hardware bits to Wine 12's user mask when enabled.
+  My `macdrv-surface` uses the engine's IOSurface copy and skips equal frames on request.
+- I keep the entire previous line through `c574df23723` under the second parent of the
+  engine move (MOVING.md §3b). I skip its 216 non-merge commits, including both
+  `upstream-picks` entries. The script skips merges itself.
+- In `avx-hide` (#509) I check `WINE_HEAT_NO_AVX` (off by default) in
+  `system.c`'s `init_shared_data_cpuinfo` through `heat_hide_avx()`. I can leave the
+  prefix's shared page at Wine 11.21's x86 feature set for FEX (ADR 0027).
+- In `mach-ports` (#513) I keep the startup port pair and `init_process_done` together
+  under a per-prefix lock in my `ntdll.so`. I take the same lock for D3DKMT Mach ports.
+  I run `startup.exe` once in matrix block 2 against Mach9 0.7.0's wineserver.
+- In `counters` (#483, #484) I use one game thread and epoch for sites and requests.
+  I count semaphore gaps, credits and wake outcomes and separate empty alert wakes.
+- In `spins` (#517) I read `WINE_HEAT_ALERT_PARK=1` once for the game, off by default.
+  After the spin I change an idle alert word to PARKING (8) and wait on that value.
+  An earlier source prevents the change. A later one changes the kernel comparison
+  and only the first calls wake. On timeout I clear just PARKING so a late alert stays
+  pending. On interruption I drain the sources and retry against the same deadline.
+  An inner FEX wait takes the outer marker too. I check for a deferred guest alert
+  after arming so an inner wait either leaves that alert or breaks the comparison.
+  I reclaim the word after exit or abort when I get the ID for a new thread, before
+  starting it. A late exit handler could otherwise erase the new thread's alert.
+  In matrix block 4 I compare `alert_wake_none` for 1,024 early alerts with and
+  without the switch, and run the alert races both with and without a lock spin.
+- In `spins` (#519) I read `WINE_HEAT_SEM_ONE_SPIN` once for the game. I accept 1 to
+  100 µs in decimal. Anything else leaves it off and keeps `WINE_HEAT_SPIN` intact.
+  When on, it replaces only the semaphore spin. I arm it after two successful single,
+  non-alertable, infinite waits on the same slot within 250 µs, if the thread comes
+  back within 100 µs. I exclude wait-all, shared slots and registered multiple waits.
+  I check the clock every 16 polls. I use 1,024 fixed buckets. Collisions can only deny a spin. I leave a bucket idle
+  for three times the claim duration (25% duty limit), at least 1 ms after a miss.
+  I drop the claim on a lost CAS, timeout of the spin budget, success or thread abort.
+  If an abort resumes the interrupted Unix call I let the claimant finish there.
+  The claimant takes no credit until the usual CAS wins. If it sleeps, it joins
+  `WAKE=skip`'s sleeper count with the usual barrier and kernel comparison.
+  With `WAKE=one` I sample the claimant before posting one credit. I omit the wake
+  only if the slot still looks local, has no registered multiple waiters and the
+  count after posting is zero. Another post has its own wake and a wait-all rollback
+  still wakes everyone. The producer never waits.
+  With `COUNT=1` I compare `sem1_claim`, `sem1_hit` (the CAS won), `sem1_miss`,
+  elapsed `sem1_ms` including preemption, and `sem1_skip_wake` (confirmed zero)
+  against #484's wake counts and worker CPU time. Counting gives a claimant more
+  time to win before the producer checks for zero. I compare counted runs together.
+  In matrix block 4 I check cancellation and duty, report wakes separately for one
+  and four workers and require fewer wakes across the two bursts together.
+
+- In `spins` (#527) I use `WINE_HEAT_SPIN_ISB=1` on arm64 to pause with `isb` and
+  check `cntvct_el0` every 16 turns. I round the budget up to ticks with the cached
+  Mach timebase. Even at 1,000,000 ns, multiplying by a 32-bit denominator and
+  adding the numerator fits in 52 bits. I add the ticks to a raw counter sample
+  and check the unsigned difference against half the counter range so the deadline
+  can wrap. With the switch unset or zero I keep `yield` and check `heat_now()` as before.
+- In `spins` and `counters` (#532) I align `struct heat_sem_bucket` to 128 bytes and
+  replace post-hoc `heat_sem_consumed()` with wait-free direct atomic handoff
+  (`IDLE -> WATCHING -> HANDED`) for `count == 1`, preserving exact max-count overflow
+  and `prev_count` semantics. A hit skips touching `sem->count` and skips `__ulock_wake`
+  completely with zero spinner-caused spurious wakes; `count > 1` takes the normal
+  release path while the watcher never steals from `sem->count`. Timeout cancellation
+  uses a single `CAS(WATCHING -> IDLE)` and consumes `HANDED` if a producer won the
+  race. I drop the 3x hit-rest and per-thread 250/100 us gates in favor of 0 rest on
+  hits and a 150 us per-bucket cooldown after 4 consecutive misses, checked with
+  relaxed loads before claiming. I precompute tick budgets in `heat_init()` so
+  `HEAT_SPIN_ISB` reads `cntvct_el0` once on spin entry with zero 64-bit divisions and
+  no `heat_now()` calls, converting elapsed ticks to ns only when counting. I collapse
+  `heatalert.h` to a single `CAS(0 -> PARKING)` fast path, add `wlock=<us>` in
+  `WINE_HEAT_SPIN` for `ABOVE_NORMAL` worker lock spins when `lock` leaves them out,
+  and keep `WINE_HEAT_COUNT=1` lean by recording a thread's first 64 sites of each
+  kind then sampling `heat_site()` 1 in 31, and gating per-release/per-wake producer
+  breakdowns, `heat_gap_record()` and `SEQ_CST` `would_skip_zero` behind
+  `WINE_HEAT_COUNT=detail`.
+
+## Historical topic decisions on Mach9 0.4.0
+
+I wrote the tables below against `c8d41f337ee` (#55) on 2026-11-26 and added later
+decisions through #70. The counts and drop trials describe that line. For the current
+hooks and defaults I use `UPSTREAM.md` and `SWITCHES.md` under `.github/gw2/`.
+
+How to read the columns:
+
+- **Fork default** is what the code does with the variable unset.
+- **0.2.1** is what my app's 0.2.1 does in a release build. *Set* means the app writes the
+  variable, in the game's compatdb rule or the session's environment. *Shipped, unset* means the
+  code is in the file 0.2.1 installs and the fork default applies. *Not in use* means nothing a
+  player runs reads it. 0.2.1 installs my `ntdll.so` at `43e22bd` and my `winemac.so` and
+  `win32u.so` at `5e7bde7`.
+- **App** is where my app's `arm64` branch names the variable. *Release* is a row or a line a
+  release build writes when its setting asks for it, for the files that read it. *Dev list* is a list only a development build reads. Dropping a switch the release
+  or the dev list writes takes away what that row does. The app leaves out a switch the file
+  doesn't have and goes on.
+- **Verdict.** A drop is a proposal, and I decide each one. Everything that never became a default
+  and has no note against it is "decide", with the open case named.
+
+| Topic | Commits | What it does | Switches (fork default) | 0.2.1 | App | Evidence | Verdict |
+|---|---|---|---|---|---|---|---|
+| `ci` | 18 | The `GW2` workflow: builds my two files on the engine's commit, compares each object with the engine's file, publishes the assets, and decides which tests a change runs. Since #323 a pull request picks blocks 4 to 6 and the two broken builds by the paths it changes (ADR 0012), one with only Markdown builds nothing, and every push runs every test | none | not in use | no | n/a | **keep.** CI |
+| `tests` | 11 | Commits made for `tests/gw2`, most of them with CI or doc lines as well: the leftover-process check, arcdps's crash window through `rundll32`, the mode-set and debugger-attach tests (gone in #323: both fixes are the engine's own since 0.4.0), and how the matrix runs | none | not in use | no | n/a | **keep.** Tests |
+| `docs` | 4 | `AGENTS.md`, `SWITCHES.md`, `UPSTREAM.md`, `MOVING.md`, this file and the ADRs. The backfill brought 0001 to 0014 and 0017. The other ADRs came with their pull requests, and the rules put them here | none | not in use | no | n/a | **keep.** Docs |
+| `engine-pins` | 1 | `f709c4cc012`: the values tied to Mach9 0.4.0 (`BASE_COMMIT`, the FEX pin of the sampler, the request list, the tests that must fail under the engine's file) | none | shipped | no | n/a | **keep.** Each move writes it again, per `MOVING.md` section 3 |
+| `heat-core` | 2 | `heat.c`, `heat.h` and `heat_private.h`: the switch parser, the process filter and the hooks' shared state. Its two commits are the split into one file per switch family (#27) and the smaller hooks (#38) | `WINE_HEAT_EXE` (`Gw2-64.exe`), `WINE_HEAT_LOG` (`/tmp`) | `WINE_HEAT_LOG` set with Debug logging | Release: `WINE_HEAT_LOG` | Every `WINE_HEAT_*` topic needs it | **keep.** Always there |
+| `counters` | 4, plus 2 after the table's head | Per-thread counters, validated two-address lock/wake call sites (and game-thread sites via the watcher under `WINE_HEAT_COUNT=1`, #483) and the game thread's server requests by name, written to `heat-<pid>.log` and `heat-requests-<pid>.log` | `WINE_HEAT_COUNT` (off), `WINE_HEAT_DUMP_MS` (5000, tests only) | `WINE_HEAT_COUNT=1` set with Debug logging, which is off in a release | Release: `WINE_HEAT_COUNT`. The session report reads the file | The triage of 2026-11-25 took its yield and native-exit numbers from it | **keep.** Diagnostics the app reads |
+| `job-wakes` | 2 | A semaphore release of count n makes at most n wake-one calls, and a release of a semaphore only this process uses, with no thread of it asleep on it, can make none (#2, #48) | `WINE_HEAT_WAKE` (off) | set, `one,skip` (the *Job wakes* row, on) | Release | On 0.1.x the game thread's kernel time went from 6.0 to 2.9% of a core and lock waits from 75 to 25 ms a second (`heat-locks-2026-10-29.md`). The first arm64 session spent 6.7% of the game thread on waking workers (ADR 0005) | **keep.** A release default |
+| `event-pool` | 2 | Reuses the events GW2 creates and closes 2,500 times a second (#4) | `WINE_HEAT_EVPOOL` (off) | set, `1` (the *Event pool* row, on) | Release | On 0.1.x server calls fell from 86 to 4 ms a second, about 4 FPS at the busy spot (`heat-workers-2026-10-28.md`) | **keep.** A release default |
+| `msync-fixes` | 3 | Three fixes to athei's msync without a switch: the wait-all's rollback, the timeout's deadline, and the wake after a put-back (#3, #22, #36) | none | shipped, always on | no | `UPSTREAM.md`'s second table. athei took four of my fixes with 0.4.0 | **keep.** Always on |
+| `spins` | 1 | Spins before a lock sleep, an event sleep and a worker's semaphore sleep (#12) | `WINE_HEAT_SPIN` (off), `WINE_HEAT_SPIN_PAUSE` (32) | shipped, unset (the *Faster locks* row, off) | Release row, off. Dev list: the row on, and a line with `sem=5:game` | Natively a hot lock gains 39 to 45% at 12 to 15% more CPU (`heat-r7-2026-11-04.md`). On 0.1.x the `game` scope never spun on the game thread (`perf-review-2026-11-10.html`). On 0.2 the row waits for a session with more hits than misses, which hasn't happened (ADR 0005, #105) | **decide.** Never a default. The open case is #105's session |
+| `sampler` | 3 | Samples the game thread by x86 address under FEX and reads FEX's counters (#13, #24, #28) | `WINE_HEAT_PROF` (off), `WINE_HEAT_PROF_HZ` (1000), `WINE_HEAT_PROF_THREADS` (game thread), `WINE_HEAT_PROF_FEX` (the engine's FEX) | shipped, unset. `WINE_HEAT_PROF_FEX` set while my FEX is in place | Release: `WINE_HEAT_PROF_FEX`. The app also looks for `WINE_HEAT_PROF` and `WINE_HEAT_CONTROL` in my own rules | The game thread's split by address (`game-thread-breakdown-2026-10-31.md`, on 0.1.x) and the FEX time question (`fex-jit-time-2026-11-13.md`). #175 and #176 want it again | **decide.** A diagnostic, never a default. It is the costliest one to carry: its FEX pin and layouts follow every engine (`MOVING.md`), and my FEX fork's `GW2Contract.h` exists for it. I'd keep it while #175 and #176 are open |
+| `game-prio` | 2, after the table's head | Finds the active game thread (busiest unnamed non-`ABOVE_NORMAL` thread started in the exe) and keeps its Mach `THREAD_PRECEDENCE_POLICY` importance at least 9 (Wine's HIGHEST, above GW2's `ABOVE_NORMAL` job workers at 5) across in-process priority and boost changes, restoring the old target on handoff (jdrly/gw2-on-mac#453, #468) | `WINE_HEAT_GAME_PRIO` (off) | not in 0.2.1 | not yet | GW2 leaves its game thread at `NORMAL` (importance 0) while putting its job workers at `ABOVE_NORMAL` (importance 5) | **keep.** Opt-in switch |
+| `apflg` | 1, after the table's head | Adds Apple hardware AF (NZCV bit 27, `0x08000000`) to the ARM64 user CPSR mask alongside PF (bit 26) and clears it from the host mask so signals, exceptions and thread contexts preserve bit 27 (jdrly/gw2-on-mac#463) | `WINE_HEAT_APFLG` (off) | not in 0.2.1 | not yet | Needed for hardware AF preservation under FEX on Apple Silicon (#463) | **keep.** Opt-in switch |
+| `dlopen-fix` | 1, plus 1 after the table's head | ntdll's `dlopen`, `dlsym`, `dlclose` and `load_unixlib_by_name`'s allocations run with the server's signals blocked, so no thread is suspended inside dyld's or malloc's lock, and `virtual_mutex` isn't held across `load_builtin_unixlib`'s `dlopen` and fresh-load `dlsym` or `release_builtin_module`'s `dlclose` and `free` (#52, #367) | none | shipped, always on | no | It fixed Steam's web helper hanging at its first start (#304, 0.2.0's notes). #367 masks `load_unixlib_by_name`'s allocations, moves `release_builtin_module`'s `dlclose` and `free` and `load_builtin_unixlib`'s fresh-load `dlsym` outside `virtual_mutex`, and samples unexpected test timeouts on the runner; the 1-in-35 `dlsuspend` hang isn't confirmed from a captured stack yet | **keep.** Always on |
+| `upstream-picks` | 1, plus 1 after the table's head | Upstream changes ahead of athei's next base (#55, #488): in #55, athei's `5466044` turns AutoFill off for the input context, WineHQ's `dedead4` compiles the Rosetta workaround for x86_64 only, `53ba24d` yields with `swtch()`, and `48d67d3` makes a finite, nonzero sleep that isn't alertable a `nanosleep`, without the yield and `select()` before it, moving my yield timer into the `swtch()` branch (ADR 0022). In #488, athei's `aff368e` (`429b83995c9`) keeps an odd cursor position after a warp in retina mode (`mouse.c`) and `db6c3d1` (`b603f223093`) changes display modes without capturing the displays so Command-Tab still works (`cocoa_app.m`) | none | not in 0.2.1 | no | ADR 0021: the game thread yields 336 times a second at 0.31 µs, so `swtch()` can't save more than 0.1 ms a second. My trace of 2026-11-20 has a `com.apple.SafariPlatformSupport.Helper` next to the game, which AutoFill starts. `aff368e` and `db6c3d1` fix retina cursor warp readback and display-capture Command-Tab lockouts ahead of Mach9 0.6.0 | **keep.** Always on. A pick the new base has verbatim goes empty at the next move (like `aff368e`); `#488`'s `cocoa_app.m` hunk conflicts once in `applicationDidResignActive:` because its context was adapted for `501796b0ed1` (take the new base's version, which already carries `db6c3d1`), and the timer's move stays with my hook |
+| `macdrv-surface` | 1 | Cocoa gets a copy of each GDI window frame and no frame equal to the last (#14) | `WINE_MACDRV_SURFACE` (off) | shipped, unset (the *Launcher frames* row, off) | Release row, off. Dev list: the row on | On 0.1.x the same fix ended the launcher's blank frames and took `Gw2-64.exe` from 117 to 36% of a core (`launcher-fix-2026-10-28.md`). On 0.2 the row waits until I've looked at the launcher on three starts (#105) | **decide.** Never a default on 0.2. The open case is #105 |
+| `macdrv-mouse-scale` | 1 | A factor on the GameController mouse's counts (#18) | `WINE_MACDRV_MOUSE_SCALE` (1) | set while *Mouse-look speed* isn't 1 and *Raw mouse-look* is on | Release | A player's setting | **keep.** A release row writes it |
+| `macdrv-restore` | 1 | A restored window becomes the foreground window before it is activated (#31) | none | shipped, always on | no | #160. WineHQ has it as `ede017e2b24`, so it goes empty on a base that has that commit | **keep.** Always on |
+| `mmdevapi-sessions` | 1, after the table's head | `IAudioSessionManager2`'s session notifications register and unregister with `S_OK` instead of `E_NOTIMPL`, so NAudio doesn't throw from its finalizer and end Blish HUD (jdrly/gw2-on-mac#387). In `mmdevapi.dll`, my one PE file (ADR 0025) | none | not in 0.2.1 | not yet: the app installs no PE file of mine | Blish HUD's test 1 on 0.2 died within 5 s on the finalizer's `NotImplementedException` (workspace `advisor-plans/2026-11-27-blish-hud/TEST1.md`) | **keep.** Always on, a fix without a switch (ADR 0006) |
+| `macdrv-nativefs` | 2, after the table's head | With `NativeFullscreen` set, the game's borderless window that covers one screen goes into a fullscreen Space of its own and out again, ported from SWTOR on Mac (jdrly/gw2-on-mac#422, ADR 0026). Since #435 a maximized one counts too when it is opaque and can activate the app, as I take GW2's DX11 Fullscreen to make it, and under `warn+nativefs` a `NATIVEFS: facts` line says why a window doesn't qualify. The decision and the window's side are in `nativefs*.h`, with hooks in `cocoa_window.m` and `cocoa_app.m` | `NativeFullscreen`, a registry value (off) | not in 0.2.1 | Release, from 0.2.2.1: *Native fullscreen (own Space)*, off by default (jdrly/gw2-on-mac#423) | SWTOR on Mac's option of the same name (jdrly/swtor-on-mac#127) | **keep.** A player's setting |
+| `kept-0.3.1-history` | 87 | athei's 34 commits of the 0.3.1 base and the 53 on them (50 mine, 3 of his fixes picked early), reachable under the merges | n/a | n/a | n/a | n/a | **keep as history.** Not replayed. Its content is in the 59 |
+| `engine-move-merges` | 2 | `9bcdcdd3048` and `5e7bde79c2a`, both with `d377654f9d1`'s tree | n/a | n/a | n/a | n/a | **keep as history.** No tree effect |
+
+Sum: 18 + 11 + 4 + 1 + 2 + 4 + 2 + 2 + 3 + 1 + 3 + 1 + 1 + 1 + 1 + 87 + 2 = 145, and the 3 commits
+of the two dropped topics below make 148.
+
+### Dropped
+
+A dropped topic's commits stay in `gw2-on-mac`'s history. The commit that drops it takes the
+topic's name in `series-topics`, so the topic's series commit adds and removes the same lines and
+comes out empty, and a replay has nothing of it to pick. Its CI, test and doc lines go the same way
+through the rules.
+
+| Topic | Commits | Dropped | What it did | Why | The drop's commit |
+|---|---|---|---|---|---|
+| `macdrv-calls` | 2 | 2026-11-27, jdrly/gw2-on-mac#374 (ADR 0024) | Nothing went to the Cocoa main thread for an unchanged view or cursor clip, and a synchronous call woke its caller without a byte in the event pipe (#23, jdrly/gw2-on-mac#62). `WINE_MACDRV_VIEW`, `_CLIP`, `_CALL`, `_DRAIN` | With the switches off, the view update is 0.6 ms of the game thread a second, and `macdrv_ClipCursor` has no sample. The stall it was written for was never measured | `9bbadf103a5`, takes `macdrv-calls` |
+| `win32u` | 1 | 2026-11-27, jdrly/gw2-on-mac#374 (ADR 0024) | My build of `win32u.so`: `SetCursor` answered an unchanged cursor from shared memory, and an empty `PeekMessage` could skip its yield (#20, jdrly/gw2-on-mac#61). `WINE_WIN32U_SETCURSOR`, `WINE_WIN32U_PEEK_YIELD` | With the switch off, the cursor requests show no sample in 20.5 s. It was a third file in every process, and the one the next base changes first | `9bbadf103a5` (`dlls/win32u/* win32u` places its `dlls/win32u` lines here) |
+
+Left out together, the two replay clean onto `501796b0ed1`: 19 series commits clean and 2 left out,
+tree `ffa1a39f6d22`, which is `94c8b311781` with the two topics' series commits reverted. The
+drop's commit is that tree's source, plus the switch lines in `macdrv_main.c` and the tests, CI
+and docs of both.
+
+The research notes named in the table are in my workspace's `docs/research/`.
+
+### For me to decide
+
+No Wine topic is a proposed drop. Three are open: `spins` and `macdrv-surface` (both wait for
+#105's session) and `sampler` (I'd keep it while #175 and #176 are open). `macdrv-calls` and
+`win32u` were dropped on 2026-11-27.
+
+### What a drop costs
+
+Each line is the series replayed onto `501796b0ed1` with one topic's commits left out, on
+2026-11-26:
+
+| Topic left out | Result |
+|---|---|
+| `macdrv-surface`, `macdrv-calls`, `win32u`, `macdrv-mouse-scale` | clean, each alone |
+| `upstream-picks` | clean. Case 6 of `tests/gw2/timers.c` stays in `tests` and expects the new sleep, so without the topic it fails: the old sleep path yields once more per sleep of 1 ms |
+| `sampler` | one conflict hunk, in `thread.c`, in `heat-core` part 2 |
+| `spins` | conflicts in `sampler` (`thread.c`), `heat-core` part 2 (`msync.c`, `sync.c`, `thread.c`) and `msync-fixes` part 2 (`msync.c`). The prototype prints 7 conflict blocks over the three, and some of them are an earlier topic's conflict seen again in a file it left marked |
+
+A clean drop of a topic with a switch still leaves the switch's lines in `macdrv-options` or `heat-core`, which read a
+variable nothing acts on. They go in a small commit after the drop. Whether the rest builds
+without the topic is the first run's answer after the drop.
+
+## The original series branch on 0.4.0
+
+The commits that aren't merges and aren't in a skipped topic are cut by the rules below: a commit's
+files under a rule's paths go to that rule's topic, whatever the commit's own topic, so the CI,
+test and doc lines of a feature commit land in `ci`, `tests` and `docs`. Then the slices are
+picked onto the base topic by topic, in the order below (greedy): per round and topic, a topic
+takes its slices until one doesn't apply yet, and the rest wait for the next round. A topic that
+needs another topic's lines first gets a second commit further down.
+
+| # | Series commit | Commits it takes slices from |
+|---|---|---|
+| 1 | `ci` | 39 |
+| 2 | `heat-core` | 9 |
+| 3 | `job-wakes` | 2 |
+| 4 | `msync-fixes` | 1 |
+| 5 | `event-pool` | 3 |
+| 6 | `spins` | 2 |
+| 7 | `sampler` | 5 |
+| 8 | `counters` | 6 |
+| 9 | `upstream-picks` | 1 |
+| 10 | `macdrv-options` | 3 |
+| 11 | `macdrv-surface` | 1 |
+| 12 | `macdrv-mouse-scale` | 1 |
+| 13 | `macdrv-calls` | 2 |
+| 14 | `macdrv-restore` | 1 |
+| 15 | `win32u` | 1 |
+| 16 | `tests` | 39 |
+| 17 | `docs` | 15 |
+| 18 | `heat-core` (part 2) | 5 |
+| 19 | `msync-fixes` (part 2) | 2 |
+| 20 | `dlopen-fix` | 1 |
+| 21 | `job-wakes` (part 2) | 1 |
+
+That is 18 topics: 17 of the table's, and `macdrv-options`, which holds `macdrv_main.c` so a Mac
+driver topic can be left out without a conflict in the file that reads every `WINE_MACDRV_*`
+switch. `engine-pins` has no commit of its own, because the rules put its lines in `ci`, `tests`,
+`docs`, `sampler` and `counters`. Rows 18 to 21 apply only after the rows above them: they edit
+lines in `msync.c`, `sync.c`, `server.c` and `loader.c` that other topics wrote first. Each series
+commit's message names its topic in `Series-Topic:` and lists the `gw2-on-mac` commits it is made
+of.
+
+Onto athei's `arm64-patched` at `5466044bde5`, the tip of 2026-11-25, all 21 apply clean.
+
+## Machine blocks
+
+My workspace's replay script reads these blocks by their fence label. Paths are globs where `*`
+matches `/` too, and the first rule that matches wins.
+
+```series-topics
+6e14a17e88bbb6f93b5c9ad720ad58397ce455bb kept-0.4.0-history
+0c5031dbc09e021d8762051c9b4e889c1c9327c1 kept-0.4.0-history
+1c08a4fbc176dfc5446b43e57f810f6f570a45c4 kept-0.4.0-history
+3e34ade105ef0d2918b7038bee92e0e0dd0f82f3 kept-0.4.0-history
+6dd879b8e841503ad5d2c602a247a90a0f94183e kept-0.4.0-history
+4bb74d836a1703d7decc8193a75b1cf2e01ef3ef kept-0.4.0-history
+6639657b2414efe0301fbf059255c6305d2738a7 kept-0.4.0-history
+959be339348bd728a231925c7a6bb053e1ea68db kept-0.4.0-history
+353d995a733c2b57b04160cb3b6e40a401418a10 kept-0.4.0-history
+70b2f66d2599355c2cb7ef9efba7e2a839e494e4 kept-0.4.0-history
+cf8b5960761df332a05c1001f4d8781bfbc50ef5 kept-0.4.0-history
+bd69e214678be99774c018a61f8b73de3a6f0ef9 kept-0.4.0-history
+7b73e208352db20f03a4daf6d407704c9b9aafc7 kept-0.4.0-history
+01e839961ecdb1f3fd0f3e557d47d015a6409446 kept-0.4.0-history
+63f52d4f296a5a358afdbc051239fc2b687845eb kept-0.4.0-history
+eebdb27a0e08e809a3aa382b713d5d32cb7a1ca5 kept-0.4.0-history
+d7d3ecde8afefd9364e659051829282e6249839d kept-0.4.0-history
+7e046c91ce3239b7ef59d215ba67231f36d194a6 kept-0.4.0-history
+8d4173524fc76ac91e837841d74d5af057855fcf kept-0.4.0-history
+08f57c0bab15eab9f2f79b69aca2fc2cfd182e72 kept-0.4.0-history
+eb4837e44653273615e65146e602a6c371db4394 kept-0.4.0-history
+26853fa6b15ce380cf0210c698ef69433b56adde kept-0.4.0-history
+e6c1f8d7b6dcf4aa2a831b7a6c00b5921310456c kept-0.4.0-history
+e225de134e09da6c9a54c3900627f7c65411b2b5 kept-0.4.0-history
+566d28fe479cf034ac01d20c26437a05778b2907 kept-0.4.0-history
+ea7559ad24354228ceb63cc05e7566c67bd6542d kept-0.4.0-history
+5a5957fa3f65e340a4ce472a6ab27bb14eb026c5 kept-0.4.0-history
+f41800347000fecb1d940bd93e602808f0914a2e kept-0.4.0-history
+4785211c9ed8171a2a2f6f2c79d7008cbc50a75a kept-0.4.0-history
+02d739ffb94e91529ea8e0e8720ab1bb43f16490 kept-0.4.0-history
+44578c7296512b57384f3a5e3872bb908159718d kept-0.4.0-history
+7fa60f574cf9ff3e7a4e866c763fa961c4d81b79 kept-0.4.0-history
+ed2ff42d26d3540ee04b68fc92cf4cf62a63744a kept-0.4.0-history
+4fc900cc21678362afed8d2fd2ed253acd296cf8 kept-0.4.0-history
+8a2cfa4927f2ccf318df565391b3aeb567b237f0 kept-0.4.0-history
+2315ad473d6a1e3b80992dd5ff875823259df7a7 kept-0.4.0-history
+a48ac7a01eeb7be5a9fe56708e9a5f66c064eebe kept-0.4.0-history
+85b5f40439403ce2505b4e3a1e6f6e03363700fa kept-0.4.0-history
+68ba63608bfb41507b01f512de545c410c8fd1ef kept-0.4.0-history
+0e76c397ea21d088d4d0c712e4577c019eaba59e kept-0.4.0-history
+fe6a567bf63713ac7786ba702050812e77980c4b kept-0.4.0-history
+0a62fa548a90d565cfb4933302dbc3faaad77fcf kept-0.4.0-history
+dbf65222f89cc89ebd5ceed8704f5d52e2f5eaa5 kept-0.4.0-history
+d39d8ae5dc4cbb07279e6ba9eda6f2c14e8b0e13 kept-0.4.0-history
+d8465c5c039fb2794078caa9e05f7558a41bb8ed kept-0.4.0-history
+9109279c742acd5fab93684693a049f0b240159d kept-0.4.0-history
+dc0de4c31c304ff861a2b727c430b3f3a6c2a1d4 kept-0.4.0-history
+787cd15bac9ba71d6f705221614ae971289291e1 kept-0.4.0-history
+93e47dbe874b806d6a34400150685dfbb9a43068 kept-0.4.0-history
+855e5037776c1349c87792abdcce629fcf07e8cb kept-0.4.0-history
+f7a2ed8c8a4c172c07b331cc34ddcfb27cf235ee kept-0.4.0-history
+f945c2cf8a1c48dd56f448c4f747848858d33212 kept-0.4.0-history
+3769e01ca41a8112463e6f40594277735ca1e221 kept-0.4.0-history
+501796b0ed15759127c2a5f415d31570cdee34f3 kept-0.4.0-history
+ce7fd783e3bb29a0153188b31dac337ef1a9cc17 kept-0.4.0-history
+ce040beff191d80d1577918a4a66f040a0e5d38f kept-0.4.0-history
+e81da113fde21fe4b9e700ed57ee7f669729681e kept-0.4.0-history
+b84839b8477ec9b54f6efc13b93829fcf67a7683 kept-0.4.0-history
+7852d5024506916bff8d81cfcfeb680fae107308 kept-0.4.0-history
+ba52d6f2f804f1af56050cd3a0b0b549ea51f8c2 kept-0.4.0-history
+911a658d7ee6758e8fb4790cda842419fef3256e kept-0.4.0-history
+c6060f6028ed9f156a3f4b7150ddc19a21f11c1c kept-0.4.0-history
+abfdb233b7b5d7e1f6c15593a706faae0ee4ecc4 kept-0.4.0-history
+0868c214fd5a64b6a66e4ccf7b59a29824d6303e kept-0.4.0-history
+e605aa72e0ca886b63001cac2d7b86121d04bd88 kept-0.4.0-history
+cd781e42de04e7a64f2fb777e48cec69641db29a kept-0.4.0-history
+03f83f03340a06a6b03ea2ec967c15987bc3163f kept-0.4.0-history
+d2c66daaf10553865861349e920113bcb48f66af kept-0.4.0-history
+e28f8ece5ec67e502032c3084188c5c3593aea9c kept-0.4.0-history
+cb454608a28a4167aac2d8674f027cf90d2de377 kept-0.4.0-history
+7b2d968412d56f5796ec9d210875af4ae99bf22b kept-0.4.0-history
+1243c26fee1397a03e0c0c10cd6e751bf7391814 kept-0.4.0-history
+4b08126887d223156725b4146b1725fe9b426867 kept-0.4.0-history
+9d27908697a319b9fd48bcb834d2fa4b20a0a4a9 kept-0.4.0-history
+29eae08c7884e3c40b106f23296b4feec160dd1f kept-0.4.0-history
+d49586f7bc6fb8649f19a5ff9e97bd0dff0d9e32 kept-0.4.0-history
+6860c47cf7a804d1f083a97d5d3e1ec7de1ed0d8 kept-0.4.0-history
+3ce1c9ff6120bd6aee517ae774cb7ad18996353f kept-0.4.0-history
+e990b74e8ca34b8b673d5db73eade9b330a3a96e kept-0.4.0-history
+45a316f14cdc8ddf8826e27d8901739de268d13d kept-0.4.0-history
+2d4b1172acd7308341de2d025a8f151fe6c14aa2 kept-0.4.0-history
+7b566fdae7d068795880827d1cda24a1cf696cd6 kept-0.4.0-history
+53095008e2385588cc1d58a1109b2aad8c416c22 kept-0.4.0-history
+f8165d5df4351f065708733c79eb58135ac7fbce kept-0.4.0-history
+2d4007c5cd6a419e427084180a7f6ef66d5909b8 kept-0.4.0-history
+1c3a4c523756d92d5c7644a9c36a5b577de1b426 kept-0.4.0-history
+833419664604196d5b75ea083248b7314382193f kept-0.4.0-history
+2e880b4f36019f33c0e86de3dfa3b24636ab9da7 kept-0.4.0-history
+ddd71529d531e2095c4180c0bf95f317275d7f52 kept-0.4.0-history
+a986cf29d9186ca6f2ddb7997b9756dfa0c83391 kept-0.4.0-history
+2622db762cced829038a8b8e22484e9d624f49df kept-0.4.0-history
+832bad20698f9b255cec6a0b6992381e24e4b24c kept-0.4.0-history
+6cb27a4e37f015bbca108521b0a01e1e53e58a3f kept-0.4.0-history
+aab554f0c2eb4d2ab429cf772e6265ec1cccc045 kept-0.4.0-history
+6ad945df4ac0b6685a9debacc949273c12dfb74e kept-0.4.0-history
+41ce92970dc3374f77759e2031429644cde50af3 kept-0.4.0-history
+056c2843382da3ca48b1bed24ee51b26733c332a kept-0.4.0-history
+4c5b18099596e590dc701f2ddd6f2e5f853daad8 kept-0.4.0-history
+915a55ea7bf5e1d91c21f94f82c0222122c76820 kept-0.4.0-history
+3a891dc144c66b8bf0c30d919ccae69750f7fbbb kept-0.4.0-history
+4e625a2756e7763ebf59b469d46411e2ad452d16 kept-0.4.0-history
+af2deec54242e57516593f116f89be02839e6eb9 kept-0.4.0-history
+2539e95c96850e26cc61f601959e3d3499d53e68 kept-0.4.0-history
+36a40c29fbd283acc74397ab7286abd441dcd138 kept-0.4.0-history
+f709c4cc012aac39c068712811495794e1b5e665 kept-0.4.0-history
+1d7f76939208e0d7f6e7c4b19f5659f2f171bca0 kept-0.4.0-history
+f61569d1fa5fd946747a692aa1ce231c9a265713 kept-0.4.0-history
+fee426fb73860a6d1661efeb58821dcbb1f80d31 kept-0.4.0-history
+d377654f9d1fce4e14d8045bac641487e67e57dc kept-0.4.0-history
+82619942fd5a16c4c171c0e2f8a857566443710f kept-0.4.0-history
+c80227811cd7d066f2545d4c35e0dcec7c964a6b kept-0.4.0-history
+99e5377924f2af7b0d8511f207a0ed108e7e0512 kept-0.4.0-history
+684731797b1d92a1e635fe22ce76a3c73ccac6e4 kept-0.4.0-history
+2801791df0ecdb84475ebeedd26ce049ebad2919 kept-0.4.0-history
+6fc9a25f932551f415936d5b65ce0af7f1594163 kept-0.4.0-history
+a9ffb3d78947d5f852e56275cac08f6d7b4a86ec kept-0.4.0-history
+729b21e4f6a90a5b98928897749b5dbfc08b49dd kept-0.4.0-history
+d77bb4c3c36ff8050886ab09e4dfed1169494eb4 kept-0.4.0-history
+0ae2cd6ac966b363b4ec83ee1d3d8428845c8717 kept-0.4.0-history
+f6a80b4920fb32b5623c3e188d49c1f43eb9f06a kept-0.4.0-history
+82f5a15e1e3a3db54809a00fd1c828af91fdf641 kept-0.4.0-history
+f1f66d9fc741f5bab57dab04ae7ec542f4db9bff kept-0.4.0-history
+7e2f29a0abe23be24e9b15275335a4471450026f kept-0.4.0-history
+105dd1b1197b08a97571444573bb385aa627ef57 kept-0.4.0-history
+fb1d0214505382ea10c95be79b8d7317b1a095eb kept-0.4.0-history
+da3e6ec92bc14825ab8092726226b0a5d13216cc kept-0.4.0-history
+7ef93f79326f2caade6b16b0d0f20ef2abc4ab43 kept-0.4.0-history
+1b8e611a25bb4d6b2186fb2a13346ae1de0374e5 kept-0.4.0-history
+5ac13b02c170107bb26b1b11817b006be397223e kept-0.4.0-history
+e75ab5b88b8aaf9422451932ec58c6a5104ab926 kept-0.4.0-history
+e77f838d6e9a383281e132e055350afda9ddcc1b kept-0.4.0-history
+4002a640a8809633cd12d0ca21a902795abd320d kept-0.4.0-history
+f60b737750a82d1a21f7ad2ea1daa5981e6cc38a kept-0.4.0-history
+f41d34f8021a5cfa3cf61b16fa0d0b05013160b0 kept-0.4.0-history
+88912bf8fce7ddf5145852f1c9a24ca533fb2683 kept-0.4.0-history
+8fcdfea7d0e675280a7d52b749ae85244ca2b300 kept-0.4.0-history
+24bcb90aeaa25424323928d2a1e91c9a4240acb4 kept-0.4.0-history
+2355e407038e798096474e146103543e5867ca6d kept-0.4.0-history
+5e4fa0028da5305875ead2621651f6cd5d0b94ac kept-0.4.0-history
+25aa72fde3d8a0f46c94a1579982bd6a97b4a240 kept-0.4.0-history
+05740a91e3a32009a5975bf5864a123b5c197058 kept-0.4.0-history
+df9a40146ec76bf682dbec33bc9495a5b9bca55c kept-0.4.0-history
+53def89293adfe1a62c43ef46abe80a536e9ca49 kept-0.4.0-history
+2fcc7139e340a4061bfd7aff9b02f4b2d5b0479b kept-0.4.0-history
+3b0cfe652d00bf64608713ce6e5a4ad1714e0501 kept-0.4.0-history
+21ec9b8a8805bc9c4e9243db512f10f54031e5b8 kept-0.4.0-history
+e453c3afe8257c3658685532b91bd2f80e460d06 kept-0.4.0-history
+8bfe1cee48e32b43d4cd2dd4a63c1164ba83045c kept-0.4.0-history
+e3334049c55fb9fde7cc4c10c264d46e504b1d06 kept-0.4.0-history
+3a201be7b1cd6e6fd6136278807e628b3341473c kept-0.4.0-history
+f6097722b998ed3ffd130cd17132fc19835799ad kept-0.4.0-history
+cba04c550cfe180acacca31ce7102f0e7e9e6e0c kept-0.4.0-history
+683e2f123e4b36dcefeacb9bfd701865fbb0b3ef kept-0.4.0-history
+361daafb1aaac427aaa058bfd20bd8a17e957bab kept-0.4.0-history
+86f2dda8e282e59074bc2151bd5297e6bb831a48 kept-0.4.0-history
+e53c4ea6385bb4122f42d2d1fdcc56e84a56be3e kept-0.4.0-history
+1250bbe9817fbe6252d51368d7997be73522ae08 kept-0.4.0-history
+3b95f7f2dc036a6fd965005d022c9f52c0311c0b kept-0.4.0-history
+d831f808236c80a55da41ca1352d6b48e1af1eab kept-0.4.0-history
+b496e499a640767d4c02dcd5f1758f312bd024b1 kept-0.4.0-history
+bdf36d3cab07da0cd3ff2dc6284a8072dc79a05b kept-0.4.0-history
+b7d314dffc333ea57d68214d2c2b36f2b6dd9eb0 kept-0.4.0-history
+8752da04c30d76e489adee08fb36707632c7504b kept-0.4.0-history
+41ca59151dc948966ed465519d7584c6fdb3d57d kept-0.4.0-history
+29db621e1877b50d5c69fb6af205b0b42d14f9ab kept-0.4.0-history
+472d77743682adff9cad62abee48d8b9154b3a04 kept-0.4.0-history
+ebeb45098999e1c8a2492c5f5b4a2e7a1d609753 kept-0.4.0-history
+e4b3c1e3cd69109999b800fb6eb3aec9cf3c4ef2 kept-0.4.0-history
+d854fb294ae4e7ab130ffa4ba4e97f8d42b32004 kept-0.4.0-history
+8e8931b4244b75379bab7c31122233147062448d kept-0.4.0-history
+198d884e2f8509fab67db99a529c5cfacbc14018 kept-0.4.0-history
+6d2623ab5f035f5955d01d41ad96d9b858c0cab6 kept-0.4.0-history
+f4c7da17451dee254f5850330ce75efa8c1935cb kept-0.4.0-history
+02f49072169eaac67deec749324156a446d33d24 kept-0.4.0-history
+7d97ef7c0e50a486c9e096becc5c7787454d31a6 kept-0.4.0-history
+8384433b85624e749f171665832d99dd0d569e48 kept-0.4.0-history
+3fed5c1791bc05aa677a7fe9ee1edc0aeded87bc kept-0.4.0-history
+c57a43e6869807ce07c825c0eac389765c7c3231 kept-0.4.0-history
+f2d809d95a1992fe8a4162f6a03df063845e563c kept-0.4.0-history
+02e36e1b0d47cfb780a81a2a7348bfdded713b5f kept-0.4.0-history
+7c1ab3e1cb5ecd8a37609035bb788f764c796bf2 kept-0.4.0-history
+30c65fd5a6dcb19e76f2c1ae73de70c3bd782938 kept-0.4.0-history
+15172b2c0a8f91eef4a1859e7015b4d9dbf8e39d kept-0.4.0-history
+08ecd6aad550c8160a01519ad76a88a90bd56ce5 kept-0.4.0-history
+d839d05b1f68ccf6beb14b0ba436ae342a37d91a kept-0.4.0-history
+64ad314cbc0aaf73b0b72148cf58f17c59ace4a2 kept-0.4.0-history
+73344e9b1f6f306a35cd03752994650d30ced9be kept-0.4.0-history
+c2b78d4953461cc0b625bfe8ce7108495c620758 kept-0.4.0-history
+de45517d729811de0b9565eb7e5d55f5533c250c kept-0.4.0-history
+82efd2c7e136b47677d03cc5fe9cf72c9b803653 kept-0.4.0-history
+1f7ef153b2b884ef2844bdfce927f19bcf8c3ce0 kept-0.4.0-history
+b094e4ac3b29cb175ee3c33eed2223d2ea7caf97 kept-0.4.0-history
+cdfb47e84d852d6ebe4a4bb95ff63ace94da863a kept-0.4.0-history
+cc8f1a453d1bca0147cc34e39d9e77b5c3b1afe1 kept-0.4.0-history
+07a13e9418f6a881de21ffa7878bd0faf94a4f70 kept-0.4.0-history
+4e55fb228c016cda5cd0c3bdd62d4aca8348a6d3 kept-0.4.0-history
+43e22bdc25bb9bb00a16b9e5685e98836de080f3 kept-0.4.0-history
+b4937621f4e5a045955074d0d64e163569556a2c kept-0.4.0-history
+63f5aa66d5d14b07e390f962b7089693749436ab kept-0.4.0-history
+c8d41f337ee063ff063697d7c23d4e1a191292b0 upstream-picks
+f774ec8f6fb111ec0150df18ca28f8a2625b2efe kept-0.4.0-history
+4722e8f3981770d8c9d30f1dad55a1fb69211845 kept-0.4.0-history
+75369d439255bd34628e6208bab5ec254e82b832 kept-0.4.0-history
+94c8b311781a3f35aae33bc5574a018986a4bb2f kept-0.4.0-history
+9bbadf103a5d8ae34488211b91bc526f63784ab7 kept-0.4.0-history
+c1442ed9021fe0a1fb13df05a092f2ba76bbc44b kept-0.4.0-history
+acfd77f359dc238586826ff250d7924a762ced5e kept-0.4.0-history
+31029e1584ac7b68b5fa9e3bdf68dd7660725f59 kept-0.4.0-history
+e989d6c41196e039f409609c9e10d82784f80c9b kept-0.4.0-history
+07a65af30afa08d9425f908d871b198e95bc2db5 kept-0.4.0-history
+22561746866d5bc7a09e8a7fb75d83c14a6eaeda kept-0.4.0-history
+664b86cf3495c8c87b61a031d6b440b8c93ba939 kept-0.4.0-history
+bc7583ecbc4dd3b39acb1bf559234de19dbf6d01 kept-0.4.0-history
+471b8d38bc92a1f995f4d40a94fe850b5145dfaf kept-0.4.0-history
+bb2191817887995d497cb4eb7841dfb5246cc94c upstream-picks
+c574df23723bf22cd023791d4656e652718ab14b kept-0.4.0-history
+116ceea02f8dcae50b227ae9b263f35b1d6f9c21 ci
+885a4d51339f6bdf58d56da30a42dbcc25097d48 heat-core
+0a2afe1a3d4f14e8772c68e5d1e0c35d46097ef3 job-wakes
+a1223c8be516cd88d2780ea43023e4e8d776979d msync-fixes
+7a4e68ccacbb5c793eec42a129021fa919643835 event-pool
+89f2aa2fc0f50c0affa28f856b4a8d40046add3c spins
+a8925e7a2cf1759a98c64bf44777d1eb7948c5b9 sampler
+7baf66bb9f4a83a8c49b1e4fd80452f21b249b35 counters
+b7054f90d2473751e88e9a2e018bc5c257b52cec game-prio
+e728ce62d0d57cb1c29e17ab67948669e422ef06 apflg
+8b1e9ebae5ca1d249e8092f90d64aded4f9c3800 macdrv-options
+25671437d162482a47628ccbcf8229fd60fe1fb7 macdrv-surface
+22ff351692d0588f15ecc781584ef3da07532979 macdrv-mouse-scale
+eb197be60ccf3576638fdae2fb6bbf95ec48d112 macdrv-nativefs
+6735bb1422eba02419214a35f182f74e12a6a975 mmdevapi-sessions
+c91f9808dda9fd7405afb653f7fe0dc698fe60f9 tests
+9f9dc9a96be99d78b8a7e9f2b5e2939fa0c68d91 docs
+cf589324016ba3a508c7c2fad813a7e94b488260 heat-core
+29ee67283828cf7711b2d5a161cff9b7d4a3cf44 msync-fixes
+99ab9e8e100463f9a36c71a2afd7baa0af150bb6 dlopen-fix
+aee922bce9ce585dbe0eaff44f736d2b089b1a70 job-wakes
+```
+
+```series-rules
+.github/gw2/*.md docs
+AGENTS.md docs
+docs/* docs
+.github/* ci
+tests/gw2/* tests
+dlls/ntdll/unix/heat.c heat-core
+dlls/ntdll/unix/heat.h heat-core
+dlls/ntdll/unix/heat_private.h heat-core
+dlls/ntdll/Makefile.in heat-core
+dlls/ntdll/unix/heatwake.c job-wakes
+dlls/ntdll/unix/heatpool.c event-pool
+dlls/ntdll/unix/heatspin.c spins
+dlls/ntdll/unix/heatalert.h spins
+dlls/ntdll/unix/heatsem.h spins
+dlls/ntdll/unix/heatspin.h spins
+dlls/ntdll/unix/heatprof.[ch] sampler
+dlls/ntdll/unix/heatfex.h sampler
+dlls/ntdll/unix/heatreq.[ch] counters
+dlls/ntdll/unix/heatdl.h dlopen-fix
+dlls/ntdll/unix/heatmach.h mach-ports
+dlls/win32u/* win32u
+dlls/winemac.drv/nativefs*.h macdrv-nativefs
+dlls/winemac.drv/macdrv_main.c macdrv-options
+dlls/mmdevapi/* mmdevapi-sessions
+```
+
+```series-order
+mode greedy
+ci
+heat-core
+job-wakes
+msync-fixes
+event-pool
+spins
+sampler
+counters
+game-prio
+apflg
+dlopen-fix
+mach-ports
+macdrv-options
+macdrv-surface
+macdrv-mouse-scale
+macdrv-nativefs
+mmdevapi-sessions
+tests
+docs
+```
+
+```series-skip
+kept-0.4.0-history
+upstream-picks
+```
+
+```series-titles
+ci CI: Build and compare my three files against Mach9 0.7.0
+heat-core Heat core: The switch parser, the process filter and the hooks' shared state
+job-wakes Job wakes: A semaphore release makes fewer wake calls, and can skip them without a waiter
+msync-fixes msync: My fixes to athei's msync, without a switch
+event-pool Event pool: Reuse the events GW2 creates and closes 2,500 times a second
+spins Fast locks: Spin before lock, event and worker semaphore sleeps
+sampler Sampler: The game thread by x86 address under FEX, with FEX's counters
+counters Counts: Per-thread counters and the game thread's server requests by name
+game-prio Game prio: Keep the game thread's Mach precedence above GW2's ABOVE_NORMAL job workers
+apflg ARM64 flags: Preserve Apple hardware PF and AF in saved ARM64 flags behind WINE_HEAT_APFLG
+macdrv-options Mac driver: The WINE_MACDRV_* switches, read in one place
+macdrv-surface Launcher: Cocoa gets a copy of each frame, and no frame equal to the last
+macdrv-mouse-scale Mac driver: A speed factor for the GameController mouse's counts
+macdrv-nativefs Mac driver: Native fullscreen, the game's borderless window in a Space of its own
+tests Tests: The programs and the matrix under tests/gw2
+docs Docs: AGENTS.md, the switch and hook lists, MOVING.md, SERIES.md and the ADRs
+mach-ports ntdll: Serialize Mach port transfers to the wineserver
+dlopen-fix ntdll: Block suspension during by-name unixlib lookup and unload
+mmdevapi-sessions mmdevapi: Session notifications register and unregister instead of failing
+```
+
+## Rules
+
+- A commit needs no line in `series-topics` when the rules place every path it changes. That
+  covers the commit that adds this file, and later commits that only touch CI, tests or docs.
+- Any other commit gets its line when the series is next rebuilt, and the build refuses one
+  without it.
+- The series branch is rebuilt under a new date, never rewritten.
+- `gw2-on-mac` is never rewritten.

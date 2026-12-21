@@ -1,0 +1,50 @@
+# My switches
+
+A switch is an environment variable that turns one change of mine on. Unset, each file behaves
+as athei's does. I read `WINE_HEAT_NO_AVX` once at prefix boot, before compatdb. It applies to
+every process sharing that page (ADR 0027). I read the other `WINE_HEAT_*` switches once in `heat_init()` at process start,
+right after compatdb, so that a compatdb rule's `env=` can set them. I read the Mac driver's once in
+`setup_options()` when the driver loads. A value a switch doesn't know counts as unset, and
+the Mac driver logs it. The lists
+(`WINE_HEAT_WAKE`, `WINE_HEAT_SPIN`, `WINE_HEAT_PROF_THREADS`) skip an entry they don't know and
+keep the rest. The per-process `WINE_HEAT_*`
+switches act only in the process `WINE_HEAT_EXE` names. The line `switches: …` of a build's
+`VERSION` names the variables each file reads (`.github/gw2/switches.zsh`), and my app greys a
+switch its file doesn't have. Issue numbers are in jdrly/gw2-on-mac.
+
+Lint holds this table to the sources: a `getenv` of a `WINE_HEAT_*` or `WINE_MACDRV_*` name
+without a row fails it, and so does a row whose name nothing reads.
+
+One option of mine is a registry value and no variable: `NativeFullscreen` under
+`HKCU\Software\Wine\AppDefaults\<exe>\Mac Driver` or `HKCU\Software\Wine\Mac Driver`, `y`, `t` or
+`1` for on, off unless set. The Mac driver reads it once in `setup_options()`, and with it on moves
+the game's borderless window that covers a screen into a fullscreen Space of its own
+(`nativefs.h`, #422). My app writes it for `Gw2-64.exe`, as SWTOR on Mac's writes it for
+`swtor.exe`. Lint and the `switches:` line know variables only, so neither names it (ADR 0026).
+
+`WINE_MACDRV_VIEW`, `WINE_MACDRV_CLIP`, `WINE_MACDRV_CALL`, `WINE_MACDRV_DRAIN` (#62),
+`WINE_WIN32U_SETCURSOR` and `WINE_WIN32U_PEEK_YIELD` (#61) are gone since 2026-11-27, with my
+`win32u.so` (#374, `docs/gw2/adr/0024`).
+
+| Variable | Read in, then used in | Values | When unset | What it does | Issue |
+|---|---|---|---|---|---|
+| `WINE_HEAT_EXE` | `heat.c` | an exe's file name, any case | `Gw2-64.exe` | The process the other heat switches target, except `NO_AVX` | #40 |
+| `WINE_HEAT_NO_AVX` | `heat.c`, `system.c` | `1` | off, Wine 12 advertises AVX | I omit XSAVE, AVX, AVX2 and x86 XState from the shared page. I set this in the Unix environment before starting the prefix | #509 |
+| `WINE_HEAT_LOG` | `heat.c` | a directory | `/tmp` | Where the counters', the requests' and the sampler's files go | #40 |
+| `WINE_HEAT_COUNT` | `heat.c`, `heatreq.c` | `1`, `1,prio`, `detail`, `1,detail`, `1,prio,detail` | off | Per-thread counters and validated two-address lock/wake call sites in `heat-<pid>.log`, every 5 s and at exit, plus the server requests of the game thread and two more in `heat-requests-<pid>.log`; also starts the game-thread watcher (without changing priorities) so `game_lock_site`/`game_wake_site` track the active game thread. I log the same TID and epoch with its requests. Plain `1` records a thread's first 64 call sites of each kind then samples 1 in 31, and skips per-release/per-wake producer breakdown, gap recording and `SEQ_CST` `would_skip_zero` reads (keeping all standard summary counters and worker alert outcomes); `detail` (or `1,detail`) records every call site plus semaphore credits, gaps and wake outcomes by producer. With `FEX_PROFILESTATS=1` those get FEX's counters too. `prio` also reads each thread's Mach `THREAD_PRECEDENCE_POLICY` importance (`prio <n>`) on each dump | #40, #60, #99, #111, #453, #483, #484, #532 |
+| `WINE_HEAT_DUMP_MS` | `heat.c` | 100 to 60000 | 5000 | The counters' dump period in milliseconds. Only the tests set it | #222 |
+| `WINE_HEAT_WAKE` | `heat.c`, `heatwake.c`, `msync.c` | `one`, `skip`, `one,skip` | off: msync wakes every waiter on every release | `one`: a semaphore release of count n makes at most n wake-one calls and stops at the first that finds no waiter. `skip`: no wake call for a semaphore that only this process has looked up (msync's reference count at most 2) and that no thread of this process sleeps on | #40, #249 |
+| `WINE_HEAT_EVPOOL` | `heat.c`, `heatpool.c` | `1`, `1,mask` | off | `NtClose` parks an event only this process can hold, and `NtCreateEvent` takes one parked for at least 2 ms, so GW2's event churn makes no server call. `1,mask` blocks signals around the pool's mutex instead of using the per-thread flag | #42 |
+| `WINE_HEAT_ALERT_PARK` | `heat.c`, `sync.c`, `heatalert.h`, `thread.c` | `1` | off | I keep early alerts in the game's thread alert word, arm PARKING with a single fast-path CAS from 0 and call the kernel only for the first alert after the waiter sets PARKING | #517, #532 |
+| `WINE_HEAT_SPIN` | `heat.c`, `heatspin.c`, `msync.c`, `sync.c` | `lock=<us>,wlock=<us>,event=<us>,sem=<us>`, each 1 to 1000 and optional, with optional scope `:all`, `:game`, `:game+halfworkers` or `:not=<priority>` on `lock`, `event`, `sem` | off | Spins up to that long before a lock sleep, a sleep on events only, or a single wait's sleep on a semaphore. `wlock=<us>` gives `ABOVE_NORMAL` worker threads a secondary lock spin budget when `lock` leaves them out (or is unset). `:game+halfworkers` is `:game` except that every other `ABOVE_NORMAL` thread spins, numbered at its first wait of any kind with that scope (ADR 0023) | #45, #368, #532 |
+| `WINE_HEAT_SEM_ONE_SPIN` | `heat.c`, `heatspin.c`, `heatsem.h`, `msync.c` | 1 to 100 µs, decimal digits only | off | I replace `SPIN=sem` with one spinning waiter per local semaphore bucket (128-byte aligned) on single, infinite, non-alertable waits and hand single credits (`count == 1`) directly from producer to waiter without touching `sem->count` or calling `__ulock_wake` (`count > 1` takes the normal path with no spinner stealing). Zero rest on hits; 150 µs bucket cooldown after 4 consecutive misses | #519, #532 |
+| `WINE_HEAT_SPIN_ISB` | `heat.c`, `heatspin.h`, `heatspin.c`, `heatsem.h`, `msync.c` | `1` | off (unset or `0`) | On arm64 I precompute tick budgets in `heat_init()`, pause with `isb` and read `cntvct_el0` once on spin entry (no `heat_now()` on entry or exit; elapsed ticks convert to ns only when counting). I enable no spins with this switch alone | #527, #532 |
+| `WINE_HEAT_SPIN_PAUSE` | `heat.c`, `heatspin.c` | 0 to 1000000 | 32 | After 4 misses in a row, that many waits of the kind go to sleep without a spin | #45 |
+| `WINE_HEAT_PROF` | `heat.c`, `heatprof.c` | `1` | off | Samples the game thread by x86 address under FEX, into `heat-prof-<pid>.bin` and `.txt` | #43 |
+| `WINE_HEAT_PROF_HZ` | `heatprof.c` | 10 to 10000 | 1000 | The sampler's mean rate per second | #43 |
+| `WINE_HEAT_PROF_THREADS` | `heatprof.c` | a list of `render`, `worker` | the game thread only | Also samples bgfx's render thread (`render`), or the next busiest unnamed thread the exe started after the game thread (`worker`) | #43 |
+| `WINE_HEAT_PROF_FEX` | `heatprof.c`, `heatfex.h` | `<GUID>:<age>:<SizeOfImage>`: the CodeView GUID's 16 bytes as 32 hex digits in file order (not a GUID string without its hyphens), the age in decimal, the size in hex with `0x` or decimal, as my FEX's `VERSION` line `libarm64ecfex.dll: build id …` gives them | only the engine's FEX, pinned in `heatprof.h` | Names a FEX of mine the sampler may read | #111 |
+| `WINE_HEAT_GAME_PRIO` | `heat.c`, `thread.c`, `server.c` | `1` | off | Finds the active game thread (the busiest unnamed non-`ABOVE_NORMAL` thread started in the exe, or the initial thread in a single-thread program), raises its Mach precedence to importance 9 (Wine's HIGHEST, above ABOVE_NORMAL's 5) and keeps it at least there across in-process priority and boost changes, restoring the old target on handoff and leaving workers at 5 | #453, #468 |
+| `WINE_HEAT_APFLG` | `heat.c`, `signal_arm64.c`, `thread.c` | `1` | off, Wine 12's `0xf0200000` | Adds Apple hardware PF and AF (NZCV bits 26 and 27, `0x0c000000`) on ARM64 signal save and restore, syscall frames and server contexts. The x64-only bits (`0x0000c020`) stay in contexts only | #463, #503 |
+| `WINE_MACDRV_SURFACE` | `macdrv_main.c`, `surface.c` | `copy`, `copy,skip` | off | `copy` uses Mach9's own double-buffered IOSurface copy. `copy,skip` also skips handing over an identical frame when the shape is unchanged | #57, #503 |
+| `WINE_MACDRV_MOUSE_SCALE` | `macdrv_main.c`, `cocoa_gcmouse.m` | a number above 0 and up to 100, digits and a point | `1` | A factor on a GameController mouse's counts, for the game's mouse-look | #59 |
