@@ -65,6 +65,7 @@
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach.h>
+#include "heatmach.h"
 #endif
 #ifdef __FreeBSD__
 #include <sys/thr.h>
@@ -1567,6 +1568,9 @@ void abort_thread( int status )
     struct thread_data *data = get_thread_data();
 
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
+#ifdef __APPLE__
+    heat_mach_unlock();  /* I can lose the reply pipe mid-transfer (jdrly/gw2-on-mac#513). */
+#endif
     /* counted when it was killed inside a unix call */
     if (data->aborted) pthread_exit_wrapper( status );
     /* also for the last thread: other processes may share the objects */

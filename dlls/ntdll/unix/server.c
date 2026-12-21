@@ -66,6 +66,7 @@
 #ifdef __APPLE__
 #include <crt_externs.h>
 #include <spawn.h>
+#include "heatmach.h"
 #ifndef _POSIX_SPAWN_DISABLE_ASLR
 #define _POSIX_SPAWN_DISABLE_ASLR 0x0100
 #endif
@@ -91,6 +92,10 @@ WINE_DECLARE_DEBUG_CHANNEL(syscall);
 #define LOCKNAME   "lock"          /* name of the lock file */
 
 static const char *server_dir;
+#ifdef __APPLE__
+__thread int heat_mach_fd = -1;  /* jdrly/gw2-on-mac#513 */
+static void send_mach_port( mach_port_t port, obj_handle_t handle );
+#endif
 
 unsigned int supported_machines_count = 0;
 USHORT supported_machines[8] = { 0 };
@@ -317,12 +322,26 @@ unsigned int server_call_unlocked( void *req_ptr )
         unsigned long long start = heat_start();
         union generic_request sent;  /* jdrly/gw2-on-mac#60: the reply overwrites the request */
 
+#ifdef __APPLE__
+        /* I send win32u's port under the same lock as startup (jdrly/gw2-on-mac#513). */
+        const struct d3dkmt_object_create_request *create = &req->u.req.d3dkmt_object_create_request;
+        BOOL mach = req->u.req.request_header.req == REQ_d3dkmt_object_create && create->fd_desc.type == FD_MACH_PORT;
+
+        if (mach)
+        {
+            heat_mach_lock( server_dir );
+            send_mach_port( create->fd, create->fd );
+        }
+#endif
         if (start) sent = req->u.req;
         if (!(ret = send_request( data->request_fd, req )))
         {
             ret = wait_reply( data->reply_fd, req );
             if (start) heat_server_done( &sent, &req->u.reply, ret, start );
         }
+#ifdef __APPLE__
+        if (mach) heat_mach_unlock();
+#endif
     }
     if (is_ended_main_thread()) memset( &req->u.reply, 0, sizeof(req->u.reply) );
     return ret;
@@ -1589,7 +1608,7 @@ static mach_port_t receive_mach_port( obj_handle_t *handle )
     return MACH_PORT_VALID(msg.header.msgh_remote_port) ? msg.header.msgh_remote_port : MACH_PORT_NULL;
 }
 
-/* send our task port to the server */
+/* I prepare both ports here and send them at init_process_done (jdrly/gw2-on-mac#513). */
 static void init_wineserver_port(void)
 {
     mach_port_t bootstrap_port;
@@ -1614,19 +1633,16 @@ static void init_wineserver_port(void)
     if (mach_port_insert_right( mach_task_self(), message_port, message_port,
                                 MACH_MSG_TYPE_MAKE_SEND ) != KERN_SUCCESS)
         fatal_error( "Error inserting rights\n" );
-
-    send_mach_port( mach_task_self(), 1 );
-    send_mach_port( message_port, 2 );
 }
 
 /***********************************************************************
  *           wine_server_send_mach_port
  *
- * Send a mach port to the server.
+ * I keep this entry point for Mach9's win32u. Its only caller passes the
+ * same port in d3dkmt_object_create, where I send it (jdrly/gw2-on-mac#513).
  */
 void wine_server_send_mach_port( mach_port_t port )
 {
-    send_mach_port( port, port );
 }
 
 /***********************************************************************
@@ -1955,6 +1971,13 @@ void server_init_process_done(void)
     signal_init_process( data->teb );
     init_teb_data( data );
 
+#ifdef __APPLE__
+    /* I keep both ports and their request together (jdrly/gw2-on-mac#513). */
+    heat_mach_lock( server_dir );
+    send_mach_port( mach_task_self(), 1 );
+    send_mach_port( message_port, 2 );
+#endif
+
     /* Signal the parent process to continue */
     SERVER_START_REQ( init_process_done )
     {
@@ -1964,6 +1987,9 @@ void server_init_process_done(void)
         data->suspend = reply->suspend;
     }
     SERVER_END_REQ;
+#ifdef __APPLE__
+    heat_mach_unlock();
+#endif
 
     assert( !status );
     /* WINE_HEAT_GAME_PRIO (jdrly/gw2-on-mac#453): reapply if init_process_done touched it */
