@@ -312,9 +312,18 @@ unsigned int server_call_unlocked( void *req_ptr )
     struct __server_request_info * const req = req_ptr;
     unsigned int ret = STATUS_THREAD_IS_TERMINATING;
 
-    if (!is_ended_main_thread() && !(ret = send_request( data->request_fd, req )))
-        ret = wait_reply( data->reply_fd, req );
-    /* the reply overlays the request, and callers read it after a failure */
+    if (!is_ended_main_thread())
+    {
+        unsigned long long start = heat_start();
+        union generic_request sent;  /* jdrly/gw2-on-mac#60: the reply overwrites the request */
+
+        if (start) sent = req->u.req;
+        if (!(ret = send_request( data->request_fd, req )))
+        {
+            ret = wait_reply( data->reply_fd, req );
+            if (start) heat_server_done( &sent, &req->u.reply, ret, start );
+        }
+    }
     if (is_ended_main_thread()) memset( &req->u.reply, 0, sizeof(req->u.reply) );
     return ret;
 }
