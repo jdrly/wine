@@ -3704,6 +3704,19 @@ NTSTATUS WINAPI NtAlertMultipleThreadByThreadId( HANDLE *tids, ULONG count, void
 #define TID_ALERT_FROM_EMULATOR  1  /* sent inside the emulator, or by a thread without x86 code */
 #define TID_ALERT_FROM_PROGRAM   2  /* sent by a thread of the x86 code, outside the emulator */
 
+static LONGLONG update_timeout( ULONGLONG end );
+#include "heatalert.h"  /* jdrly/gw2-on-mac#517 */
+
+void heat_alert_reset( DWORD tid )
+{
+    unsigned int block, index = handle_to_index( ULongToHandle(tid), &block );
+    union tid_alert_entry *entries;
+
+    if (block < ARRAY_SIZE(tid_alert_blocks) &&
+        (entries = __atomic_load_n( &tid_alert_blocks[block], __ATOMIC_ACQUIRE )))
+        InterlockedExchange( &entries[index].futex, 0 );
+}
+
 static LONG get_alert_source(void)
 {
 #ifdef __aarch64__
@@ -3735,7 +3748,7 @@ NTSTATUS WINAPI NtAlertThreadByThreadId( HANDLE tid )
         unsigned long long start;
         int ret;
 
-        if (InterlockedOr( futex, get_alert_source() ))
+        if (!heat_alert_send( futex, get_alert_source(), heat_mode & HEAT_ALERT_PARK ))  /* #517 */
         {
             heat_count( HC_ALERT );
             return STATUS_SUCCESS;
@@ -3810,6 +3823,8 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
         CHPE_V2_CPU_AREA_INFO *cpu_area = data->teb ? data->teb->ChpeV2CpuAreaInfo : NULL;
         BOOL in_emulator = cpu_area && (cpu_area->InSimulation || cpu_area->InSyscallCallback);
         LONG alerts;
+#else
+        BOOL in_emulator = FALSE;
 #endif
         ULONGLONG end;
         unsigned long long start;  /* jdrly/gw2-on-mac#99 */
@@ -3852,6 +3867,8 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
         if (heat_spin_lock( futex, timeout ? &end : NULL )) return STATUS_ALERTED;
 #endif
 
+        if (heat_mode & HEAT_ALERT_PARK)  /* jdrly/gw2-on-mac#517 */
+            return heat_alert_wait( futex, timeout ? &end : NULL, in_emulator, &data->deferred_alert );
 #ifdef __aarch64__
         while (!(alerts = InterlockedExchange( futex, 0 )))
 #else
