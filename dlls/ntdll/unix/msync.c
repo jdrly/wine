@@ -206,6 +206,8 @@ struct semaphore
 };
 C_ASSERT(sizeof(struct semaphore) == 16);
 
+#include "heatsem.h"  /* jdrly/gw2-on-mac#519 */
+
 struct event
 {
     int signaled;
@@ -566,6 +568,7 @@ static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, const uns
 /* called by abort_thread() for a thread that is killed */
 void msync_abort_thread( struct thread_data *data )
 {
+    if ((heat_mode & HEAT_SEM_ONE_SPIN) && !data->abort_jmp) heat_sem_abort( data );  /* jdrly/gw2-on-mac#519 */
     if (data->msync_wait) server_remove_wait( data, data->msync_wait );
 }
 
@@ -857,7 +860,7 @@ static inline BOOL signal_all( void *shm, unsigned int shm_idx, ULONG release )
     mach_msg_header_t send_header;
     struct event *event_obj = (struct event *)shm;
     unsigned long long start = 0;  /* jdrly/gw2-on-mac#99: each wake call timed while counting */
-    int ret, remaining = 0;
+    int ret, remaining = -1;
 
     if (release && heat_skip_wake( shm_idx, &((struct semaphore *)shm)->refcount ))
         ret = -ENOENT;
@@ -865,12 +868,13 @@ static inline BOOL signal_all( void *shm, unsigned int shm_idx, ULONG release )
     {
         ULONG left = release;
 
-        /* jdrly/gw2-on-mac#484: I sample the credits just before each wake, including later ones. */
+        /* jdrly/gw2-on-mac#484, #532: sample remaining credits only under COUNT=detail. */
         do
         {
             if (heat_mode & HEAT_COUNT)
             {
-                remaining = __atomic_load_n( &((struct semaphore *)shm)->count, __ATOMIC_SEQ_CST );
+                if (heat_mode & HEAT_COUNT_DETAIL)
+                    remaining = __atomic_load_n( &((struct semaphore *)shm)->count, __ATOMIC_SEQ_CST );
                 start = heat_now();
             }
             ret = __ulock_wake( UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, shm, 0 );
@@ -881,7 +885,8 @@ static inline BOOL signal_all( void *shm, unsigned int shm_idx, ULONG release )
     {
         if (heat_mode & HEAT_COUNT)
         {
-            if (release) remaining = __atomic_load_n( &((struct semaphore *)shm)->count, __ATOMIC_SEQ_CST );
+            if (release && (heat_mode & HEAT_COUNT_DETAIL))
+                remaining = __atomic_load_n( &((struct semaphore *)shm)->count, __ATOMIC_SEQ_CST );
             start = heat_now();
         }
         ret = __ulock_wake( (is_event( shm ) ? UL_COMPARE_AND_WAIT64_SHARED : UL_COMPARE_AND_WAIT_SHARED) |
@@ -910,6 +915,22 @@ NTSTATUS msync_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
     struct semaphore *semaphore = get_shm( obj );
     ULONG current;
 
+    if ((heat_mode & HEAT_SEM_ONE_SPIN) && count == 1)  /* jdrly/gw2-on-mac#519, #532 */
+    {
+        unsigned int prior = 0;
+        if (heat_sem_try_handoff( obj, semaphore, &prior ))
+        {
+            if (prev_count) *prev_count = prior;
+            if (heat_mode & HEAT_COUNT_DETAIL)
+                heat_sem_release( obj, count, prior,
+                                  __atomic_load_n( &semaphore->multiple_waiters, __ATOMIC_RELAXED ),
+                                  __atomic_load_n( &semaphore->refcount, __ATOMIC_RELAXED ) );
+            else
+                heat_count( HC_RELEASE );
+            return STATUS_SUCCESS;
+        }
+    }
+
     do
     {
         current = semaphore->count;
@@ -920,10 +941,12 @@ NTSTATUS msync_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
 
     if (prev_count) *prev_count = current;
 
-    if (heat_mode & HEAT_COUNT)  /* jdrly/gw2-on-mac#484 */
+    if (heat_mode & HEAT_COUNT_DETAIL)  /* jdrly/gw2-on-mac#484, #532 */
         heat_sem_release( obj, count, current, __atomic_load_n( &semaphore->multiple_waiters, __ATOMIC_RELAXED ),
                           __atomic_load_n( &semaphore->refcount, __ATOMIC_RELAXED ) );
-    signal_all( (void *)semaphore, obj, count );
+    else
+        heat_count( HC_RELEASE );
+    signal_all( semaphore, obj, count );
     return STATUS_SUCCESS;
 }
 
@@ -1088,7 +1111,9 @@ static int heat_spin_objs( const int *objs, void **objs_shm, unsigned int *pulse
                            void *alert_obj_shm, const struct deadline *end )
 {
     enum heat_spin_kind kind = HEAT_SPIN_KIND_EVENT;
-    unsigned long long budget, start;
+    unsigned long long budget, ticks = 0;
+    struct heat_spin_clock clock;
+    BOOL clamped = FALSE;
     unsigned int turn;
     uint64_t word;
     int i, ret = -1;
@@ -1098,17 +1123,21 @@ static int heat_spin_objs( const int *objs, void **objs_shm, unsigned int *pulse
     else
         for (i = 0; i < count; i++) if (!is_event( objs_shm[i] )) return -1;
     if (!(heat_mode & (kind == HEAT_SPIN_KIND_SEM ? HEAT_SPIN_SEM : HEAT_SPIN_EVENT))) return -1;
-    if (!(budget = heat_spin_budget( kind ))) return -1;
+    if (!(budget = heat_spin_budget( kind, &ticks ))) return -1;
     if (end)
     {
         ULONGLONG left = update_timeout( end );  /* 100 ns */
 
         if (!left) return -1;
-        if (left < budget / 100) budget = left * 100;
+        if (left < budget / 100)
+        {
+            budget = left * 100;
+            clamped = TRUE;
+        }
     }
     if (kind == HEAT_SPIN_KIND_EVENT && !heat_spin_register( objs, count, TRUE )) return -1;
 
-    start = heat_now();
+    clock = clamped ? heat_spin_begin( budget ) : heat_spin_begin_ticks( budget, ticks );  /* jdrly/gw2-on-mac#527, #532 */
     for (turn = 1; ret == -1; turn++)
     {
         if (kind == HEAT_SPIN_KIND_SEM)
@@ -1128,11 +1157,11 @@ static int heat_spin_objs( const int *objs, void **objs_shm, unsigned int *pulse
             }
         }
         if (ret != -1) break;
-        heat_pause();
-        if (!(turn & 15) && heat_now() - start >= budget) break;
+        heat_pause( clock.isb );
+        if (!(turn & 15) && heat_spin_expired( &clock )) break;
     }
     if (kind == HEAT_SPIN_KIND_EVENT) heat_spin_register( objs, count, FALSE );
-    heat_spin_done( kind, ret != -1, start );
+    heat_spin_done( kind, ret != -1, clock.isb, clock.start );
     return ret;
 }
 
@@ -1193,8 +1222,10 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
 
     if (wait_any || count <= 1)
     {
+        BOOL sem_one = (heat_mode & HEAT_SEM_ONE_SPIN) && wait_any && single_wait && !alert_obj && !timeout &&
+                       ((struct semaphore *)objs_shm[0])->msync_type == MSYNC_SEMAPHORE;
         BOOL woken = FALSE;
-        BOOL spun = !(heat_mode & (HEAT_SPIN_EVENT | HEAT_SPIN_SEM)) || !count;  /* jdrly/gw2-on-mac#45 */
+        BOOL spun = !sem_one && (!(heat_mode & (HEAT_SPIN_EVENT | HEAT_SPIN_SEM)) || !count);  /* jdrly/gw2-on-mac#45 */
 
         while (1)
         {
@@ -1301,9 +1332,16 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
             if (!spun)
             {
                 spun = TRUE;
-                ret = heat_spin_objs( objs, objs_shm, pulse_seen, count, alert_obj_shm, timeout ? &end : NULL );
-                if (ret >= 0) return ret;
-                if (ret == -2) continue;
+                if (sem_one)
+                {
+                    if (heat_sem_watch( objs[0], objs_shm[0] )) return 0;  /* jdrly/gw2-on-mac#519, #532 */
+                }
+                else
+                {
+                    ret = heat_spin_objs( objs, objs_shm, pulse_seen, count, alert_obj_shm, timeout ? &end : NULL );
+                    if (ret >= 0) return ret;
+                    if (ret == -2) continue;
+                }
             }
 
             if (alert_obj && single_wait)
