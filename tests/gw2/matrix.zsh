@@ -429,7 +429,7 @@ other_fex=$work/fexid/${mine:t}
 named=$(python3 -I - "$other_fex/lib/wine/aarch64-windows" <<'EOF'
 import os, struct, sys
 d = os.path.realpath(sys.argv[1])
-old = bytes.fromhex("f6e151f9457500394c4c44205044422e")  # heatprof.h's HEAT_FEX_PIN_GUID
+old = bytes.fromhex("6960d38b96db20524c4c44205044422e")  # heatprof.h's HEAT_FEX_PIN_GUID
 new = bytes([old[0] ^ 0xff]) + old[1:]
 done, out = set(), None
 for name in ("xtajit64.dll", "libarm64ecfex.dll"):

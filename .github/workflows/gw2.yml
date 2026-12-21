@@ -146,8 +146,8 @@ env:
   # GitHub's merge commit (github.sha), so the workflow and the scripts it calls always agree,
   # whether or not the PR's head is behind gw2-on-mac. The source under test stays $COMMIT.
   GW2: ${{ github.workspace }}/gw2-ci/.github/gw2
-  # athei/wine's commit Mach9 0.7.0 was built from (wine-12.0-rc1-76-gaf7a71d352), where gw2-on-mac starts
-  BASE_COMMIT: af7a71d3524c7187ea1896216c6a1602ef9c52bd
+  # athei/wine's commit Mach9 0.8.1 was built from (wine-12.0-rc2-99-gba2c1c0c41e), where gw2-on-mac starts
+  BASE_COMMIT: ba2c1c0c41e0c9d615c69dd25456b592c42849b7
   # The runner and Xcode my build and tests use; their runs-on read the anchor, since runs-on can't
   # read env. With the engine's two below, my build of the engine's commit gets the strict gate; with
   # any other, the structural one. xcode-27 has Xcode 27.0 and 27.1 (macOS SDK 27.0) and 27.2 (SDK
@@ -155,14 +155,14 @@ env:
   # my DXMT fork build with.
   RUNNER: &runner xcode-27
   XCODE_VERSION: "27.2"
-  # I matched Mach9 v0.7.0's release run 47876076680 (xcode-27-arm64 20261123.0387,
+  # I matched Mach9 v0.8.1's release run 49889494065 (xcode-27-arm64 20261123.0387.2,
   # Xcode 27.2, clang-2100.4.1.1), pins/redist.env and bin/lib/profile.sh.
   ENGINE_RUNNER: xcode-27
   ENGINE_XCODE_VERSION: "27.2"
   LLVM_MINGW_VERSION: "20261117"
   LLVM_MINGW_SHA256: 98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa
-  MACH9_VERSION: v0.7.0
-  MACH9_SHA256: b161147e6e01605fc6245657f7b8875d249e3a03c0676191186a72c6a51a5fe9
+  MACH9_VERSION: v0.8.1
+  MACH9_SHA256: 8919bf14223fe977c82be975122d651f3c5d4e9508d28d2f9ad1a7598b933a25
 
 defaults:
   run:
@@ -374,8 +374,9 @@ jobs:
         run: |
           echo "$MACH9_SHA256  toolchains/mach9.tar.xz" | shasum -a 256 -c
           mkdir -p toolchains/engine
-          tar -xf toolchains/mach9.tar.xz -C toolchains/engine --strip-components 1 wine/lib/wine/aarch64-unix \
-            wine/lib/wine/aarch64-windows/mmdevapi.dll
+          tar -xf toolchains/mach9.tar.xz -C toolchains/engine --strip-components 5 \
+            wine/wine.app/Contents/SharedSupport/wine/lib/wine/aarch64-unix \
+            wine/wine.app/Contents/SharedSupport/wine/lib/wine/aarch64-windows/mmdevapi.dll
 
       - name: Restore llvm-mingw
         id: mingw
@@ -402,7 +403,7 @@ jobs:
       - name: Install Homebrew's bison, freetype, gnutls, SDL and ccache
         run: |
           brew install bison freetype gnutls sdl2-compat pkgconf ccache
-          # win32u.so's freetype.c is compiled against these headers; Mach9's v0.7.0 release run had 2.15.0
+          # win32u.so's freetype.c is compiled against these headers; Mach9's v0.8.1 release run had 2.15.0
           FREETYPE_VERSION=$(brew list --versions freetype | cut -d' ' -f2)
           echo "FREETYPE_VERSION=$FREETYPE_VERSION" >>"$GITHUB_ENV"
           echo "Homebrew's FreeType: $FREETYPE_VERSION, $(ccache --version | sed -n 1p)" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -1511,7 +1512,8 @@ jobs:
         run: |
           echo "$MACH9_SHA256  toolchains/mach9.tar.xz" | sha256sum -c
           mkdir -p toolchains/engine
-          tar -xf toolchains/mach9.tar.xz -C toolchains/engine --strip-components 1 wine/lib/wine/aarch64-unix
+          tar -xf toolchains/mach9.tar.xz -C toolchains/engine --strip-components 5 \
+            wine/wine.app/Contents/SharedSupport/wine/lib/wine/aarch64-unix
           python3 -I .github/gw2/compare.py selftest toolchains/engine/lib/wine/aarch64-unix
       # my ntdll.so's list of the server's requests is the enum's (jdrly/gw2-on-mac#218)
       - name: heatreq.h
