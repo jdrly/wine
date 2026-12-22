@@ -132,7 +132,9 @@
 
 unsigned int heat_sem_one_ns;
 unsigned long long heat_sem_one_ticks;
-unsigned long long heat_sem_cooldown_ticks;
+unsigned long long heat_sem_warm_span = HEAT_SEM_WARM_NS;
+unsigned long long heat_sem_back_span = HEAT_SEM_BACK_NS;
+unsigned long long heat_sem_rest_span = HEAT_SEM_REST_NS;
 
 unsigned int heat_sem_one_parse( const char *value )
 {

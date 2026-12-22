@@ -1252,7 +1252,10 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
                     while ((current = new))
                     {
                         if ((new = __sync_val_compare_and_swap( &semaphore->count, current, current - 1 )) == current)
+                        {
+                            if (sem_one) heat_sem_taken( objs[i] );  /* jdrly/gw2-on-mac#519, #550 */
                             return i;
+                        }
                     }
                     break;
                 }
@@ -1334,7 +1337,10 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
                 spun = TRUE;
                 if (sem_one)
                 {
-                    if (heat_sem_watch( objs[0], objs_shm[0] )) return 0;  /* jdrly/gw2-on-mac#519, #532 */
+                    enum heat_sem_result res = heat_sem_watch( objs[0], objs_shm[0] );  /* jdrly/gw2-on-mac#519, #532 */
+
+                    if (res == HEAT_SEM_TAKEN) return 0;
+                    if (res == HEAT_SEM_POSTED) continue;  /* jdrly/gw2-on-mac#550 */
                 }
                 else
                 {

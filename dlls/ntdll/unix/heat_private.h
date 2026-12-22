@@ -51,6 +51,7 @@
 #define HEAT_HIDDEN __attribute__((visibility("hidden")))
 
 extern unsigned int heat_mode HEAT_HIDDEN;
+extern mach_timebase_info_data_t heat_timebase HEAT_HIDDEN;  /* heat_now()'s, never cntvct_el0's */
 
 /***********************************************************************
  *  the counters' rows (heat.c has the rules)

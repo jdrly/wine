@@ -39,6 +39,9 @@
 #    (lock and event at :game), sem alone at its default scope with WINE_HEAT_WAKE=one,skip (the
 #    spin against the wake skip's sleeper count), every kind on with a scope of its own, and
 #    (jdrly/gw2-on-mac#368) the dev list's string, the lock at :game+halfworkers.
+#    Before them native/spin_clock.c times ISB spins against the system's clock (#550), and
+#    native/sem_one.c and wakes.exe test WINE_HEAT_SEM_ONE_SPIN off, on and with ISB. A late
+#    thread can find two of the cold semaphore's 200 credits at once, so up to 20 claims pass.
 # 5. (jdrly/gw2-on-mac#43) prof.exe under mine as WINE_HEAT_EXE with WINE_HEAT_PROF=1 and
 #    FEX_PROFILESTATS=1, once, 8 seconds. Block 2 runs it for a second with the sampler unset and set
 #    for another program, where no file of the sampler's may appear either. (jdrly/gw2-on-mac#111)
@@ -355,6 +358,8 @@ sem_one() {
     "$run" "$mine" "$work/prefix-sem-one-$name" "$exes/wakes.exe"
 }
 if want 4; then
+clang -O2 -Wall -Werror -o "$work/spin_clock" "${0:A:h}/native/spin_clock.c"  # jdrly/gw2-on-mac#550
+"$work/spin_clock"
 clang -O2 -Wall -Werror -o "$work/sem_one" "${0:A:h}/native/sem_one.c"
 "$work/sem_one"
 side sem-one-off sem_one off
@@ -372,25 +377,33 @@ awk '
             "no sleeper", row["wake_skipped"], "direct skips", row["sem1_skip_wake"]
       wakes[runs] += row["wake_one"]
     }
+    if ($1 == "thread" && row["name"] == "gw2-cold") {
+      print FILENAME, "cold worker claims", row["sem1_claim"]
+      colds++
+      if (row["sem1_claim"] > 20) cold_spins++
+    }
     if ($1 == "total" && row["release"] < 20000 && row["sem1_claim"]) exit 1
     if ($1 == "total" && row["release"] >= 20000) {
       print FILENAME, "claims", row["sem1_claim"], "hits", row["sem1_hit"], "misses", row["sem1_miss"], \
-            "skips", row["sem1_skip_wake"], "spurious", row["spurious"]
+            "posted", row["sem1_posted"], "skips", row["sem1_skip_wake"], "spurious", row["spurious"]
       hits[++runs] = row["sem1_hit"]
       skips[runs] = row["sem1_skip_wake"]
       spurious[runs] = row["spurious"]
       if (isb != (runs == 3)) exit 1
       if (isb && (!row["sem1_miss"] || row["sem1_ms"] <= 0)) exit 1
       claims[runs] = row["sem1_claim"]
-      if (claims[runs] != row["sem1_hit"] + row["sem1_miss"]) exit 1
+      posted[runs] = row["sem1_posted"]
+      if (claims[runs] != row["sem1_hit"] + row["sem1_miss"] + posted[runs]) exit 1
     }
   }
   END {
     if (runs != 3 || bursts[1] != 2 || bursts[2] != 2 || bursts[3] != 2 ||
         claims[1] || !hits[2] || !hits[3] || skips[2] != hits[2] || skips[3] != hits[3] ||
         wakes[2] >= wakes[1] || wakes[3] >= wakes[1] ||
-        spurious[2] > spurious[1] + 5000 || spurious[3] > spurious[1] + 5000) {
-      print "FAIL  I expected fewer burst wakes, 100% direct handoff skips and no spurious-wake regression (#519, #532)"
+        spurious[2] > spurious[1] + 5000 || spurious[3] > spurious[1] + 5000 ||
+        !posted[2] || !posted[3] || colds != 3 || cold_spins) {
+      print "FAIL  I expected fewer burst wakes, 100% direct handoff skips and no spurious-wake regression (#519, #532),"
+      print "      and spins that end when a release of two raises the count, and none on a cold semaphore (#550)"
       exit 1
     }
   }
