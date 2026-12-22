@@ -1,10 +1,12 @@
 /* gw2 (jdrly/gw2-on-mac#422): the Mac driver's native fullscreen decision
  * (dlls/winemac.drv/nativefs.h), built natively and run without AppKit or Wine. SWTOR on Mac's
- * scripts/nativefs-decide-test.c, with the same cases. tests/gw2/native/nativefs.zsh builds it,
- * runs it, and builds it again against three broken stubs (-DSTUB_NEVER_ENTER, a decision that
- * never enters, -DSTUB_IGNORE_DECLINED, one that forgets the player's exit, and
- * -DSTUB_NO_MAXIMIZED, #422's, which never takes a maximized window, jdrly/gw2-on-mac#435), which
- * have to fail it.
+ * scripts/nativefs-decide-test.c, with the same cases, and since jdrly/gw2-on-mac#548 the strip a
+ * Space leaves out for a camera housing. tests/gw2/native/nativefs.zsh builds it, runs it, and
+ * builds it again against five broken stubs, which have to fail it: -DSTUB_NEVER_ENTER, a decision
+ * that never enters, -DSTUB_IGNORE_DECLINED, one that forgets the player's exit,
+ * -DSTUB_NO_MAXIMIZED, #422's, which never takes a maximized window (jdrly/gw2-on-mac#435),
+ * -DSTUB_FORGET_REFUSAL, one that enters again while the game resizes its borderless window, and
+ * -DSTUB_SAFE_AREA_ALONE, a strip a point short of where the Space starts (both #548).
  *
  * Prints one line per failed check, then "<n> checks, <m> failed", and exits 1 if any failed. */
 #include <stdio.h>
@@ -31,13 +33,72 @@ static struct nfs_decision step(struct nfs_state *s, const struct nfs_facts *f, 
     if (g.maximized) g.borderless = 0;
     return nfs_step(s, &g, now);
 }
+#elif defined(STUB_FORGET_REFUSAL)
+static struct nfs_decision step(struct nfs_state *s, const struct nfs_facts *f, double now)
+{
+    s->refused = 0;
+    return nfs_step(s, f, now);
+}
 #else
 #define step nfs_step
+#endif
+
+#if defined(STUB_SAFE_AREA_ALONE)
+#define housing_strip(safe_top, visible_top) ((void)(visible_top), (int)(safe_top))
+#else
+#define housing_strip nfs_housing_strip
 #endif
 
 static int failures, checks;
 
 #define CHECK(cond, what) do { checks++; if (!(cond)) { failures++; printf("FAIL line %d: %s\n", __LINE__, what); } } while (0)
+
+/* A display's monitor in Windows pixels: its rect in points, `scale` pixels to one, without the
+   strip. */
+static int monitor_is(int x, int y, int w, int h, int strip, int scale, int left, int top, int right, int bottom)
+{
+    return x * scale == left && (y + strip) * scale == top && (x + w) * scale == right && (y + h) * scale == bottom;
+}
+
+/* jdrly/gw2-on-mac#548: the strip a fullscreen Space leaves out at the top of a screen */
+static void test_housing(void)
+{
+    struct nfs_strips strips;
+    int strip, i;
+
+    /* a 14-inch MacBook Pro at 1512x982: the Space's content is 1512x949, on the desktop and in
+       the Space, where the visible frame starts higher */
+    strip = housing_strip(32, 33);
+    CHECK(monitor_is(0, 0, 1512, 982, strip, 2, 0, 66, 3024, 1964), "14-inch: (0,66)-(3024,1964)");
+    CHECK(housing_strip(32, 32) == 33 && housing_strip(32, 0) == 33, "14-inch, no menu bar: the same strip");
+    /* a 16-inch at 1800x1169 */
+    strip = housing_strip(38, 39);
+    CHECK(monitor_is(0, 0, 1800, 1169, strip, 2, 0, 78, 3600, 2338), "16-inch: 1130 points high");
+    /* an external 4K display: a menu bar, but no housing */
+    strip = housing_strip(0, 25);
+    CHECK(monitor_is(0, 0, 1920, 1080, strip, 2, 0, 0, 3840, 2160), "no housing: the whole display");
+    /* the MacBook's display as the second one, left of and below the main one */
+    strip = housing_strip(32, 33);
+    CHECK(monitor_is(-1512, 98, 1512, 982, strip, 2, -3024, 262, 0, 2160), "a second display: its own top moves");
+    CHECK(housing_strip(31.5, 0) == 33, "a fraction of a point: the next whole one");
+
+    /* the largest strip of a display at a size holds, so its height never changes */
+    memset(&strips, 0, sizeof(strips));
+    CHECK(nfs_keep_strip(&strips, 1, 1512, 982, 0) == 0 && strips.count == 0, "nothing seen: 0, and no place taken");
+    CHECK(nfs_keep_strip(&strips, 1, 1512, 982, 33) == 33, "seen: 33");
+    CHECK(nfs_keep_strip(&strips, 1, 1512, 982, 38) == 38, "a taller one: 38");
+    CHECK(nfs_keep_strip(&strips, 1, 1512, 982, 33) == 38 && nfs_keep_strip(&strips, 1, 1512, 982, 0) == 38,
+          "a smaller one or none: 38 stays");
+    CHECK(nfs_keep_strip(&strips, 1, 1800, 1169, 0) == 0, "another size of the display: its own strip");
+    CHECK(nfs_keep_strip(&strips, 2, 1512, 982, 0) == 0, "another display of the size: its own strip");
+    for (i = 0; i < 2 * NFS_STRIPS; i++) nfs_keep_strip(&strips, 3, 1000 + i, 700, 33);
+    CHECK(strips.count == NFS_STRIPS && nfs_keep_strip(&strips, 3, 5000, 700, 33) == 33 &&
+          nfs_keep_strip(&strips, 1, 1512, 982, 0) == 38, "a full table: the given strip, and the seen ones stay");
+
+    CHECK(nfs_parse_housing("59") == 59 && nfs_parse_housing("200") == 200, "WINE_MACDRV_FAKE_HOUSING: 59, 200");
+    CHECK(!nfs_parse_housing("") && !nfs_parse_housing("0") && !nfs_parse_housing("201") && !nfs_parse_housing("-5") &&
+          !nfs_parse_housing("59pt") && !nfs_parse_housing("99999999999"), "WINE_MACDRV_FAKE_HOUSING: refused");
+}
 
 /* The game's fullscreen window on screen 1, the app active, nothing in a Space. */
 static struct nfs_facts game(void)
@@ -79,6 +140,8 @@ int main(void)
     struct nfs_state s;
     struct nfs_facts f, g;
     struct nfs_decision d;
+
+    test_housing();
 
     /* the option off: nothing, whatever the window is */
     memset(&s, 0, sizeof(s));
@@ -240,6 +303,30 @@ int main(void)
     settle_in_space(&s, f);
     CHECK(!nfs_correction(&s, 10.0) && !nfs_correction(&s, 11.0) && !nfs_correction(&s, 12.1) &&
           !nfs_correction(&s, 13.2) && !nfs_correction(&s, 14.3), "corrections spread out: no fight");
+
+    /* the game asks for the same rect again although it was told the Space's (#548): leaves at once
+       and stays out, also through a borderless size of its own on the way to its next one */
+    f = game();
+    settle_in_space(&s, f);
+    g = in_space(f); g.request_is_content = 0;
+    CHECK(act(&s, g, 10) == NFS_NOTHING, "a request that isn't the content: stay, Wine is told");
+    nfs_refuse(&s);
+    d = step(&s, &g, 10.1);
+    CHECK(d.action == NFS_EXIT && d.reason == NFS_REASON_FIGHT, "refused: exit at once, reason fight");
+    act(&s, f, 11);
+    CHECK(act(&s, f, 20) == NFS_NOTHING, "refused: stays out");
+    g = f; g.screen = 0;
+    act(&s, g, 21);
+    act(&s, f, 22);
+    CHECK(act(&s, f, 30) == NFS_NOTHING, "refused, then a 1x1 window on the way: stays out");
+    g = f; g.borderless = 0;
+    act(&s, g, 31);
+    act(&s, f, 32);
+    CHECK(act(&s, f, 32.3) == NFS_ENTER, "refused, then windowed: enter again");
+    nfs_refuse(&s);
+    act(&s, f, 33);
+    nfs_taken_over(&s);
+    CHECK(act(&s, f, 34) == NFS_ENTER, "refused, then the player enters by hand: the driver's again");
 
     /* failed entries: back off 2 s, 3 tries at most, until the game leaves fullscreen */
     memset(&s, 0, sizeof(s));

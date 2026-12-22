@@ -2,6 +2,8 @@
 
 Decided 2026-11-11. Status: accepted.
 
+Changed on 2026-12-23 by ADR 0029: `MonitorBelowHousing` is a second switch that is a registry value.
+
 Changed on 2026-12-14 by ADR 0027. I read `WINE_HEAT_NO_AVX` once for the whole prefix before compatdb.
 
 Changed on 2026-11-27 by ADR 0024: no switch is read in win32u any more, and Lint knows only

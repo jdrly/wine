@@ -27,6 +27,7 @@
 
 #include "config.h"
 #include "macdrv.h"
+#include "nativefs.h"  /* GW2 on Mac (jdrly/gw2-on-mac#548) */
 
 #include <IOKit/pwr_mgt/IOPMLib.h>
 
@@ -3343,6 +3344,16 @@ void macdrv_window_frame_changed(HWND hwnd, const macdrv_event *event)
         NtUserSetRawWindowPos(hwnd, rect, flags, FALSE);
         if (send_sizemove)
             send_message(hwnd, WM_EXITSIZEMOVE, 0, 0);
+
+        /* GW2 on Mac (jdrly/gw2-on-mac#548): a frame the program set from inside that call */
+        if (native_fullscreen && event->window_frame_changed.fullscreen && (data = get_win_data(hwnd)))
+        {
+            RECT visible = data->rects.visible, sent = rect_from_cgrect(event->window_frame_changed.frame);
+
+            if (data->cocoa_window && !data->minimized && !EqualRect(&visible, &sent))
+                macdrv_nativefs_frame_kept(data->cocoa_window, cgrect_from_rect(visible));
+            release_win_data(data);
+        }
     }
 }
 

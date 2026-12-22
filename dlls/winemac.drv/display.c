@@ -29,6 +29,7 @@
 #include <sys/sysctl.h>
 
 #include "macdrv.h"
+#include "nativefs.h"  /* GW2 on Mac (jdrly/gw2-on-mac#548) */
 
 WINE_DEFAULT_DEBUG_CHANNEL(display);
 
@@ -151,6 +152,15 @@ static void display_mode_to_devmode_fields(CGDirectDisplayID display_id, CGDispl
 }
 
 
+/* GW2 on Mac (jdrly/gw2-on-mac#548): the strip my monitors leave out above a mode, in the
+   mode's points */
+static int mode_housing_strip(CGDirectDisplayID display_id, CGDisplayModeRef display_mode)
+{
+    return macdrv_housing_strip(display_id, CGDisplayModeGetWidth(display_mode),
+                                CGDisplayModeGetHeight(display_mode), 0);
+}
+
+
 static BOOL set_setting_value(HKEY hkey, const char *name, DWORD val)
 {
     WCHAR nameW[128];
@@ -197,6 +207,9 @@ static BOOL write_display_settings(HKEY parent_hkey, CGDirectDisplayID displayID
         goto fail;
     val = CGDisplayModeGetPixelHeight(display_mode);
     if (!set_setting_value(display_hkey, "PixelHeight", val))
+        goto fail;
+    /* GW2 on Mac (jdrly/gw2-on-mac#548): for a process that starts while another mode is set */
+    if ((val = mode_housing_strip(displayID, display_mode)) && !set_setting_value(display_hkey, "HousingStrip", val))
         goto fail;
 
     pixel_encoding = CGDisplayModeCopyPixelEncoding(display_mode);
@@ -313,7 +326,7 @@ static struct display_mode_descriptor* create_original_display_mode_descriptor(C
     char buffer[4096];
     KEY_VALUE_PARTIAL_INFORMATION *value = (void *)buffer;
     HKEY hkey;
-    DWORD refresh100;
+    DWORD refresh100, housing;
 
     init_original_display_mode();
 
@@ -330,6 +343,8 @@ static struct display_mode_descriptor* create_original_display_mode_descriptor(C
         !read_dword(hkey, "RefreshRateTimes100", &refresh100) ||
         !read_dword(hkey, "IOFlags", &desc->io_flags))
         goto done;
+    if (read_dword(hkey, "HousingStrip", &housing)) /* GW2 on Mac (jdrly/gw2-on-mac#548) */
+        macdrv_housing_strip(displayID, desc->width, desc->height, housing);
     if (refresh100)
         desc->refresh = refresh100 / 100.0;
     else
@@ -703,7 +718,8 @@ static BOOL is_detached_mode(const DEVMODEW *mode)
            mode->dmPelsHeight == 0;
 }
 
-static CGDisplayModeRef find_best_display_mode(DEVMODEW *devmode, CFArrayRef display_modes, int bpp, struct display_mode_descriptor *desc)
+static CGDisplayModeRef find_best_display_mode(CGDirectDisplayID display_id, DEVMODEW *devmode, CFArrayRef display_modes,
+                                               int bpp, struct display_mode_descriptor *desc)
 {
     CFIndex count, i, best;
     CGDisplayModeRef best_display_mode;
@@ -723,6 +739,7 @@ static CGDisplayModeRef find_best_display_mode(DEVMODEW *devmode, CFArrayRef dis
         if (!refresh_rate)
             refresh_rate = 60;
 
+        height -= mode_housing_strip(display_id, display_mode); /* GW2 on Mac (jdrly/gw2-on-mac#548) */
         if (is_original && retina_enabled)
         {
             width *= 2;
@@ -773,6 +790,16 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
 
     init_original_display_mode();
 
+    /* GW2 on Mac (jdrly/gw2-on-mac#548): remember the strip of the mode about to go, which this
+       process may not have seen, so its height is found again on the way back */
+    if (monitor_below_housing)
+    {
+        struct macdrv_monitor *monitors;
+        int count;
+
+        if (!macdrv_get_monitors(kCGNullDirectDisplay, &monitors, &count)) free(monitors);
+    }
+
     /* TODO: support displays other than the main one */
     display_modes = copy_display_modes(CGMainDisplayID(), FALSE);
     if (!display_modes)
@@ -804,7 +831,7 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
         TRACE(" %sinterlaced", mode->dmDisplayFlags & DM_INTERLACED ? "" : "non-");
         TRACE("\n");
 
-        if (!(best_display_mode = find_best_display_mode(mode, display_modes, bpp, desc)))
+        if (!(best_display_mode = find_best_display_mode(CGMainDisplayID(), mode, display_modes, bpp, desc)))
         {
             ERR("No matching mode found %ux%ux%d @%u!\n", mode->dmPelsWidth, mode->dmPelsHeight,
                 bpp, mode->dmDisplayFrequency);
@@ -863,6 +890,7 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
         devmodes[i].dmSize = sizeof(*devmodes);
 
         display_mode_to_devmode_fields(display_id, mode, devmodes + i);
+        devmodes[i].dmPelsHeight -= mode_housing_strip(display_id, mode); /* GW2 on Mac (jdrly/gw2-on-mac#548) */
 
         if (retina_enabled && display_mode_matches_descriptor(mode, desc))
         {
@@ -900,6 +928,7 @@ static void display_get_current_mode(struct macdrv_monitor *monitor, CGDisplayMo
 {
     CGDisplayModeRef display_mode;
     CGDirectDisplayID display_id;
+    int strip;
 
     display_id = monitor->id;
     if (latent_mode)
@@ -912,6 +941,8 @@ static void display_get_current_mode(struct macdrv_monitor *monitor, CGDisplayMo
     devmode->dmFields |= DM_POSITION;
 
     display_mode_to_devmode_fields(display_id, display_mode, devmode);
+    strip = mode_housing_strip(display_id, display_mode); /* GW2 on Mac (jdrly/gw2-on-mac#548) */
+    devmode->dmPelsHeight -= strip;
     if (retina_enabled)
     {
         struct display_mode_descriptor *desc = create_original_display_mode_descriptor(display_id);
@@ -919,9 +950,14 @@ static void display_get_current_mode(struct macdrv_monitor *monitor, CGDisplayMo
         {
             devmode->dmPelsWidth *= 2;
             devmode->dmPelsHeight *= 2;
+            strip *= 2;
         }
         free_display_mode_descriptor(desc);
     }
+    /* from the display's own top, since rc_monitor has the strip of the mode the screen shows, which
+       isn't this one while it is latent */
+    if (monitor_below_housing)
+        devmode->dmPosition.y = CGRectGetMinY(cgrect_win_from_mac(CGDisplayBounds(display_id))) + strip;
 
     CFRelease(display_mode);
 }
@@ -937,6 +973,7 @@ static void apply_latent_mode_to_monitor(struct gdi_monitor *gdi_monitor, const 
     RECT real_monitor = gdi_monitor->rc_monitor, real_work = gdi_monitor->rc_work;
     RECT *monitor = &gdi_monitor->rc_monitor, *work = &gdi_monitor->rc_work;
 
+    monitor->top = latent_devmode->dmPosition.y; /* GW2 on Mac (jdrly/gw2-on-mac#548) */
     monitor->right = monitor->left + latent_devmode->dmPelsWidth;
     monitor->bottom = monitor->top + latent_devmode->dmPelsHeight;
 

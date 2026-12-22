@@ -32,6 +32,7 @@
 #import "cocoa_app.h"
 #import "cocoa_event.h"
 #import "cocoa_opengl.h"
+#import "nativefs.h"  /* GW2 on Mac (jdrly/gw2-on-mac#422) */
 
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
@@ -103,7 +104,8 @@ static NSScreen* screen_covered_by_rect(NSRect rect, NSArray* screens)
 {
     for (NSScreen* screen in screens)
     {
-        if (NSContainsRect(rect, [screen frame]))
+        /* GW2 on Mac (jdrly/gw2-on-mac#548): the part below a camera housing is the whole monitor */
+        if (NSContainsRect(rect, native_fullscreen ? macdrv_screen_frame(screen) : [screen frame]))
             return screen;
     }
     return nil;

@@ -3047,7 +3047,7 @@ int macdrv_clip_cursor(CGRect r)
             clipping = FALSE;
             for (screen in [NSScreen screens])
             {
-                if (!NSContainsRect(nsrect, [screen frame]))
+                if (!NSContainsRect(nsrect, macdrv_screen_frame(screen))) /* GW2 on Mac (jdrly/gw2-on-mac#548) */
                 {
                     clipping = TRUE;
                     break;
