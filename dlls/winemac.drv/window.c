@@ -33,6 +33,8 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
 
+#include "app_icon.h"  /* GW2 on Mac (jdrly/gw2-on-mac#559), needs the channel */
+
 
 static pthread_mutex_t win_data_mutex;
 static CFMutableDictionaryRef win_datas;
@@ -803,7 +805,8 @@ void activate_on_following_focus(void)
  */
 static void set_app_icon(void)
 {
-    CFArrayRef images = create_app_icon_images();
+    /* GW2 on Mac (jdrly/gw2-on-mac#559): the exe's icon unless WINE_MAC_APP_ICON settled it */
+    CFArrayRef images = app_icon_settled() ? NULL : create_app_icon_images();
     if (images)
     {
         macdrv_set_application_icon(images);

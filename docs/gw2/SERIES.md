@@ -23,6 +23,10 @@
   prefix, off by default. With it on, the monitor of a display with a camera housing and its
   modes start below the housing, as a fullscreen Space does (ADR 0029). With `NativeFullscreen`
   alone, a window that asks again for a rect I have corrected leaves the Space and stays out.
+- In `macdrv-app-icon` (#559) I read `WINE_MAC_APP_ICON` once per process, off by default. With
+  `bundle` the process keeps the icon of the bundle it runs from, and with an absolute path it gets
+  that file's image, in place of the exe's Windows icon. A file without an image falls back to the
+  exe's (ADR 0030).
 - In `spins` (#517) I read `WINE_HEAT_ALERT_PARK=1` once for the game, off by default.
   After the spin I change an idle alert word to PARKING (8) and wait on that value.
   An earlier source prevents the change. A later one changes the kernel comparison
@@ -140,6 +144,7 @@ How to read the columns:
 | `macdrv-restore` | 1 | A restored window becomes the foreground window before it is activated (#31) | none | shipped, always on | no | #160. WineHQ has it as `ede017e2b24`, so it goes empty on a base that has that commit | **keep.** Always on |
 | `mmdevapi-sessions` | 1, after the table's head | `IAudioSessionManager2`'s session notifications register and unregister with `S_OK` instead of `E_NOTIMPL`, so NAudio doesn't throw from its finalizer and end Blish HUD (jdrly/gw2-on-mac#387). In `mmdevapi.dll`, my one PE file (ADR 0025) | none | not in 0.2.1 | not yet: the app installs no PE file of mine | Blish HUD's test 1 on 0.2 died within 5 s on the finalizer's `NotImplementedException` (workspace `advisor-plans/2026-11-27-blish-hud/TEST1.md`) | **keep.** Always on, a fix without a switch (ADR 0006) |
 | `macdrv-nativefs` | 3, after the table's head | With `NativeFullscreen` set, the game's borderless window that covers one screen goes into a fullscreen Space of its own and out again, ported from SWTOR on Mac (jdrly/gw2-on-mac#422, ADR 0026). Since #435 a maximized one counts too when it is opaque and can activate the app, as I take GW2's DX11 Fullscreen to make it, and under `warn+nativefs` a `NATIVEFS: facts` line says why a window doesn't qualify. Since #548 `MonitorBelowHousing` has the monitor and its modes start below a camera housing, and a window that insists on another rect leaves the Space (ADR 0029). The decision and the window's side are in `nativefs*.h`, with hooks in `cocoa_window.m`, `cocoa_app.m`, `cocoa_display.m`, `display.c` and `window.c` | `NativeFullscreen` and `MonitorBelowHousing`, registry values (off), and `WINE_MACDRV_FAKE_HOUSING` (off, tests only) | not in 0.2.1 | Release, from 0.2.2.1: *Native fullscreen (own Space)*, off by default (jdrly/gw2-on-mac#423) | SWTOR on Mac's option of the same name (jdrly/swtor-on-mac#127) | **keep.** A player's setting |
+| `macdrv-app-icon` | 1, after the table's head | `WINE_MAC_APP_ICON` keeps the icon of the process's bundle or takes a file's, in place of the exe's Windows icon, which has no margin and looks too large on macOS 26 and later (jdrly/gw2-on-mac#559, ADR 0030). In `app_icon*.h`, with hooks in `window.c` and `cocoa_app.m` | `WINE_MAC_APP_ICON` (the exe's icon) | not in 0.2.1 | not yet | #559 | **keep.** For the app to set |
 | `kept-0.3.1-history` | 87 | athei's 34 commits of the 0.3.1 base and the 53 on them (50 mine, 3 of his fixes picked early), reachable under the merges | n/a | n/a | n/a | n/a | **keep as history.** Not replayed. Its content is in the 59 |
 | `engine-move-merges` | 2 | `9bcdcdd3048` and `5e7bde79c2a`, both with `d377654f9d1`'s tree | n/a | n/a | n/a | n/a | **keep as history.** No tree effect |
 
@@ -612,6 +617,7 @@ dlls/ntdll/unix/heatdl.h dlopen-fix
 dlls/ntdll/unix/heatmach.h mach-ports
 dlls/win32u/* win32u
 dlls/winemac.drv/nativefs*.h macdrv-nativefs
+dlls/winemac.drv/app_icon*.h macdrv-app-icon
 dlls/winemac.drv/macdrv_main.c macdrv-options
 dlls/mmdevapi/* mmdevapi-sessions
 ```
@@ -635,6 +641,7 @@ macdrv-options
 macdrv-surface
 macdrv-mouse-scale
 macdrv-nativefs
+macdrv-app-icon
 mmdevapi-sessions
 tests
 docs
@@ -659,6 +666,7 @@ macdrv-options Mac driver: The WINE_MACDRV_* switches, read in one place
 macdrv-surface Launcher: Cocoa gets a copy of each frame, and no frame equal to the last
 macdrv-mouse-scale Mac driver: A speed factor for the GameController mouse's counts
 macdrv-nativefs Mac driver: Native fullscreen, the game's borderless window in a Space of its own
+macdrv-app-icon Mac driver: The bundle's icon or a file's in place of the exe's
 tests Tests: The programs and the matrix under tests/gw2
 docs Docs: AGENTS.md, the switch and hook lists, MOVING.md, SERIES.md and the ADRs
 avx-hide ntdll: Hide x86 AVX on the shared page at prefix boot when requested

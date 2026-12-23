@@ -56,7 +56,7 @@
 #   winemac.so or mmdevapi.dll, VERSION, COPYING.LIB, LICENSE, kept 7 days. Up to jdrly/gw2-on-mac#374 macdrv-arm64-<commit> also had
 #   my win32u.so when the compare listed a changed function of it. VERSION's line "baseline:
 #   <file> <gate>" says which gate held, and its toolchain line names the runner. Its line
-#   "switches: …" names every WINE_HEAT_* (ntdll.so) or WINE_MACDRV_* (winemac.so) variable the
+#   "switches: …" names every WINE_HEAT_* (ntdll.so) or WINE_MACDRV_* and WINE_MAC_* (winemac.so) variable the
 #   file reads, from the sources, and the step fails unless those are exactly that kind of string in each file (.github/gw2/switches.zsh).
 # tested: on a push I check the merged pull request's tree, ancestry and individual jobs
 #   (.github/gw2/tested.py, jdrly/gw2-on-mac#531, docs/gw2/adr/0028). I need a successful build,
@@ -82,6 +82,9 @@
 #   as I take GW2's Fullscreen to make it, while three other maximized windows don't qualify (#435).
 #   With MonitorBelowHousing and a camera housing the tests make up, the monitor starts below it,
 #   and a window that insists on its rect is out of the Space again and stays out (#548).
+#   tests/gw2/native/app_icon.zsh tests WINE_MAC_APP_ICON natively, the choice in window.c and the
+#   Cocoa side with AppKit, and window.exe under the engine with my winemac.so has the driver read
+#   the exe's icon only when the variable is unset or names no image (jdrly/gw2-on-mac#559).
 #   leftover.exe leaves a process behind, and tests/gw2/run.zsh has to fail its run, name the
 #   process and end it (jdrly/gw2-on-mac#128). rundll.exe has rundll32 call the entry point of a
 #   stand-in for arcdps's d3d11.dll: it has to fail with Wine's default order and pass with the app's
@@ -929,7 +932,7 @@ jobs:
             for lib in "${libs[@]}"; do
               case $lib in
                 ntdll) prefix=WINE_HEAT; sources=("$SRC"/dlls/ntdll/unix/*.[ch]) ;;
-                winemac) prefix=WINE_MACDRV; sources=("$SRC"/dlls/winemac.drv/*.[chm]) ;;
+                winemac) prefix='WINE_MAC(DRV)?'; sources=("$SRC"/dlls/winemac.drv/*.[chm]) ;;
               esac
               line=$("$GW2/switches.zsh" "$prefix" "$dir/$lib.so" "${sources[@]}") || exit 1
               # shellcheck disable=SC2206 # the names have no spaces, and the line is split on purpose
@@ -1159,6 +1162,48 @@ jobs:
       - name: The native fullscreen decision, natively
         if: matrix.lane == 'window' && env.RUN_WINEMAC == '1'
         run: tests/gw2/native/nativefs.zsh "$RUNNER_TEMP/nativefs"
+      # jdrly/gw2-on-mac#559: WINE_MAC_APP_ICON, natively: set_app_icon() cut out of window.c, and
+      # the Cocoa side (dlls/winemac.drv/app_icon_file.h) with AppKit. It leaves app_icon.icns for
+      # the next step
+      - name: The application icon, natively
+        if: matrix.lane == 'window' && env.RUN_WINEMAC == '1'
+        run: tests/gw2/native/app_icon.zsh "$RUNNER_TEMP/app-icon"
+      # and under the engine with my winemac.so: window.exe with the variable unset, bundle, that
+      # file and a missing one. create_app_icon_images(), which reads the exe's icon, traces its
+      # call on the image channel, so it has to show when the variable is unset or the file is
+      # missing, and only then; and the driver complains only about the missing file. How the icon
+      # looks in the Dock and in Cmd+Tab is a check on my Mac.
+      - name: The application icon
+        if: matrix.lane == 'window' && env.RUN_WINEMAC == '1'
+        run: |
+          if ! grep -qF 'gw2 test window: the Mac driver started' "$RUNNER_TEMP/window.txt"; then
+            echo "::error::the Mac driver doesn't start on this runner, and this step needs it"
+            exit 1
+          fi
+          status=0
+          for mode in unset bundle file missing; do
+            exe=0 err=0
+            unset WINE_MAC_APP_ICON
+            case $mode in
+              unset) exe=1 ;;
+              bundle) export WINE_MAC_APP_ICON=bundle ;;
+              file) export WINE_MAC_APP_ICON=$RUNNER_TEMP/app-icon/app_icon.icns ;;
+              missing) export WINE_MAC_APP_ICON=$RUNNER_TEMP/app-icon/missing.icns; exe=1 err=1 ;;
+            esac
+            prefix=$RUNNER_TEMP/app-icon-$mode
+            GW2_TEST_WINEDEBUG=-all,trace+image,err+macdrv tests/gw2/run.zsh "$RUNNER_TEMP/macdrv/wine" "$prefix" \
+              "$RUNNER_TEMP/tests/window.exe"
+            tr -d '\r' <"$prefix/window.log" >"$RUNNER_TEMP/app-icon-$mode.log"
+            reads=$(grep -cE 'trace:image:create_app_icon_images' "$RUNNER_TEMP/app-icon-$mode.log" || true)
+            errors=$(grep -cE 'err:macdrv:.*WINE_MAC_APP_ICON=' "$RUNNER_TEMP/app-icon-$mode.log" || true)
+            echo "WINE_MAC_APP_ICON $mode: the exe's icon read $reads times, $errors complaints" | tee -a "$GITHUB_STEP_SUMMARY"
+            if (( (reads > 0) != exe || (errors > 0) != err )); then
+              echo "::error::WINE_MAC_APP_ICON $mode: the exe's icon has to be $( ((exe)) && echo read || echo "left alone"), with $( ((err)) && echo a || echo no) complaint"
+              cat "$RUNNER_TEMP/app-icon-$mode.log"
+              status=1
+            fi
+          done
+          exit "$status"
       # jdrly/gw2-on-mac#111: the requests log's fex line, built natively from
       # dlls/ntdll/unix/heatfex.h and run on stats objects of FEX's versions 2 and 3; and
       # jdrly/gw2-on-mac#156: the rate of FEX's counter on this runner, which it prints, and a
@@ -1537,7 +1582,7 @@ jobs:
       - name: The switch index
         run: |
           # shellcheck disable=SC2016 # the backticks are the table's, not a command
-          diff <(grep -ohE 'getenv\( *"WINE_(HEAT|MACDRV)_[A-Z0-9_]+" *\)' dlls/ntdll/unix/*.[ch] dlls/winemac.drv/*.[chm] | grep -oE 'WINE_[A-Z0-9_]+' | sort -u) \
+          diff <(grep -ohE 'getenv\( *"WINE_(HEAT|MAC|MACDRV)_[A-Z0-9_]+" *\)' dlls/ntdll/unix/*.[ch] dlls/winemac.drv/*.[chm] | grep -oE 'WINE_[A-Z0-9_]+' | sort -u) \
                <(grep -oE '^\| `WINE_[A-Z0-9_]+`' .github/gw2/SWITCHES.md | grep -oE 'WINE_[A-Z0-9_]+' | sort -u)
       # compare.py's self-test: every address-bearing instruction of the engine's file changed in
       # turn has to show. Here and not in the build job (jdrly/gw2-on-mac#234): compare.py reads
