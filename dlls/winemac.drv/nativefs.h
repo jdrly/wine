@@ -38,6 +38,26 @@
 extern bool native_fullscreen;
 /* warn+nativefs, for the Cocoa side (macdrv_main.c sets it before the Cocoa app starts) */
 extern bool macdrv_nativefs_warn_on;
+/* MonitorBelowHousing under HKCU\Software\Wine\Mac Driver, for the whole prefix and off unless
+   set, read once by setup_options (jdrly/gw2-on-mac#548) */
+extern bool monitor_below_housing;
+/* WINE_MACDRV_FAKE_HOUSING, only the tests' */
+extern int fake_housing;
+/* In nativefs_display.h: the largest strip seen for a display at a size in points, this one
+   counted in. 0 with MonitorBelowHousing off. Any thread may ask. */
+extern int macdrv_housing_strip(unsigned int display, int width, int height, int strip);
+#ifdef __WINE_MACDRV_COCOA_H
+/* (Declared here and not in macdrv_cocoa.h: every object includes that one, and compare.py holds
+   an object to the engine's build only while none of its headers changed.) In nativefs_window.h,
+   from the window's thread: the frame a program chose inside the delivery of the Space's. */
+extern void macdrv_nativefs_frame_kept(WineWindow *window, CGRect frame);
+#endif
+#ifdef __OBJC__
+@class NSScreen;
+/* In nativefs_display.h: the part of the screen's frame below its strip, the whole frame
+   without one */
+extern NSRect macdrv_screen_frame(NSScreen* screen);
+#endif
 /* In nativefs_window.h. The first says "on" on the nativefs channel, from any thread. The
    other two run on the main thread: every window asks the decision again, or after a display
    change settles first. */
@@ -53,6 +73,66 @@ extern void macdrv_nativefs_displays_changed(void);
 #define NFS_SETTLE          1.0     /* after a real display change */
 #define NFS_FIGHT_COUNT     3       /* more than this many corrections ... */
 #define NFS_FIGHT_WINDOW    2.0     /* ... in this many seconds is a fight */
+
+/* The strip at the top of a screen that a fullscreen Space leaves out for the camera housing
+   (jdrly/gw2-on-mac#548), in whole points. safe_top is the screen's safe area inset and
+   visible_top how far its visible frame starts below its top. The Space starts a point below the
+   safe area, where the visible frame starts on the desktop. In the Space, and with a menu bar that
+   hides itself, the visible frame starts higher, so safe_top + 1 is the least. */
+static inline int nfs_housing_strip(double safe_top, double visible_top)
+{
+    double top;
+    int strip;
+
+    if (safe_top <= 0) return 0;
+    top = visible_top > safe_top + 1 ? visible_top : safe_top + 1;
+    strip = (int)top;
+    return strip < top ? strip + 1 : strip;
+}
+
+/* The largest strip seen for each display and size in points, so a mode keeps its height while
+   another one is set and no Space changes it. Only screens with a strip take a place. */
+#define NFS_STRIPS 32
+struct nfs_strips
+{
+    int count;
+    struct { unsigned int display; int width, height, strip; } seen[NFS_STRIPS];
+};
+
+static inline int nfs_keep_strip(struct nfs_strips *s, unsigned int display, int width, int height, int strip)
+{
+    int i;
+
+    for (i = 0; i < s->count; i++)
+    {
+        if (s->seen[i].display != display || s->seen[i].width != width || s->seen[i].height != height) continue;
+        if (s->seen[i].strip < strip) s->seen[i].strip = strip;
+        return s->seen[i].strip;
+    }
+    if (strip > 0 && s->count < NFS_STRIPS)
+    {
+        s->seen[s->count].display = display;
+        s->seen[s->count].width = width;
+        s->seen[s->count].height = height;
+        s->seen[s->count++].strip = strip;
+    }
+    return strip;
+}
+
+/* WINE_MACDRV_FAKE_HOUSING's value: a safe area inset of 1 to 200 points in decimal digits, or 0
+   for anything else */
+static inline int nfs_parse_housing(const char *str)
+{
+    int value = 0;
+
+    for (; *str; str++)
+    {
+        if (*str < '0' || *str > '9') return 0;
+        value = value * 10 + *str - '0';
+        if (value > 200) return 0;
+    }
+    return value;
+}
 
 /* What the window knows when it asks (no times in here: a change of any of these restarts the
    stability clock). */
@@ -92,6 +172,7 @@ struct nfs_state
     double retry_at;        /* a failed entry: no entry before this */
     int failed_enters;
     int declined;           /* the player left the Space by hand, or a fight: stay out */
+    int refused;            /* declined for a fight: the game's 1x1 on the way to its next size doesn't end it */
     int fight_pending;      /* leave for a fight */
     double corrections[NFS_FIGHT_COUNT + 1];
     int exit_failures;      /* 1: retry once at exit_retry_at; 2: stuck */
@@ -204,10 +285,12 @@ static inline struct nfs_decision nfs_step(struct nfs_state *s, const struct nfs
         s->changed_at = now;
     }
     /* The player's exit and the failed tries hold until the game leaves its fullscreen mode
-       (the next mode switch) or the window goes away. */
+       (the next mode switch) or the window goes away.  A refusal takes a title bar or a hidden
+       window: a game that insists on its size also resizes its borderless window on the way. */
+    if (!f->borderless || !f->ordered_in) s->refused = 0;
     if (!nfs_is_game_fullscreen(f))
     {
-        s->declined = 0;
+        s->declined = s->refused;
         s->fight_pending = 0;
         s->failed_enters = 0;
         s->retry_at = 0;
@@ -286,9 +369,20 @@ static inline void nfs_declined(struct nfs_state *s)
 static inline void nfs_taken_over(struct nfs_state *s)
 {
     s->declined = 0;
+    s->refused = 0;
     s->fight_pending = 0;
     s->failed_enters = 0;
     s->retry_at = 0;
+}
+
+/* The game insists on a size the Space doesn't have: the window leaves (reason fight) and stays
+   out. */
+static inline void nfs_refuse(struct nfs_state *s)
+{
+    s->declined = 1;
+    s->refused = 1;
+    s->fight_pending = 1;
+    memset(s->corrections, 0, sizeof(s->corrections));
 }
 
 /* Wine was told the Space's real frame because its request differs; returns 1 when that makes
@@ -303,9 +397,7 @@ static inline int nfs_correction(struct nfs_state *s, double now)
     for (i = 0; i <= NFS_FIGHT_COUNT; i++)
         if (s->corrections[i] > 0 && now - s->corrections[i] < NFS_FIGHT_WINDOW) n++;
     if (n <= NFS_FIGHT_COUNT) return 0;
-    s->declined = 1;
-    s->fight_pending = 1;
-    memset(s->corrections, 0, sizeof(s->corrections));
+    nfs_refuse(s);
     return 1;
 }
 

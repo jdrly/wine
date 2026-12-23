@@ -52,6 +52,7 @@
     {
         nfsRequestWine = contentRect;
         if (![self nfsOwnsFrame]) return NO;
+        nfsRequestCame = TRUE;
         [self nfsReconcile];
         return YES;
     }
@@ -493,19 +494,39 @@
             [self postWindowFrameChanged:self.wine_fractionalFrame fullscreen:FALSE resizing:FALSE skipSizeMove:TRUE];
     }
 
+    /* Whether Wine has yet to take a frame off the window's queue: in the Space, the correction. */
+    - (BOOL) nfsCorrectionQueued
+    {
+        __block BOOL queued = FALSE;
+
+        [queue discardEventsPassingTest:^BOOL (macdrv_event* event){
+            if (event->type == WINDOW_FRAME_CHANGED && event->window == self) queued = TRUE;
+            return NO; /* only a look */
+        }];
+        return queued;
+    }
+
     /* In the Space, Wine's request differs from the window's real content (a notch, a menu bar
-       that stays): Wine is told the real frame, once per distinct request. */
+       that stays): Wine is told the real frame, once per distinct request.  The same request again
+       is the game's refusal (jdrly/gw2-on-mac#548): it draws at a size and place the window doesn't
+       have, so the window leaves the Space and stays out.  One that comes while the correction is
+       still queued isn't: Wine sends its frame along with every change of order or focus. */
     - (void) nfsTellWineRealFrame
     {
         NSRect request = [self nfsRequest];
         NSRect content = [self contentRectForFrameRect:[self frame]];
+        BOOL came = nfsRequestCame;
 
-        if (NSIsEmptyRect(request) || nativefs_rects_close(request, content))
+        nfsRequestCame = FALSE;
+        if (NSIsEmptyRect(request) || nativefs_rects_close(request, content)) return; /* Wine has it */
+        if (NSEqualRects(request, nfsToldFor))
         {
-            nfsToldFor = NSZeroRect; /* Wine has it */
+            if (!came || [self nfsCorrectionQueued]) return;
+            nativefs_log("reconcile", @"fight (request=%@ again)", nativefs_wine_rect(request));
+            nfs_refuse(&nfs);
+            [self nfsReconcile];
             return;
         }
-        if (NSEqualRects(request, nfsToldFor)) return;
         nfsToldFor = request;
         [self postWindowFrameChanged:[self frame] fullscreen:TRUE resizing:FALSE skipSizeMove:TRUE];
         nativefs_log("reconcile", @"resize told wine=%@ (request=%@)", nativefs_wine_rect(content), nativefs_wine_rect(request));
@@ -521,5 +542,6 @@
     {
         if (!native_fullscreen) return;
         nfs_displays_changed(&nfs, [[NSProcessInfo processInfo] systemUptime]);
+        nfsToldFor = NSZeroRect; /* the Space's content may be another one now */
         [self nfsReconcile];
     }

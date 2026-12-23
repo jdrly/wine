@@ -1,4 +1,4 @@
-/* gw2 (jdrly/gw2-on-mac#422, #435): native fullscreen, the Mac driver's NativeFullscreen option.
+/* gw2 (jdrly/gw2-on-mac#422, #435, #548): native fullscreen, the Mac driver's NativeFullscreen option.
  * A borderless window that covers the primary monitor, as GW2's Windowed Fullscreen makes it, or
  * is maximized there, as I take its DX11 Fullscreen to do, goes into a fullscreen Space of its own,
  * and comes out when it is windowed.
@@ -33,6 +33,31 @@
  * Space puts the window where Windows asked. The workflow reads the NATIVEFS lines from the
  * log (warn+nativefs): their facts lines say which windows qualified, and why the others didn't.
  *
+ * With WINE_MACDRV_FAKE_HOUSING set, on and off first check that the primary monitor still starts at
+ * 0: without MonitorBelowHousing it does nothing.
+ *
+ * GW2_TEST_NATIVEFS=prepare and housing are jdrly/gw2-on-mac#548's, the monitor below a camera
+ * housing. explorer.exe loads the driver before this program runs, so prepare only writes
+ * MonitorBelowHousing=y under HKCU\Software\Wine\Mac Driver and passes, and housing runs in the
+ * same prefix after its wineserver has ended. The runner has no housing, so housing needs
+ * WINE_MACDRV_FAKE_HOUSING, a safe area inset of that many points. The Space on the runner still
+ * covers the whole screen, so its content isn't the monitor the program sees. That tests what the
+ * driver does with a game that insists on the monitor's rect, and can't test that such a game stays
+ * in the Space of a Mac with a housing. Both need a compatdb rule with emulate_modeset=false, as my
+ * app has it: Mach9's own is true, and win32u then answers mode sets without the driver and puts
+ * the monitor at 0. With NativeFullscreen=y as well:
+ * 1. the monitor starts at least a point below the inset, the current mode is where the monitor is
+ *    and as large, the list of modes has it and not the display's whole height, the work area is
+ *    inside the monitor, and setting the current mode and the default one changes none of it
+ * 2. a popup covering the monitor, for 10 s, since it goes in and out in that time, that sets the
+ *    monitor's rect again from inside WM_WINDOWPOSCHANGED whenever it gets another one: the driver
+ *    enters, tells it the Space's content, and leaves on the answer (reason fight). Then 1x1 and
+ *    the monitor's rect again, for 3 s: it stays out
+ * 3. windowed, which ends the refusal, then the popup again, taking what it is told, for 6 s: the
+ *    driver enters. Then 1x1 and the monitor's rect again, for 4 s: the driver leaves
+ * 4. windowed and destroyed
+ * At the end of 2 and 3 the window has to be at the monitor's rect.
+ *
  * Without GW2_TEST_NATIVEFS, or without the Mac driver, it says so and passes: the matrix runs
  * every program. Prints "gw2 test fullscreen: passed", or names what failed and exits 1. */
 #include <stdio.h>
@@ -43,11 +68,22 @@
 static LONG (WINAPI *p__wine_unix_spawnvp)( char * const argv[], int wait );
 static char *activate_argv[2];
 static LONG activate_status;
+static const RECT *insist; /* the rect window_proc sets again when the window gets another one */
 
 static int fail( const char *what )
 {
     printf( "gw2 test fullscreen: %s failed (error %lu)\n", what, GetLastError() );
     return 1;
+}
+
+static LRESULT CALLBACK window_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+    RECT r;
+
+    if (msg == WM_WINDOWPOSCHANGED && insist && GetWindowRect( hwnd, &r ) && !EqualRect( &r, insist ))
+        SetWindowPos( hwnd, NULL, insist->left, insist->top, insist->right - insist->left,
+                      insist->bottom - insist->top, SWP_NOZORDER | SWP_NOACTIVATE );
+    return DefWindowProcW( hwnd, msg, wp, lp );
 }
 
 /* takes the window's messages for <ms> milliseconds */
@@ -203,16 +239,183 @@ static int must_not_qualify( const char *step, const char *what, DWORD ex_style,
     return 0;
 }
 
+/* sets a Mac driver option to y under HKCU\<path> */
+static int set_option( const WCHAR *path, const WCHAR *name )
+{
+    HKEY key;
+    LONG err = RegCreateKeyExW( HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL );
+
+    if (err) { SetLastError( err ); return fail( "RegCreateKeyEx" ); }
+    err = RegSetValueExW( key, name, 0, REG_SZ, (const BYTE *)L"y", sizeof(L"y") );
+    RegCloseKey( key );
+    if (err) { SetLastError( err ); return fail( "RegSetValueEx" ); }
+    return 0;
+}
+
+/* the monitor, the current mode and the list of modes agree on the part below the housing */
+static int check_monitor( const char *when, int housing, RECT *monitor )
+{
+    MONITORINFO mi = { .cbSize = sizeof(mi) };
+    DEVMODEW dm = { .dmSize = sizeof(dm) }, listed = { .dmSize = sizeof(listed) };
+    RECT mode, both;
+    DWORD i, width, height;
+    BOOL found = FALSE;
+
+    if (!GetMonitorInfoW( MonitorFromPoint( (POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY ), &mi ))
+        return fail( "GetMonitorInfo" );
+    if (!EnumDisplaySettingsW( NULL, ENUM_CURRENT_SETTINGS, &dm )) return fail( "EnumDisplaySettings" );
+    *monitor = mi.rcMonitor;
+    SetRect( &mode, dm.dmPosition.x, dm.dmPosition.y, dm.dmPosition.x + dm.dmPelsWidth, dm.dmPosition.y + dm.dmPelsHeight );
+    printf( "gw2 test fullscreen: %s: monitor (%ld,%ld)-(%ld,%ld), work area (%ld,%ld)-(%ld,%ld), mode (%ld,%ld)-(%ld,%ld)\n",
+            when, monitor->left, monitor->top, monitor->right, monitor->bottom, mi.rcWork.left, mi.rcWork.top,
+            mi.rcWork.right, mi.rcWork.bottom, mode.left, mode.top, mode.right, mode.bottom );
+    if (monitor->top <= housing)
+    {
+        printf( "gw2 test fullscreen: the monitor doesn't start below a housing of %d\n", housing );
+        return 1;
+    }
+    if (!EqualRect( &mode, monitor ))
+    {
+        printf( "gw2 test fullscreen: the current mode isn't the monitor\n" );
+        return 1;
+    }
+    if (!IntersectRect( &both, &mi.rcWork, monitor ) || !EqualRect( &both, &mi.rcWork ))
+    {
+        printf( "gw2 test fullscreen: the work area isn't inside the monitor\n" );
+        return 1;
+    }
+    width = dm.dmPelsWidth;
+    height = dm.dmPelsHeight;
+    for (i = 0; EnumDisplaySettingsW( NULL, i, &listed ); i++)
+    {
+        if (listed.dmPelsWidth != width) continue;
+        if (listed.dmPelsHeight == height) found = TRUE;
+        if (listed.dmPelsHeight == height + monitor->top)
+        {
+            printf( "gw2 test fullscreen: mode %lu has the display's whole height\n", i );
+            return 1;
+        }
+    }
+    if (!found)
+    {
+        printf( "gw2 test fullscreen: none of the %lu modes is %lux%lu\n", i, width, height );
+        return 1;
+    }
+    return 0;
+}
+
+/* changes the mode, to the one the monitor has: it has to work and leave the monitor alone */
+static int change_mode( const char *when, DEVMODEW *dm, int housing, const RECT *monitor )
+{
+    LONG ret = ChangeDisplaySettingsW( dm, dm ? CDS_FULLSCREEN : 0 );
+    RECT now;
+
+    if (ret != DISP_CHANGE_SUCCESSFUL)
+    {
+        printf( "gw2 test fullscreen: %s: ChangeDisplaySettings returned %ld\n", when, ret );
+        return 1;
+    }
+    pump( 1500 );
+    if (check_monitor( when, housing, &now )) return 1;
+    if (EqualRect( &now, monitor )) return 0;
+    printf( "gw2 test fullscreen: %s: the monitor changed\n", when );
+    return 1;
+}
+
+/* 1x1, then the monitor's rect again, as a game resets its device; takes messages for <ms> and
+   checks that the window ends at the rect */
+static int through_1x1( HWND hwnd, const RECT *monitor, DWORD ms, const char *when )
+{
+    RECT rect;
+
+    if (!SetWindowPos( hwnd, NULL, monitor->left, monitor->top, 1, 1, SWP_NOZORDER | SWP_NOACTIVATE ) ||
+        !SetWindowPos( hwnd, NULL, monitor->left, monitor->top, monitor->right - monitor->left,
+                       monitor->bottom - monitor->top, SWP_NOZORDER | SWP_NOACTIVATE ))
+        return fail( "SetWindowPos" );
+    pump( ms );
+    if (!print_rect( hwnd, when, &rect )) return fail( "GetWindowRect" );
+    if (EqualRect( &rect, monitor )) return 0;
+    printf( "gw2 test fullscreen: the %s rect isn't the monitor's\n", when );
+    return 1;
+}
+
+/* GW2_TEST_NATIVEFS=housing, see the top */
+static int test_housing( const WNDCLASSW *cls, const RECT *windowed, char *activate )
+{
+    const char *fake = getenv( "WINE_MACDRV_FAKE_HOUSING" );
+    int housing = fake ? atoi( fake ) : 0;
+    DEVMODEW dm = { .dmSize = sizeof(dm) };
+    RECT monitor, rect;
+    HWND hwnd;
+
+    if (housing <= 0)
+    {
+        printf( "gw2 test fullscreen: housing needs WINE_MACDRV_FAKE_HOUSING\n" );
+        return 1;
+    }
+    /* a window of the desktop's loads the driver */
+    hwnd = CreateWindowExW( 0, cls->lpszClassName, L"gw2 test fullscreen", WS_POPUP, 0, 0, 1, 1, NULL, NULL,
+                            cls->hInstance, NULL );
+    if (!hwnd) return fail( "CreateWindowEx" );
+    if (!GetModuleHandleW( L"winemac.drv" ))
+    {
+        printf( "gw2 test fullscreen: housing needs the Mac driver\n" );
+        return 1;
+    }
+    printf( "gw2 test fullscreen: step 1, the monitor below a housing of %d\n", housing );
+    if (check_monitor( "at start", housing, &monitor )) return 1;
+    if (!EnumDisplaySettingsW( NULL, ENUM_CURRENT_SETTINGS, &dm )) return fail( "EnumDisplaySettings" );
+    if (change_mode( "the current mode set", &dm, housing, &monitor )) return 1;
+    if (change_mode( "the default mode set", NULL, housing, &monitor )) return 1;
+
+    printf( "gw2 test fullscreen: step 2, a popup that insists on the monitor's rect, hwnd %#lx\n", handle( hwnd ) );
+    insist = &monitor;
+    if (!SetWindowPos( hwnd, NULL, monitor.left, monitor.top, monitor.right - monitor.left,
+                       monitor.bottom - monitor.top, SWP_NOZORDER | SWP_NOACTIVATE ))
+        return fail( "SetWindowPos" );
+    ShowWindow( hwnd, SW_SHOW );
+    SetForegroundWindow( hwnd );
+    if (!UpdateWindow( hwnd )) return fail( "UpdateWindow" );
+    if (activate)
+        printf( "gw2 test fullscreen: activate exited with %ld\n", run_activate( activate ) );
+    pump( 10000 );
+    insist = NULL;
+    if (!print_rect( hwnd, "insisted", &rect )) return fail( "GetWindowRect" );
+    if (!EqualRect( &rect, &monitor ))
+    {
+        printf( "gw2 test fullscreen: the insisted rect isn't the monitor's\n" );
+        return 1;
+    }
+    if (through_1x1( hwnd, &monitor, 3000, "refused" )) return 1;
+
+    printf( "gw2 test fullscreen: step 3, windowed, then the popup again\n" );
+    if (go_windowed( hwnd, windowed, "windowed" )) return 1;
+    SetLastError( 0 );
+    if (!SetWindowLongPtrW( hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE ) && GetLastError())
+        return fail( "SetWindowLongPtr" );
+    if (!SetWindowPos( hwnd, NULL, monitor.left, monitor.top, monitor.right - monitor.left,
+                       monitor.bottom - monitor.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED ))
+        return fail( "SetWindowPos" );
+    pump( 6000 );
+    if (!print_rect( hwnd, "taken", &rect )) return fail( "GetWindowRect" );
+    if (through_1x1( hwnd, &monitor, 4000, "set again" )) return 1;
+
+    printf( "gw2 test fullscreen: step 4, windowed and destroyed\n" );
+    if (go_windowed( hwnd, windowed, "windowed again" )) return 1;
+    if (!DestroyWindow( hwnd )) return fail( "DestroyWindow" );
+    pump( 250 );
+    printf( "gw2 test fullscreen: passed\n" );
+    return 0;
+}
+
 int main( void )
 {
-    WNDCLASSW cls = { .lpfnWndProc = DefWindowProcW, .lpszClassName = L"gw2 test fullscreen" };
+    WNDCLASSW cls = { .lpfnWndProc = window_proc, .lpszClassName = L"gw2 test fullscreen" };
     MONITORINFO mi = { .cbSize = sizeof(mi) };
     const RECT windowed = { 100, 100, 740, 580 };
     RECT rect, in_space;
     const char *mode = getenv( "GW2_TEST_NATIVEFS" );
     char *activate = getenv( "GW2_TEST_ACTIVATE" );
-    HKEY key;
-    LONG err;
     HWND hwnd;
 
     setvbuf( stdout, NULL, _IONBF, 0 );
@@ -222,19 +425,21 @@ int main( void )
         printf( "gw2 test fullscreen: passed\n" );
         return 0;
     }
-    if (strcmp( mode, "on" ) && strcmp( mode, "off" ))
+    if (!strcmp( mode, "prepare" ))
     {
-        printf( "gw2 test fullscreen: GW2_TEST_NATIVEFS is on or off, not %s\n", mode );
+        if (set_option( L"Software\\Wine\\Mac Driver", L"MonitorBelowHousing" )) return 1;
+        printf( "gw2 test fullscreen: MonitorBelowHousing=y for the prefix\n" );
+        printf( "gw2 test fullscreen: passed\n" );
+        return 0;
+    }
+    if (strcmp( mode, "on" ) && strcmp( mode, "off" ) && strcmp( mode, "housing" ))
+    {
+        printf( "gw2 test fullscreen: GW2_TEST_NATIVEFS is on, off, prepare or housing, not %s\n", mode );
         return 1;
     }
-    if (!strcmp( mode, "on" ))
+    if (strcmp( mode, "off" ))
     {
-        err = RegCreateKeyExW( HKEY_CURRENT_USER, L"Software\\Wine\\AppDefaults\\fullscreen.exe\\Mac Driver", 0, NULL,
-                               0, KEY_SET_VALUE, NULL, &key, NULL );
-        if (err) { SetLastError( err ); return fail( "RegCreateKeyEx" ); }
-        err = RegSetValueExW( key, L"NativeFullscreen", 0, REG_SZ, (const BYTE *)L"y", sizeof(L"y") );
-        RegCloseKey( key );
-        if (err) { SetLastError( err ); return fail( "RegSetValueEx" ); }
+        if (set_option( L"Software\\Wine\\AppDefaults\\fullscreen.exe\\Mac Driver", L"NativeFullscreen" )) return 1;
         printf( "gw2 test fullscreen: NativeFullscreen=y for fullscreen.exe\n" );
     }
     else printf( "gw2 test fullscreen: NativeFullscreen unset\n" );
@@ -242,6 +447,7 @@ int main( void )
     cls.hInstance = GetModuleHandleW( NULL );
     cls.hbrBackground = GetStockObject( DKGRAY_BRUSH );
     if (!RegisterClassW( &cls )) return fail( "RegisterClass" );
+    if (!strcmp( mode, "housing" )) return test_housing( &cls, &windowed, activate );
     if (!GetMonitorInfoW( MonitorFromPoint( (POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY ), &mi ))
         return fail( "GetMonitorInfo" );
     hwnd = CreateWindowExW( 0, cls.lpszClassName, L"gw2 test fullscreen", WS_POPUP, mi.rcMonitor.left,
@@ -256,6 +462,11 @@ int main( void )
     }
     printf( "gw2 test fullscreen: the Mac driver started\n" );
     if (!hwnd) return fail( "CreateWindowEx" );
+    if (getenv( "WINE_MACDRV_FAKE_HOUSING" ) && mi.rcMonitor.top)
+    {
+        printf( "gw2 test fullscreen: MonitorBelowHousing unset, but the monitor starts at %ld\n", mi.rcMonitor.top );
+        return 1;
+    }
 
     printf( "gw2 test fullscreen: step 1, Windowed Fullscreen, a popup covering the monitor (%ld,%ld)-(%ld,%ld), hwnd %#lx\n",
             mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom, handle( hwnd ) );

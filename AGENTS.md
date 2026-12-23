@@ -51,8 +51,9 @@ Every line of mine in an upstream file is a possible conflict at the next rebase
 
 Every change in behaviour sits behind a switch, an environment variable that is off unless set and
 read once. `.github/gw2/SWITCHES.md` lists them, and Lint fails when it misses one the sources read.
-The one exception is the Mac driver's native fullscreen, behind the registry value
-`NativeFullscreen`, which SWTOR on Mac's driver reads too (`docs/gw2/adr/0026`).
+The two exceptions are in the Mac driver, behind registry values: native fullscreen,
+`NativeFullscreen`, which SWTOR on Mac's driver reads too (`docs/gw2/adr/0026`), and the monitor
+below a camera housing, `MonitorBelowHousing` (`docs/gw2/adr/0029`).
 A fix to athei's or Wine's code without a switch goes into `UPSTREAM.md`'s second table.
 
 ## Read on

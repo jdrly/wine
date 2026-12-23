@@ -59,6 +59,8 @@ bool surface_copy = false;  /* WINE_MACDRV_SURFACE, see setup_options */
 bool surface_skip = false;
 double gcmouse_scale = 1;  /* WINE_MACDRV_MOUSE_SCALE, see setup_options */
 bool native_fullscreen = false;  /* NativeFullscreen, see setup_options */
+bool monitor_below_housing = false;  /* MonitorBelowHousing, see setup_options */
+int fake_housing = 0;  /* WINE_MACDRV_FAKE_HOUSING, see setup_options */
 /* Where the input method window goes, in client coordinates of the focus
    window, for a program that never places it; unset by default. */
 bool ime_fallback_position_set = false;
@@ -282,7 +284,7 @@ static void setup_options(void)
 {
     static const WCHAR macdriverW[] = {'\\','M','a','c',' ','D','r','i','v','e','r',0};
     WCHAR buffer[MAX_PATH + 16], *p, *appname;
-    const char *surface_mode, *mouse_scale;
+    const char *surface_mode, *mouse_scale, *housing;
     HKEY hkey, appkey = 0;
     DWORD len;
 
@@ -428,6 +430,13 @@ static void setup_options(void)
         retina_enabled = IS_OPTION_TRUE(buffer[0]);
 
     retina_on = retina_enabled;
+
+    /* GW2 on Mac (jdrly/gw2-on-mac#548): the monitor of a display with a camera housing starts
+       below it (nativefs_display.h). Without appkey as well: the monitors are the prefix's. */
+    if (!get_config_key(hkey, NULL, "MonitorBelowHousing", buffer, sizeof(buffer)))
+        monitor_below_housing = IS_OPTION_TRUE(buffer[0]);
+    if ((housing = getenv("WINE_MACDRV_FAKE_HOUSING")) && !(fake_housing = nfs_parse_housing(housing)))
+        ERR("WINE_MACDRV_FAKE_HOUSING=%s is not a whole number from 1 to 200\n", debugstr_a(housing));
 
     if (appkey) NtClose(appkey);
     if (hkey) NtClose(hkey);

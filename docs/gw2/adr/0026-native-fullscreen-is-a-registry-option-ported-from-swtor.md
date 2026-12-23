@@ -2,6 +2,9 @@
 
 Decided 2026-11-30. Status: accepted.
 
+Changed on 2026-12-23 by ADR 0029: a window that asks again for the rect the driver has just
+corrected leaves the Space, and `MonitorBelowHousing` is a second registry option.
+
 SWTOR on Mac's Mac driver can move the game's borderless window that covers one screen into a
 fullscreen Space of its own, so Cmd-Tab, Mission Control and Space swipes treat it as a Mac game
 (jdrly/swtor-on-mac#127, `patches/winemac-native-fullscreen.patch`). GW2 on Mac gets the same in
@@ -33,8 +36,8 @@ program.
 - `.github/gw2/SWITCHES.md` names the option apart from its table. Lint reads `getenv` calls, and a
   build's `switches:` line in `VERSION` names variables, so neither knows it. My app knows the
   option from the fork commit it pins.
-- `tests/gw2/native/nativefs.zsh` runs SWTOR's decision test on the runner, with the three broken
-  stubs that have to fail it (#435 added #422's own rule as the third). `tests/gw2/fullscreen.c`
+- `tests/gw2/native/nativefs.zsh` runs SWTOR's decision test on the runner, with the broken
+  stubs that have to fail it (#435 added #422's own rule as the third, #548 two more). `tests/gw2/fullscreen.c`
   is the window test: a popup covering the monitor, the same window maximized (#435), and three
   maximized windows that must not qualify, with the option set and unset, under the engine with
   my winemac.so. On GitHub's runner

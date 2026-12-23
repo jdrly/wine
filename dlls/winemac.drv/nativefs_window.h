@@ -59,11 +59,13 @@ static unsigned int nativefs_screen_id(NSScreen* screen)
     return [[[screen deviceDescription] objectForKey:@"NSScreenNumber"] unsignedIntValue];
 }
 
-/* The screen whose frame the content rect (Cocoa coordinates) covers exactly, or 0. */
+/* The screen whose frame the content rect (Cocoa coordinates) covers exactly, or 0.  The part of
+   the frame below a camera housing counts as well as the whole (jdrly/gw2-on-mac#548). */
 static unsigned int nativefs_screen_for_rect(NSRect rect)
 {
     for (NSScreen* screen in [NSScreen screens])
-        if (nativefs_rects_close(rect, [screen frame])) return nativefs_screen_id(screen);
+        if (nativefs_rects_close(rect, [screen frame]) || nativefs_rects_close(rect, macdrv_screen_frame(screen)))
+            return nativefs_screen_id(screen);
     return 0;
 }
 
@@ -94,6 +96,7 @@ static NSString* nativefs_wine_rect(NSRect rect)
     BOOL nfsPendingFeaturesValid;  /* a style request recorded while AppKit owned the window */
     struct macdrv_window_features nfsPendingFeatures;
     NSRect nfsToldFor;             /* the request Wine was last told the Space's real frame for */
+    BOOL nfsRequestCame;           /* a frame request the correction hasn't looked at yet (jdrly/gw2-on-mac#548) */
     NSTimeInterval nfsTimerAt;
     NSTimeInterval nfsKeepFrameUntil; /* just out of the Space: AppKit's own late frames don't count */
     const char* nfsSkipped;
@@ -106,6 +109,8 @@ static NSString* nativefs_wine_rect(NSRect rect)
 
     - (void) nfsReconcile;
     - (void) nfsDisplaysChanged;
+    - (BOOL) nfsHoldFrame:(NSRect)contentRect;
+    - (BOOL) nfsOwnsFrame;
 
 @end
 
@@ -145,6 +150,22 @@ void macdrv_nativefs_displays_changed(void)
     for (WineWindow* window in [NSApp windows])
         if ([window isKindOfClass:[WineWindow class]])
             [window nfsDisplaysChanged];
+}
+
+/***********************************************************************
+ *              macdrv_nativefs_frame_kept
+ *
+ * jdrly/gw2-on-mac#548: a program answered the Space's real frame with a frame of its own while
+ * Wine was still delivering it, and Wine sends Cocoa no frame then.  In the driver's Space that is
+ * a request like any other.
+ */
+void macdrv_nativefs_frame_kept(WineWindow* window, CGRect frame)
+{
+    OnMainThread(^{
+        /* (out of the Space again, Wine is told the frame the window has there) */
+        if ([window nfsOwnsFrame])
+            [window nfsHoldFrame:NSRectFromCGRect(cgrect_mac_from_win(frame))];
+    });
 }
 
 #endif /* __WINE_MACDRV_NATIVEFS_WINDOW_H */

@@ -15,12 +15,18 @@ switch its file doesn't have. Issue numbers are in jdrly/gw2-on-mac.
 Lint holds this table to the sources: a `getenv` of a `WINE_HEAT_*` or `WINE_MACDRV_*` name
 without a row fails it, and so does a row whose name nothing reads.
 
-One option of mine is a registry value and no variable: `NativeFullscreen` under
+Two options of mine are registry values and no variables. The first is `NativeFullscreen` under
 `HKCU\Software\Wine\AppDefaults\<exe>\Mac Driver` or `HKCU\Software\Wine\Mac Driver`, `y`, `t` or
 `1` for on, off unless set. The Mac driver reads it once in `setup_options()`, and with it on moves
 the game's borderless window that covers a screen into a fullscreen Space of its own
 (`nativefs.h`, #422). My app writes it for `Gw2-64.exe`, as SWTOR on Mac's writes it for
 `swtor.exe`. Lint and the `switches:` line know variables only, so neither names it (ADR 0026).
+
+The second is `MonitorBelowHousing` under `HKCU\Software\Wine\Mac Driver`, with the same values, off
+unless set and read at the same place. It holds for the whole prefix, so I don't read it from an
+`AppDefaults` key. With it on, the monitor of a display with a camera housing starts below the
+housing, where a fullscreen Space starts, and its modes are that much shorter (`nativefs_display.h`,
+#548, ADR 0029). A display without a housing stays as it is.
 
 `WINE_MACDRV_VIEW`, `WINE_MACDRV_CLIP`, `WINE_MACDRV_CALL`, `WINE_MACDRV_DRAIN` (#62),
 `WINE_WIN32U_SETCURSOR` and `WINE_WIN32U_PEEK_YIELD` (#61) are gone since 2026-11-27, with my
@@ -48,3 +54,4 @@ the game's borderless window that covers a screen into a fullscreen Space of its
 | `WINE_HEAT_APFLG` | `heat.c`, `signal_arm64.c`, `thread.c` | `1` | off, Wine 12's `0xf0200000` | Adds Apple hardware PF and AF (NZCV bits 26 and 27, `0x0c000000`) on ARM64 signal save and restore, syscall frames and server contexts. The x64-only bits (`0x0000c020`) stay in contexts only | #463, #503 |
 | `WINE_MACDRV_SURFACE` | `macdrv_main.c`, `surface.c` | `copy`, `copy,skip` | off | `copy` uses Mach9's own double-buffered IOSurface copy. `copy,skip` also skips handing over an identical frame when the shape is unchanged | #57, #503 |
 | `WINE_MACDRV_MOUSE_SCALE` | `macdrv_main.c`, `cocoa_gcmouse.m` | a number above 0 and up to 100, digits and a point | `1` | A factor on a GameController mouse's counts, for the game's mouse-look | #59 |
+| `WINE_MACDRV_FAKE_HOUSING` | `macdrv_main.c`, `nativefs_display.h` | a whole number from 1 to 200 | off | Only the tests set it. With `MonitorBelowHousing` on, every screen counts as one with a camera housing and a safe area inset of that many points. Without that option it does nothing | #548 |
