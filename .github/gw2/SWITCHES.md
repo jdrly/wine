@@ -4,8 +4,9 @@ A switch is an environment variable that turns one change of mine on. Unset, eac
 as athei's does. I read `WINE_HEAT_NO_AVX` once at prefix boot, before compatdb. It applies to
 every process sharing that page (ADR 0027). I read the other `WINE_HEAT_*` switches once in `heat_init()` at process start,
 right after compatdb, so that a compatdb rule's `env=` can set them. I read the Mac driver's once in
-`setup_options()` when the driver loads, except `WINE_MAC_APP_ICON`, which I read once in
-`set_app_icon()`, when the process first asks for the desktop window. A value a switch doesn't know counts as unset, and
+`setup_options()` when the driver loads, except the `WINE_MAC_*` ones. I read `WINE_MAC_APP_ICON` once in
+`set_app_icon()`, when the process first asks for the desktop window, and the other three in
+`transformProcessToForeground:`, when it gets its Dock tile. A value a switch doesn't know counts as unset, and
 the Mac driver logs it. The lists
 (`WINE_HEAT_WAKE`, `WINE_HEAT_SPIN`, `WINE_HEAT_PROF_THREADS`) skip an entry they don't know and
 keep the rest. The per-process `WINE_HEAT_*`
@@ -57,3 +58,6 @@ housing, where a fullscreen Space starts, and its modes are that much shorter (`
 | `WINE_MACDRV_MOUSE_SCALE` | `macdrv_main.c`, `cocoa_gcmouse.m` | a number above 0 and up to 100, digits and a point | `1` | A factor on a GameController mouse's counts, for the game's mouse-look | #59 |
 | `WINE_MACDRV_FAKE_HOUSING` | `macdrv_main.c`, `nativefs_display.h` | a whole number from 1 to 200 | off | Only the tests set it. With `MonitorBelowHousing` on, every screen counts as one with a camera housing and a safe area inset of that many points. Without that option it does nothing | #548 |
 | `WINE_MAC_APP_ICON` | `app_icon.h`, `window.c`, `app_icon_file.h` | `bundle`, or an absolute path to an `.icns` or another image | the exe's Windows icon | The process's icon in the Dock and Cmd+Tab. `bundle` keeps the one of the bundle it runs from, a path takes that file's image. If the file has no image I can read, I log it and use the exe's. It acts in every process that has it (ADR 0030) | #559 |
+| `WINE_MAC_APP_NAME` | `app_identity.h`, `cocoa_app.m` | a name in UTF-8 | the loader's | The process's display name in LaunchServices, which Cmd+Tab shows, and the name in the Hide and Quit items of the application menu. The Dock doesn't take it from here but from `WINE_MAC_APP_BUNDLE`. It acts in every process that has it, as the next two do (ADR 0031) | #564 |
+| `WINE_MAC_APP_BUNDLE` | `app_identity.h` | an absolute path to an `.app` folder I can read and search | the loader's | The process's bundle in LaunchServices, set before the activation policy. The Dock shows the folder's name without `.app`. I log any other path and ignore it together with `WINE_MAC_APP_BUNDLE_ID` (ADR 0031) | #564 |
+| `WINE_MAC_APP_BUNDLE_ID` | `app_identity.h` | that bundle's identifier | the loader's | The process's bundle identifier in LaunchServices. Without a `WINE_MAC_APP_BUNDLE` I can use I log it and ignore it (ADR 0031) | #564 |
