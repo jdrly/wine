@@ -43,15 +43,17 @@
  * WINE_MACDRV_FAKE_HOUSING, a safe area inset of that many points. The Space on the runner still
  * covers the whole screen, so its content isn't the monitor the program sees. That tests what the
  * driver does with a game that insists on the monitor's rect, and can't test that such a game stays
- * in the Space of a Mac with a housing. With NativeFullscreen=y as well:
+ * in the Space of a Mac with a housing. Both need a compatdb rule with emulate_modeset=false, as my
+ * app has it: Mach9's own is true, and win32u then answers mode sets without the driver and puts
+ * the monitor at 0. With NativeFullscreen=y as well:
  * 1. the monitor starts at least a point below the inset, the current mode is where the monitor is
  *    and as large, the list of modes has it and not the display's whole height, the work area is
  *    inside the monitor, and setting the current mode and the default one changes none of it
- * 2. a popup covering the monitor, for 6 s as in step 1 above, that sets the monitor's rect again
- *    from inside WM_WINDOWPOSCHANGED whenever it gets another one: the driver enters, tells it the
- *    Space's content, and leaves on the answer (reason fight). Then 1x1 and the monitor's rect
- *    again, for 3 s: it stays out
- * 3. windowed, which ends the refusal, then the popup again, taking what it is told, for 4 s: the
+ * 2. a popup covering the monitor, for 10 s, since it goes in and out in that time, that sets the
+ *    monitor's rect again from inside WM_WINDOWPOSCHANGED whenever it gets another one: the driver
+ *    enters, tells it the Space's content, and leaves on the answer (reason fight). Then 1x1 and
+ *    the monitor's rect again, for 3 s: it stays out
+ * 3. windowed, which ends the refusal, then the popup again, taking what it is told, for 6 s: the
  *    driver enters. Then 1x1 and the monitor's rect again, for 4 s: the driver leaves
  * 4. windowed and destroyed
  * At the end of 2 and 3 the window has to be at the monitor's rect.
@@ -376,7 +378,7 @@ static int test_housing( const WNDCLASSW *cls, const RECT *windowed, char *activ
     if (!UpdateWindow( hwnd )) return fail( "UpdateWindow" );
     if (activate)
         printf( "gw2 test fullscreen: activate exited with %ld\n", run_activate( activate ) );
-    pump( 6000 );
+    pump( 10000 );
     insist = NULL;
     if (!print_rect( hwnd, "insisted", &rect )) return fail( "GetWindowRect" );
     if (!EqualRect( &rect, &monitor ))
@@ -394,7 +396,7 @@ static int test_housing( const WNDCLASSW *cls, const RECT *windowed, char *activ
     if (!SetWindowPos( hwnd, NULL, monitor.left, monitor.top, monitor.right - monitor.left,
                        monitor.bottom - monitor.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED ))
         return fail( "SetWindowPos" );
-    pump( 4000 );
+    pump( 6000 );
     if (!print_rect( hwnd, "taken", &rect )) return fail( "GetWindowRect" );
     if (through_1x1( hwnd, &monitor, 4000, "set again" )) return 1;
 

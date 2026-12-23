@@ -54,8 +54,12 @@ game has nothing to correct.
   for the safe area inset. `tests/gw2/fullscreen.c` checks the monitor, the modes, the work area and
   the refusal with it. The Space there still covers the whole screen, so that the game stays in the
   Space on a real housing, with picture and clicks in the same place, is a check on such a Mac.
-- With `EmulateModeset`=`Y` win32u answers mode sets without the driver. I don't handle the
-  strip there. My app writes `N`.
+- The option needs win32u's mode emulation off. With it on, win32u answers a mode set without the
+  driver, puts the primary monitor at (0,0) and keeps it there, only shorter: the first run on the
+  runner went from (0,60)-(1024,768) to (0,0)-(1024,708) when the program set the current mode. I
+  build no `win32u.so` (ADR 0024), so I don't handle that. Mach9 0.8.1's compatdb turns emulation on
+  for every program, over the registry's `EmulateModeset`. My app has the rule
+  `exe=*;emulate_modeset=false` since jdrly/gw2-on-mac#541, and the engine test runs with it too.
 
 ## Alternatives I rejected
 

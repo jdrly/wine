@@ -1231,7 +1231,9 @@ jobs:
       # jdrly/gw2-on-mac#548: WINE_MACDRV_FAKE_HOUSING gives this runner's screen a camera housing of
       # 59 points. Both runs have it and check that it moves nothing without MonitorBelowHousing.
       # Then a third prefix gets that option in one run (prepare), and the next one there (housing)
-      # checks the monitor, its modes and its work area. The Space here still covers the whole
+      # checks the monitor, its modes and its work area. Both runs have the app's compatdb rule
+      # emulate_modeset=false: Mach9's own is true, and with it win32u answers mode sets without the
+      # driver and puts the monitor back at 0 (docs/gw2/adr/0029). The Space here still covers the whole
       # screen, so the window isn't at the monitor's rect in it. A window that sets that rect again
       # has to be out of the Space with it both times: in front, the log has to have two "enter",
       # two "entered", two "fight", two "exit reason=fight" and two "exited" lines. That the game
@@ -1335,6 +1337,8 @@ jobs:
           fi
           # #548: the monitor below a housing, and the window that insists on its rect
           prefix=$RUNNER_TEMP/fullscreen-housing
+          export WINE_COMPATDB_FILE=$RUNNER_TEMP/fullscreen.rules
+          echo 'exe=*;emulate_modeset=false' >"$WINE_COMPATDB_FILE"
           for mode in prepare housing; do
             rc=0
             GW2_TEST_NATIVEFS=$mode GW2_TEST_ACTIVATE=$RUNNER_TEMP/activate GW2_TEST_WINEDEBUG=-all,warn+nativefs \
