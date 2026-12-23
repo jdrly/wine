@@ -1,11 +1,6 @@
 #ifndef __NTDLL_UNIX_HEATSPIN_H
 #define __NTDLL_UNIX_HEATSPIN_H
 
-#ifdef __APPLE__
-#include <mach/mach_time.h>
-extern mach_timebase_info_data_t heat_timebase __attribute__((visibility("hidden")));
-#endif
-
 struct heat_spin_clock
 {
     unsigned long long start, deadline;
@@ -22,34 +17,30 @@ static inline void heat_pause( BOOL isb )
 #endif
 }
 
-static inline unsigned long long heat_spin_ticks( unsigned int ns, unsigned int numer, unsigned int denom )
+/* cntvct_el0 ticks and nanoseconds, by the rate cntfrq_el0 states and nothing else. Mach's timebase
+ * is another clock's: on my M5 Max mach_absolute_time() runs at 24 MHz and cntvct_el0 at 1 GHz
+ * (jdrly/gw2-on-mac#156, #550). CNTFRQ_EL0 has 32 bits and both remainders stay below 2^30 or the
+ * rate, so no product passes 2^63. I round a budget up, so a spin isn't shorter than asked, and
+ * an elapsed time down. */
+static inline unsigned long long heat_ns_to_ticks( unsigned long long ns, unsigned int freq )
 {
-    return ((unsigned long long)ns * denom + numer - 1) / numer;
+    return ns / 1000000000 * freq + (ns % 1000000000 * freq + 999999999) / 1000000000;
 }
 
-static inline unsigned long long heat_ticks_to_ns( unsigned long long ticks, unsigned int numer, unsigned int denom )
+static inline unsigned long long heat_ticks_to_ns( unsigned long long ticks, unsigned int freq )
 {
-    if (!denom) return 0;
-    return (ticks / denom) * numer + (ticks % denom) * numer / denom;
-}
-
-static inline void heat_timebase_ratio( unsigned int *numer, unsigned int *denom )
-{
-#ifdef __APPLE__
-    *numer = heat_timebase.numer;
-    *denom = heat_timebase.denom;
-#elif defined(__aarch64__)
-    unsigned long long freq;
-    __asm__ __volatile__( "mrs %0, cntfrq_el0" : "=r"(freq) );
-    *numer = 1000000000;
-    *denom = (unsigned int)freq;
-#else
-    *numer = 1;
-    *denom = 1;
-#endif
+    if (!freq) return 0;
+    return ticks / freq * 1000000000 + ticks % freq * 1000000000 / freq;
 }
 
 #ifdef __aarch64__
+static inline unsigned int heat_counter_freq(void)
+{
+    unsigned long long freq;
+    __asm__ __volatile__( "mrs %0, cntfrq_el0" : "=r"(freq) );
+    return freq;
+}
+
 static inline unsigned long long heat_counter_ticks(void)
 {
     unsigned long long ticks;
@@ -91,12 +82,7 @@ static inline struct heat_spin_clock heat_spin_begin( unsigned long long budget_
 {
 #ifdef __aarch64__
     if (heat_mode & HEAT_SPIN_ISB)
-    {
-        unsigned int numer, denom;
-        heat_timebase_ratio( &numer, &denom );
-        if (numer && denom)
-            return heat_spin_begin_ticks( budget_ns, heat_spin_ticks( budget_ns, numer, denom ) );
-    }
+        return heat_spin_begin_ticks( budget_ns, heat_ns_to_ticks( budget_ns, heat_counter_freq() ) );
 #endif
     return heat_spin_begin_ticks( budget_ns, 0 );
 }
@@ -117,14 +103,7 @@ static inline BOOL heat_spin_expired( const struct heat_spin_clock *clock )
 static inline unsigned long long heat_spin_elapsed_ns( const struct heat_spin_clock *clock )
 {
 #ifdef __aarch64__
-    if (clock->isb)
-    {
-        unsigned long long ticks = heat_counter_ticks() - clock->start;
-        unsigned int numer, denom;
-
-        heat_timebase_ratio( &numer, &denom );
-        return heat_ticks_to_ns( ticks, numer, denom );
-    }
+    if (clock->isb) return heat_ticks_to_ns( heat_counter_ticks() - clock->start, heat_counter_freq() );
 #endif
     return heat_now() - clock->start;
 }

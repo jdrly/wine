@@ -1765,21 +1765,16 @@ void heat_init(void)
     if ((mode & (HEAT_SPIN_ANY | HEAT_SEM_ONE_SPIN)) &&
         (p = getenv( "WINE_HEAT_SPIN_ISB" )) && !strcmp( p, "1" ))
     {
-        unsigned int numer, denom;
-        heat_timebase_ratio( &numer, &denom );
-        if (numer && denom)
+        unsigned int kind, freq = heat_counter_freq();  /* jdrly/gw2-on-mac#550: not Mach's timebase */
+        if (freq)
         {
-            unsigned int kind;
             for (kind = 0; kind < HEAT_SPIN_KINDS; kind++)
-                if (heat_spin_ns[kind])
-                    heat_spin_ticks_budget[kind] = heat_spin_ticks( heat_spin_ns[kind], numer, denom );
-            if (heat_spin_wlock_ns)
-                heat_spin_wlock_ticks = heat_spin_ticks( heat_spin_wlock_ns, numer, denom );
-            if (heat_sem_one_ns)
-            {
-                heat_sem_one_ticks = heat_spin_ticks( heat_sem_one_ns, numer, denom );
-                heat_sem_cooldown_ticks = heat_spin_ticks( HEAT_SEM_COOLDOWN_NS, numer, denom );
-            }
+                heat_spin_ticks_budget[kind] = heat_ns_to_ticks( heat_spin_ns[kind], freq );
+            heat_spin_wlock_ticks = heat_ns_to_ticks( heat_spin_wlock_ns, freq );
+            heat_sem_one_ticks = heat_ns_to_ticks( heat_sem_one_ns, freq );
+            heat_sem_warm_span = heat_ns_to_ticks( HEAT_SEM_WARM_NS, freq );
+            heat_sem_back_span = heat_ns_to_ticks( HEAT_SEM_BACK_NS, freq );
+            heat_sem_rest_span = heat_ns_to_ticks( HEAT_SEM_REST_NS, freq );
             mode |= HEAT_SPIN_ISB;
         }
     }

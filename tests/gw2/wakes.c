@@ -24,6 +24,10 @@
  *       twice: with skip, wake_shared equals that thread's releases and wake_skipped is 0
  *       (jdrly/gw2-on-mac#249). wake_shared is 0 on every other row this test reads.
  *
+ * With GW2_TEST_SEM_ONE=1 it runs only the cases of WINE_HEAT_SEM_ONE_SPIN, for matrix.zsh's block
+ * 4: jobs in bursts to one worker, one credit a release and two, and to four; three producers at
+ * once, one of them two credits a release; and a cold semaphore (jdrly/gw2-on-mac#519, #532, #550).
+ *
  * Each case prints its name first; a stall shows as the run's time limit with the last name
  * printed. Prints "gw2 test wakes: passed" and exits 0, or names what failed and exits 1.
  * "wakes.exe child" is the child of 14. */
@@ -38,6 +42,8 @@
 #define ROUNDS 200
 #define NO_WAITER 1000000
 #define SHARED 10000
+#define PAIRS 5000
+#define COLD 200
 
 static const char *current = "startup";
 static BOOL sem_one;
@@ -589,25 +595,59 @@ static void test_no_waiter(void)
     if (shared.none + shared.one != shared.release) FAIL( "with two handles, every release makes a wake call" );
 }
 
+/* jobs one after another, each release of <arg> credits once the last one's are taken */
 static DWORD WINAPI burst_producer( void *arg )
 {
     LARGE_INTEGER freq, start, taken, now;
-    int i, fast = 0, prior = jobs_taken;
+    int i, fast = 0, prior = jobs_taken, credits = (int)(INT_PTR)arg, rounds = credits > 1 ? PAIRS : JOBS;
 
     QueryPerformanceFrequency( &freq );
     QueryPerformanceCounter( &start );
-    for (i = 0; i < JOBS; i++)
+    for (i = 0; i < rounds; i++)
     {
-        release( jobs_sem, 1 );
-        while (jobs_taken < prior + i + 1) YieldProcessor();
+        release( jobs_sem, credits );
+        while (jobs_taken < prior + (i + 1) * credits) YieldProcessor();
         QueryPerformanceCounter( &taken );
         do QueryPerformanceCounter( &now );
         while ((now.QuadPart - taken.QuadPart) * 1000000 < 4 * freq.QuadPart);
         if ((now.QuadPart - start.QuadPart) * 1000000 <= 10 * freq.QuadPart) fast++;
         start = now;
     }
-    printf( "gw2 test wakes: %d gaps up to 10 us\n", fast );
+    printf( "gw2 test wakes: %d gaps up to 10 us of %d releases of %d\n", fast, rounds, credits );
     return 0;
+}
+
+/* jdrly/gw2-on-mac#550: a semaphore that gets a credit every 2 ms or so is cold, and its worker
+ * doesn't spin on it. matrix.zsh reads the worker's row in the counters' log by its name. */
+static HANDLE cold_sem;
+
+static DWORD WINAPI cold_worker( void *arg )
+{
+    HRESULT (WINAPI *pSetThreadDescription)( HANDLE, const WCHAR * );
+    int i;
+
+    pSetThreadDescription = (void *)GetProcAddress( GetModuleHandleW( L"kernel32.dll" ), "SetThreadDescription" );
+    if (!pSetThreadDescription || FAILED( pSetThreadDescription( GetCurrentThread(), L"gw2-cold" ) ))
+        FAIL( "SetThreadDescription" );
+    for (i = 0; i < COLD; i++) if (WaitForSingleObject( cold_sem, INFINITE ) != WAIT_OBJECT_0) return 1;
+    return 0;
+}
+
+static void test_cold(void)
+{
+    HANDLE worker;
+    int i;
+
+    start( "cold semaphore" );
+    cold_sem = private_semaphore( COLD );
+    worker = thread( cold_worker, NULL );
+    for (i = 0; i < COLD; i++)
+    {
+        Sleep( 2 );
+        release( cold_sem, 1 );
+    }
+    join( worker, 10000 );
+    CloseHandle( cold_sem );
 }
 
 static DWORD WINAPI concurrent_producer( void *arg )
@@ -628,21 +668,26 @@ static DWORD WINAPI multi_producer( void *arg )
     return 0;
 }
 
+/* two bursts and the concurrent producers' singles, multi_producer's pairs, the burst's pairs */
+#define TAKES (3 * JOBS + 2 * 5000 + 2 * PAIRS)
+
 static void test_sem_one(void)
 {
     HANDLE workers[4], first, second, multi;
     unsigned int i;
 
     start( "single claimant" );
-    jobs_sem = private_semaphore( 3 * JOBS + WORKERS );
+    jobs_sem = private_semaphore( TAKES + WORKERS );
     for (i = 0; i < ARRAYSIZE(workers); i++)
     {
         workers[i] = thread( job_worker, NULL );
         if (!i || i + 1 == ARRAYSIZE(workers))
         {
             Sleep( 20 );
-            join( thread( burst_producer, NULL ), 10000 );
+            join( thread( burst_producer, (void *)1 ), 10000 );
         }
+        /* jdrly/gw2-on-mac#550: pairs of credits, which no release hands over, to the one worker */
+        if (!i) join( thread( burst_producer, (void *)2 ), 10000 );
     }
     first = thread( concurrent_producer, NULL );
     second = thread( concurrent_producer, NULL );
@@ -650,13 +695,14 @@ static void test_sem_one(void)
     join( first, 10000 );
     join( second, 10000 );
     join( multi, 10000 );
-    await( &jobs_taken, 3 * JOBS + 10000, 10000 );
+    await( &jobs_taken, TAKES, 10000 );
     InterlockedExchange( &jobs_done, 1 );
     release( jobs_sem, ARRAYSIZE(workers) );
     for (i = 0; i < ARRAYSIZE(workers); i++) join( workers[i], 10000 );
-    if (jobs_taken != 3 * JOBS + 10000 || WaitForSingleObject( jobs_sem, 0 ) != WAIT_TIMEOUT)
+    if (jobs_taken != TAKES || WaitForSingleObject( jobs_sem, 0 ) != WAIT_TIMEOUT)
         FAIL( "%ld jobs taken or credits left over", jobs_taken );
     CloseHandle( jobs_sem );
+    test_cold();
     Sleep( dump_wait() );
 }
 

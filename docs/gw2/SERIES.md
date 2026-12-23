@@ -76,6 +76,22 @@
   kind then sampling `heat_site()` 1 in 31, and gating per-release/per-wake producer
   breakdowns, `heat_gap_record()` and `SEQ_CST` `would_skip_zero` behind
   `WINE_HEAT_COUNT=detail`.
+- In `spins` (#550) I convert `cntvct_el0` ticks by `cntfrq_el0`, for the budgets and for the
+  logged times. #527 and #532 used Mach's timebase, and on M5 Max `mach_absolute_time()` runs at
+  24 MHz and `cntvct_el0` at 1 GHz, so with `WINE_HEAT_SPIN_ISB=1` every spin was 41.67 times too
+  short and its logged time as much too long. Logs with ` spin_isb ` from before this fix have
+  wrong `spin_ms` and `sem1_ms` on such a Mac. Both products split at the divisor, so they are
+  exact and can't overflow. `heatspin.h` no longer knows Mach's timebase. `spin_clock.c` poisons
+  its names, since a runner whose two clocks both run at 24 MHz can't measure the difference, and
+  times real ISB spins against the system's clock.
+- In `spins` (#550) I bring back two of #519's rules, which #532 had dropped. A thread spins on a
+  semaphore only after two takes within 250 µs and when it is back within 100 µs, and one miss
+  rests the bucket for 1 ms. This replaces #532's 150 µs after 4 misses. I left out #519's rest
+  after a hit and its rest of three times the spin, which passes 1 ms only for a preempted spin.
+  The spin also ends when `sem->count` rises, counted as `sem1_posted`, so `sem1_claim` is
+  `sem1_hit`, `sem1_miss` and `sem1_posted` together. The spinner then competes for the count with
+  the wait's own CAS. A sleeper woken by the same release can find its credit gone, as it can when
+  any running thread comes to wait.
 
 ## Historical topic decisions on Mach9 0.4.0
 

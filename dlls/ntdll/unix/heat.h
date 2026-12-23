@@ -47,10 +47,14 @@ enum heat_mode_bit
 C_ASSERT( HEAT_BITS <= 32 );  /* heat_mode is an unsigned int */
 
 #define HEAT_SEM_ONE_SPIN (1u << HEAT_BIT_SEM_ONE_SPIN)
-#define HEAT_SEM_COOLDOWN_NS 150000u  /* 150 us bucket cooldown after 4 consecutive misses */
+/* jdrly/gw2-on-mac#519, #550: heatsem.h has the rules */
+#define HEAT_SEM_WARM_NS 250000u   /* two takes of a slot at most this far apart make it warm */
+#define HEAT_SEM_BACK_NS 100000u   /* a thread spins only this soon after its last take */
+#define HEAT_SEM_REST_NS 1000000u  /* a bucket's rest after a miss */
 extern unsigned int heat_sem_one_ns;
 extern unsigned long long heat_sem_one_ticks;
-extern unsigned long long heat_sem_cooldown_ticks;
+/* the three in the spin clock's unit: ns, or cntvct_el0 ticks with WINE_HEAT_SPIN_ISB */
+extern unsigned long long heat_sem_warm_span, heat_sem_back_span, heat_sem_rest_span;
 extern unsigned int heat_sem_one_parse( const char *value );
 
 #define HEAT_ALERT_PARK  (1u << HEAT_BIT_ALERT_PARK)
@@ -136,7 +140,8 @@ extern void heat_alert_reset( DWORD tid );
     C(LOCK_SLEEP_GUEST, lock_sleep_guest) /* LOCK_WAIT calls that slept, with HT_LOCK_GUEST, and by their first sleep's length: */ \
     C(LOCK_GUEST_5US, lock_guest_5us) C(LOCK_GUEST_20US, lock_guest_20us) C(LOCK_GUEST_100US, lock_guest_100us) \
     C(LOCK_GUEST_1MS, lock_guest_1ms) C(LOCK_GUEST_LONG, lock_guest_long) \
-    C(SEM1_CLAIM, sem1_claim) C(SEM1_HIT, sem1_hit) C(SEM1_MISS, sem1_miss) C(SEM1_SKIP_WAKE, sem1_skip_wake)
+    C(SEM1_CLAIM, sem1_claim) C(SEM1_HIT, sem1_hit) C(SEM1_MISS, sem1_miss) C(SEM1_SKIP_WAKE, sem1_skip_wake) \
+    C(SEM1_POSTED, sem1_posted) /* jdrly/gw2-on-mac#550: claims that ended because sem->count rose */
 
 #define HEAT_TIMERS(C) \
     C(SERVER, server_ms) C(YIELD, yield_ms) \

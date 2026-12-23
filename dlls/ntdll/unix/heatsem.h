@@ -1,5 +1,16 @@
-/* GW2 on Mac (jdrly/gw2-on-mac#519, #532): wait-free direct atomic handoff for one spinning
- * waiter per local semaphore bucket. */
+/* GW2 on Mac (jdrly/gw2-on-mac#519, #532, #550): wait-free direct atomic handoff for one spinning
+ * waiter per local semaphore bucket.
+ *
+ * Who spins. A thread spins on a slot only while the slot is warm for it: it took the slot's last
+ * two credits within HEAT_SEM_WARM_NS of each other, and it is back within HEAT_SEM_BACK_NS of the
+ * second. A miss rests the bucket for HEAT_SEM_REST_NS, for every thread. A hit doesn't. So a cold
+ * semaphore costs no spin, and one that goes quiet costs at most one budget a rest.
+ *
+ * How a spin ends. The state goes IDLE -> WATCHING -> IDLE, or HANDED in between when a release of
+ * one credit gives it to the spinner. Whatever ends the spin, the spinner leaves WATCHING with one
+ * CAS, and where that fails a producer handed it a credit first, which it takes. It never takes from
+ * sem->count here: when the count rises, from a release of more than one or one that came before
+ * WATCHING, it stops and goes back to the wait's own CAS, as a thread that had just arrived would. */
 #include "heatspin.h"
 
 #define HEAT_SEM_STATE_IDLE       0ull
@@ -8,38 +19,33 @@
 #define HEAT_SEM_WATCHING(slot)   ((((unsigned long long)(slot) + 1) << 2) | HEAT_SEM_STATE_WATCHING)
 #define HEAT_SEM_HANDED(slot)     ((((unsigned long long)(slot) + 1) << 2) | HEAT_SEM_STATE_HANDED)
 
-#define HEAT_SEM_MISS_STREAK      4u
+enum heat_sem_result
+{
+    HEAT_SEM_SLEEP,   /* no spin, or a miss: sleep as before */
+    HEAT_SEM_TAKEN,   /* a producer handed this thread a credit: the wait is over */
+    HEAT_SEM_POSTED,  /* sem->count rose: try to take from it */
+};
 
 struct heat_sem_bucket
 {
     unsigned long long  state;
     struct thread_data *owner;
-    unsigned long long  cooldown_until;
-    unsigned int        misses;
+    unsigned long long  rest_until;  /* in the spin clock's unit */
 } __attribute__((aligned(128)));
 
 static struct heat_sem_bucket heat_sem_buckets[1024];
 
+/* this thread's last take on a wait that may spin */
+static __thread struct
+{
+    unsigned long long last;  /* in the spin clock's unit */
+    unsigned int       slot;
+    BOOL               warm;
+} heat_sem_history;
+
 static inline struct heat_sem_bucket *heat_sem_bucket( unsigned int slot )
 {
     return &heat_sem_buckets[slot % ARRAY_SIZE(heat_sem_buckets)];
-}
-
-static inline BOOL heat_sem_isb_active(void)
-{
-#ifdef __aarch64__
-    return (heat_mode & HEAT_SPIN_ISB) && heat_sem_one_ticks;
-#else
-    return FALSE;
-#endif
-}
-
-static inline unsigned long long heat_sem_cooldown_span( BOOL isb )
-{
-#ifdef __aarch64__
-    if (isb && heat_sem_cooldown_ticks) return heat_sem_cooldown_ticks;
-#endif
-    return HEAT_SEM_COOLDOWN_NS;
 }
 
 static void heat_sem_abort( struct thread_data *data )
@@ -95,87 +101,72 @@ static BOOL heat_sem_try_handoff( unsigned int slot, const struct semaphore *sem
     return TRUE;
 }
 
-/* Waiter side: claim the bucket if idle and not in cooldown, spin for a direct handoff
- * (never stealing from sem->count while wakes may be in flight), and return TRUE when a
- * credit was handed off directly (WAIT_0). */
-static BOOL heat_sem_watch( unsigned int slot, const struct semaphore *sem )
+/* Waiter side: this thread took a credit of <slot>, from the count or from a producer's hand. */
+static void heat_sem_taken( unsigned int slot )
+{
+    unsigned long long now = heat_spin_clock_now( !!(heat_mode & HEAT_SPIN_ISB) );
+
+    heat_sem_history.warm = heat_sem_history.slot == slot && now - heat_sem_history.last <= heat_sem_warm_span;
+    heat_sem_history.slot = slot;
+    heat_sem_history.last = now;
+}
+
+/* Waiter side: on a warm slot, claim the bucket if it is free and rested, and spin until a producer
+ * hands over a credit, sem->count rises or the budget ends. The rules are at the top. */
+static enum heat_sem_result heat_sem_watch( unsigned int slot, const struct semaphore *sem )
 {
     struct heat_sem_bucket *bucket = heat_sem_bucket( slot );
     struct thread_data *empty = NULL;
-    unsigned long long watching = HEAT_SEM_WATCHING( slot );
-    unsigned long long handed = HEAT_SEM_HANDED( slot );
-    unsigned long long until;
+    unsigned long long watching = HEAT_SEM_WATCHING( slot ), expected = watching;
+    enum heat_sem_result ret = HEAT_SEM_SLEEP;
     struct heat_spin_clock clock;
-    BOOL isb = heat_sem_isb_active();
-    BOOL hit = FALSE;
     unsigned int turn;
 
-    if (!heat_sem_local( sem )) return FALSE;
-    if (__atomic_load_n( &bucket->owner, __ATOMIC_RELAXED )) return FALSE;
-    if ((until = __atomic_load_n( &bucket->cooldown_until, __ATOMIC_RELAXED )) &&
-        !heat_spin_reached( heat_spin_clock_now( isb ), until ))
-        return FALSE;
-
-    if (!__atomic_compare_exchange_n( &bucket->owner, &empty, get_thread_data(), FALSE,
-                                      __ATOMIC_ACQUIRE, __ATOMIC_RELAXED ))
-        return FALSE;
-
-    if ((until = __atomic_load_n( &bucket->cooldown_until, __ATOMIC_RELAXED )))
-    {
-        if (!heat_spin_reached( heat_spin_clock_now( isb ), until ))
-        {
-            __atomic_store_n( &bucket->owner, NULL, __ATOMIC_RELEASE );
-            return FALSE;
-        }
-        __atomic_store_n( &bucket->cooldown_until, 0, __ATOMIC_RELAXED );
-    }
+    if (!heat_sem_history.warm || heat_sem_history.slot != slot || !heat_sem_local( sem )) return HEAT_SEM_SLEEP;
+    if (__atomic_load_n( &bucket->owner, __ATOMIC_RELAXED )) return HEAT_SEM_SLEEP;
 
     clock = heat_spin_begin_ticks( heat_sem_one_ns, heat_sem_one_ticks );
+    if (clock.start - heat_sem_history.last > heat_sem_back_span ||
+        !heat_spin_reached( clock.start, __atomic_load_n( &bucket->rest_until, __ATOMIC_RELAXED ) ))
+        return HEAT_SEM_SLEEP;
+    if (!__atomic_compare_exchange_n( &bucket->owner, &empty, get_thread_data(), FALSE,
+                                      __ATOMIC_ACQUIRE, __ATOMIC_RELAXED ))
+        return HEAT_SEM_SLEEP;
+    /* another thread's miss may have ended between the two */
+    if (!heat_spin_reached( clock.start, __atomic_load_n( &bucket->rest_until, __ATOMIC_RELAXED ) ))
+    {
+        __atomic_store_n( &bucket->owner, NULL, __ATOMIC_RELEASE );
+        return HEAT_SEM_SLEEP;
+    }
+
     __atomic_store_n( &bucket->state, watching, __ATOMIC_SEQ_CST );
     heat_count( HC_SEM1_CLAIM );
 
-    for (turn = 1;; turn++)
+    for (turn = 1; __atomic_load_n( &bucket->state, __ATOMIC_ACQUIRE ) == watching; turn++)
     {
-        if (__atomic_load_n( &bucket->state, __ATOMIC_ACQUIRE ) == handed)
+        if (__atomic_load_n( &sem->count, __ATOMIC_ACQUIRE ) > 0)
         {
-            hit = TRUE;
+            ret = HEAT_SEM_POSTED;
             break;
         }
         heat_pause( clock.isb );
-        if (!(turn & 15) && heat_spin_expired( &clock ))
-            break;
+        if (!(turn & 15) && heat_spin_expired( &clock )) break;
     }
 
-    if (hit)
+    if (!__atomic_compare_exchange_n( &bucket->state, &expected, HEAT_SEM_STATE_IDLE,
+                                      FALSE, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE ))
     {
+        /* HANDED, during the spin or just before my CAS: the credit is mine, so 0 are lost */
         __atomic_store_n( &bucket->state, HEAT_SEM_STATE_IDLE, __ATOMIC_RELEASE );
-    }
-    else
-    {
-        unsigned long long expected = watching;
-        if (!__atomic_compare_exchange_n( &bucket->state, &expected, HEAT_SEM_STATE_IDLE,
-                                          FALSE, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE ))
-        {
-            /* Producer won WATCHING -> HANDED before cancel: consume it so 0 tokens are lost. */
-            __atomic_store_n( &bucket->state, HEAT_SEM_STATE_IDLE, __ATOMIC_RELEASE );
-            hit = TRUE;
-        }
+        ret = HEAT_SEM_TAKEN;
     }
 
-    if (hit)
-    {
-        bucket->misses = 0;
-        __atomic_store_n( &bucket->cooldown_until, 0, __ATOMIC_RELAXED );
-    }
-    else if (++bucket->misses >= HEAT_SEM_MISS_STREAK)
-    {
-        unsigned long long next = heat_spin_clock_now( clock.isb ) + heat_sem_cooldown_span( clock.isb );
-        if (!next) next = 1;
-        bucket->misses = 0;
-        __atomic_store_n( &bucket->cooldown_until, next, __ATOMIC_RELAXED );
-    }
+    if (ret == HEAT_SEM_TAKEN) heat_sem_taken( slot );
+    else if (ret == HEAT_SEM_SLEEP)
+        __atomic_store_n( &bucket->rest_until, heat_spin_clock_now( clock.isb ) + heat_sem_rest_span, __ATOMIC_RELAXED );
     __atomic_store_n( &bucket->owner, NULL, __ATOMIC_RELEASE );
     if (heat_mode & HEAT_COUNT)
-        heat_add_ns( hit ? HC_SEM1_HIT : HC_SEM1_MISS, HT_SEM1, heat_spin_elapsed_ns( &clock ) );
-    return hit;
+        heat_add_ns( ret == HEAT_SEM_TAKEN ? HC_SEM1_HIT : ret == HEAT_SEM_POSTED ? HC_SEM1_POSTED : HC_SEM1_MISS,
+                     HT_SEM1, heat_spin_elapsed_ns( &clock ) );
+    return ret;
 }
