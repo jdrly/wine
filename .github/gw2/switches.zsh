@@ -5,6 +5,9 @@
 #
 #   switches.zsh <prefix> <file> <source>…
 #
+# <prefix> is an extended regular expression: winemac.so's is WINE_MAC(DRV)?, for WINE_MAC_APP_ICON
+# (jdrly/gw2-on-mac#559).
+#
 # The names come from the sources the file was built from: each getenv( "<prefix>_<NAME>" ) whose
 # argument is the whole name in one literal. The scan sees no other way of reading one:
 # - through a helper or a table (helper( "WINE_HEAT_X" ), { "WINE_HEAT_X", … }) the name is still a

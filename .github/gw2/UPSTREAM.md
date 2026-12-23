@@ -5,7 +5,7 @@ newer engine, so a rebase starts here, and so does `MOVING.md`. A change that ad
 line of mine in an upstream file changes its row in this file.
 
 My own files (`dlls/ntdll/unix/heat*`, `dlls/winemac.drv/gcmouse_scale.h`, `surface_frame.h`,
-`nativefs*.h`, `dlls/mmdevapi/sessionnotify.h`) aren't listed. Issue numbers are in jdrly/gw2-on-mac. To list the hunks:
+`nativefs*.h`, `app_icon*.h`, `dlls/mmdevapi/sessionnotify.h`) aren't listed. Issue numbers are in jdrly/gw2-on-mac. To list the hunks:
 
 ```zsh
 git diff ba2c1c0c41e HEAD -U0 -- dlls server include | grep -E '^(diff --git|@@)'
@@ -14,7 +14,7 @@ git diff ba2c1c0c41e HEAD -U0 -- dlls server include | grep -E '^(diff --git|@@)
 ## Hooks
 
 Calls into my files and the state they need. The Switch column names the switch each serves,
-without its `WINE_HEAT_` or `WINE_MACDRV_` prefix.
+without its `WINE_HEAT_`, `WINE_MACDRV_` or `WINE_MAC_` prefix.
 
 | File | Function | What the hook does | Switch | Issue |
 |---|---|---|---|---|
@@ -73,6 +73,8 @@ without its `WINE_HEAT_` or `WINE_MACDRV_` prefix.
 | `dlls/winemac.drv/cocoa_window.m` | includes, `screen_covered_by_rect` | The part of a screen below the housing counts as the whole screen | `NativeFullscreen` and `MonitorBelowHousing` | #548 |
 | `dlls/winemac.drv/cocoa_app.m` | `macdrv_clip_cursor` | A clip to the whole monitor below the housing is no clip | `MonitorBelowHousing`, a registry value | #548 |
 | `dlls/winemac.drv/window.c` | includes, `macdrv_window_frame_changed` | Passes on a rect the program set while Wine delivered the Space's frame, for which Wine sends Cocoa none | `NativeFullscreen` | #548 |
+| `dlls/winemac.drv/window.c` | `app_icon.h` after the debug channel, `set_app_icon` | Reads the exe's icon only when `WINE_MAC_APP_ICON` hasn't settled the process's (ADR 0030) | `APP_ICON` | #559 |
+| `dlls/winemac.drv/cocoa_app.m` | `app_icon_file.h` after `macdrv_set_application_icon` | Sets the application icon from a file, and says whether it had an image | `APP_ICON` | #559 |
 | `dlls/winemac.drv/surface.c` | `struct macdrv_window_surface`, `macdrv_surface_flush`, `macdrv_surface_destroy` | Keeps the IOSurface front buffer for an equal frame, and counts flushes on the `macsurface` channel | `SURFACE` | #57 |
 | `dlls/mmdevapi/audiosessionmanager.c` | includes, `struct session_mgr`, `ASM_Release`, `ASM_RegisterSessionNotification`, `ASM_UnregisterSessionNotification`, `AudioSessionManager_Create` | Keeps the manager's session notifications through `sessionnotify.h`, a fix without a switch (the second table) | none | #387 |
 
