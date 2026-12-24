@@ -96,6 +96,14 @@ static const char *order( CGPoint point, int *level )
     return "none";
 }
 
+/* a turn of the run loop, which takes NSWorkspace's notices but returns at once without a source, so
+   the sleep paces it */
+static void turn( void )
+{
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    usleep( 100000 );
+}
+
 static int native( CGPoint point )
 {
     CGFloat height = CGDisplayBounds( CGMainDisplayID() ).size.height;
@@ -103,8 +111,9 @@ static int native( CGPoint point )
     const char *own = "none";
     NSTask *task = [[[NSTask alloc] init] autorelease];
     BOOL front = NO;
-    int i, level = -1;
+    NSTimeInterval deadline;
     NSWindow *window;
+    int level = -1;
 
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     window = [[NSWindow alloc] initWithContentRect:NSMakeRect( point.x - 50, height - point.y - 50, 100, 100 )
@@ -112,14 +121,14 @@ static int native( CGPoint point )
                                            backing:NSBackingStoreBuffered
                                              defer:NO];
     [window orderFrontRegardless];
-    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+    turn();
     task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];
     task.arguments = @[ @"-b", finder ];
     if (![task launchAndReturnError:NULL]) return 1;
 
-    for (i = 0; i < 50; i++)
+    for (deadline = [[NSProcessInfo processInfo] systemUptime] + 5; [[NSProcessInfo processInfo] systemUptime] < deadline;)
     {
-        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+        turn();
         front = [[[NSWorkspace sharedWorkspace] frontmostApplication].bundleIdentifier isEqualToString:finder];
         own = order( point, &level );
         if (front && level == 0 && !strcmp( own, "below" )) break;
