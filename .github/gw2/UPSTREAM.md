@@ -5,7 +5,7 @@ newer engine, so a rebase starts here, and so does `MOVING.md`. A change that ad
 line of mine in an upstream file changes its row in this file.
 
 My own files (`dlls/ntdll/unix/heat*`, `dlls/winemac.drv/gcmouse_scale.h`, `surface_frame.h`,
-`nativefs*.h`, `app_icon*.h`, `app_identity.h`, `overlay_window.h`, `physical_keyboard.h`, `swtor_mouse*.h`, `dlls/mmdevapi/sessionnotify.h`) aren't listed. Issue numbers are in jdrly/gw2-on-mac. To list the hunks:
+`nativefs*.h`, `app_icon*.h`, `app_identity.h`, `overlay_window.h`, `physical_keyboard.h`, `swtor_mouse*.h`, `dlls/mmdevapi/sessionnotify.h`, `dlls/d3dx9_36/swtor_d3dx9.h`) aren't listed. Issue numbers are in jdrly/gw2-on-mac. To list the hunks:
 
 ```zsh
 git diff ba2c1c0c41e HEAD -U0 -- dlls server include | grep -E '^(diff --git|@@)'
@@ -91,6 +91,8 @@ without its `WINE_HEAT_`, `WINE_MACDRV_` or `WINE_MAC_` prefix.
 | `dlls/winemac.drv/mouse.c` | includes, `macdrv_send_mouse_input`, `macdrv_GetCursorPos` | In relative mode a click or scroll has no position of its own, and the wineserver's position stays | `RawMouseWhenCursorHidden`, a registry value | none |
 | `dlls/winemac.drv/surface.c` | `struct macdrv_window_surface`, `macdrv_surface_flush`, `macdrv_surface_destroy` | Keeps the IOSurface front buffer for an equal frame, and counts flushes on the `macsurface` channel | `SURFACE` | #57 |
 | `dlls/mmdevapi/audiosessionmanager.c` | includes, `struct session_mgr`, `ASM_Release`, `ASM_RegisterSessionNotification`, `ASM_UnregisterSessionNotification`, `AudioSessionManager_Create` | Keeps the manager's session notifications through `sessionnotify.h`, a fix without a switch (the second table) | none | #387 |
+| `dlls/d3dx9_36/effect.c` | includes, `set_matrix`, `set_value`, `param_set_data` (mine, after `param_get_data_and_dirtify`), `d3dx_effect_SetValue`, `d3dx_effect_SetBool`, `d3dx_effect_SetFloatArray`, `d3dx_effect_SetVector`, `d3dx_effect_SetVectorArray`, `d3dx_effect_SetMatrix` | Copy and compare values through `swtor_d3dx9.h`, without a switch (the second table) | none | none |
+| `dlls/d3dx9_36/preshader.c` | includes, `regstore_set_values`, `d3dx_param_eval_set_shader_constants` | Copy constants through `swtor_d3dx9.h`, and return before the walk over a constant table without a newer input, without a switch (the second table) | none | none |
 
 ## Fixes without a switch
 
@@ -108,5 +110,6 @@ mask only for by-name loads and unloads. The initializer runs with the caller's 
 | `dlls/ntdll/unix/loader.c`, `load_unixlib_by_name` and `dlls/ntdll/unix/virtual.c`, `NtQueryVirtualMemory` | Block server signals across allocation, path lookup, `dlopen`, symbol lookup, failure cleanup and unload for by-name loads (ADR 0020) | #304, #367 | at merge | no |
 | `dlls/ntdll/unix/server.c`, `init_wineserver_port`, `server_init_process_done`, `wine_server_send_mach_port`, `server_call_unlocked`, and `thread.c`, `abort_thread` | I lock the prefix's Mach queue from the first send through the reply for startup and D3DKMT. I close the lock fd on thread abort too (`heatmach.h`, ADR 0006) | #513 | at merge | no |
 | `dlls/mmdevapi/audiosessionmanager.c`, `ASM_RegisterSessionNotification`, `ASM_UnregisterSessionNotification`, `ASM_Release`, `AudioSessionManager_Create` | A session notification registers and unregisters with `S_OK` instead of `E_NOTIMPL`: the manager keeps a reference until the unregister or its own release (`sessionnotify.h`, the hook above). An unknown pointer gets `E_INVALIDARG`. No session event is sent. In `mmdevapi.dll`, a PE file of its own (ADR 0025). Its test is `test_session_notification` in `dlls/mmdevapi/tests/render.c`, which the fork doesn't build, and `tests/gw2/sessions.c` | #387 | at merge | athei: no. WineHQ: no, master `ecca8e75524` on 2026-11-26 |
+| `dlls/d3dx9_36/effect.c` and `preshader.c`, the hooks above | An effect parameter set to the bytes it holds, up to 256, stays clean, so the next commit uploads nothing for it, as Wine has it for `SetFloat` and `SetInt`. A commit without a newer input skips the constant table, and values of the usual sizes are copied inline. No fix but a cheaper path for SWTOR on Mac, the only app that installs this `d3dx9_43.dll`, a PE file of its own (ADR 0036). Its test is `tests/gw2/d3dx9_effect.c` | none | at merge | athei: no |
 | `dlls/winemac.drv/window.c` and `cocoa_window.m`, the #592 hooks above | A top-level window with both `WS_EX_LAYERED` and `WS_EX_TRANSPARENT` lets the mouse through and gives its process no Dock tile. With `SetLayeredWindowAttributes`' attributes and a Metal view it also shows what is below its clear parts (`overlay_window.h`, ADR 0033) | #592 | at merge | athei: no |
 | `dlls/winemac.drv/cocoa_window.m` and `cocoa_app.m`, the #610 hooks above | A topmost window with both of those styles floats only while a Wine process is the frontmost application, whatever `WindowsFloatWhenInactive` says (`overlay_window.h`, ADR 0033) | #610 | at merge | athei: no |

@@ -25,8 +25,9 @@
 #    layered and window, which winemac.zsh runs with the engine's ntdll.so. mutexall stops at
 #    20,000 wait-alls here, as in block 3, not after its 20 s. None runs leftover.exe, which fails its run on
 #    purpose (ntdll.zsh runs it, jdrly/gw2-on-mac#128), rundll.exe, which needs a compatdb rule to
-#    pass (ntdll.zsh runs it, jdrly/gw2-on-mac#155), or sessions.exe, which needs my mmdevapi.dll to
-#    pass (mmdevapi.zsh runs it, jdrly/gw2-on-mac#387).
+#    pass (ntdll.zsh runs it, jdrly/gw2-on-mac#155), or sessions.exe and d3dx9_effect.exe, which need
+#    my mmdevapi.dll and d3dx9_43.dll to pass (mmdevapi.zsh, jdrly/gw2-on-mac#387, and d3dx9.zsh, ADR
+#    0036, run them).
 #    I check avx.exe with NO_AVX unset, 0 in the other-exe run and 1 in its own prefix (#509).
 #    I run startup.exe once under mine with a 60 s limit for the whole burst (#513).
 # 3. (jdrly/gw2-on-mac#44) mutexall three runs under the engine's ntdll.so, each of which has to
@@ -147,7 +148,7 @@ engine_bugs=(mutexall putback dlsuspend)
 quiet() {
   local name=$1 wine=$2 log=$3 left
   local -a programs=("$exes"/*.exe)
-  programs=(${programs:#*/(leftover|rundll|sessions|startup).exe})
+  programs=(${programs:#*/(d3dx9_effect|leftover|rundll|sessions|startup).exe})
   (( full )) || programs=(${programs:#*/(dlsuspend|fullscreen|layered|window).exe})
   shift 3
   [[ $wine == "$engine" ]] && programs=(${programs:#*/(${(~j:|:)engine_bugs}).exe})

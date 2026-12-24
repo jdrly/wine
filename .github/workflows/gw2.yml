@@ -1,6 +1,6 @@
-# gw2 (jdrly/gw2-on-mac#40, #57, #61, #124, #374, #387, #501): my ntdll.so, winemac.so and mmdevapi.dll
-# for Mach9 $MACH9_VERSION's engine, built on GitHub's runner the way Mach9's CI built the
-# engine's, and checked against the engine's files. Nothing here runs on my Mac.
+# gw2 (jdrly/gw2-on-mac#40, #57, #61, #124, #374, #387, #501): my ntdll.so, winemac.so, mmdevapi.dll
+# and d3dx9_43.dll for Mach9 $MACH9_VERSION's engine, built on GitHub's runner the way Mach9's CI built
+# the engine's, and checked against the engine's files. Nothing here runs on my Mac.
 #
 # The toolchain and the gate (jdrly/gw2-on-mac#124). The build and test jobs run on $RUNNER with
 # Xcode $XCODE_VERSION. With the engine's own, $ENGINE_RUNNER and Xcode $ENGINE_XCODE_VERSION, my
@@ -13,15 +13,15 @@
 # engine's: Mach9 builds its unix side with -g -O2, and my build's compile commands are those of
 # Mach9's release run (-O0 was the CrossOver engine's).
 #
-# Three tiers (jdrly/gw2-on-mac#569, docs/gw2/adr/0032). A pull request that reaches one of my three
+# Three tiers (jdrly/gw2-on-mac#569, docs/gw2/adr/0032). A pull request that reaches one of my four
 # files builds and tests that one. One that reaches two, a shared file or a file I don't know, a push
 # and the nightly run do everything. What a new test needs is in tests/gw2, not here:
-# winemac.zsh, ntdll.zsh and mmdevapi.zsh hold each file's tests, and .github/gw2/scope.py's table
-# says which of the three a path belongs to.
+# winemac.zsh, ntdll.zsh, mmdevapi.zsh and d3dx9.zsh hold each file's tests, and .github/gw2/scope.py's
+# table says which of the four a path belongs to.
 #
 # changes: what the run owes, from the changed files (.github/gw2/scope.py). Its outputs:
-#   scope: docs (only *.md and docs/: no build), winemac, mmdevapi, ntdll or full. libs: the files the
-#   build makes. lanes: the tests job's lanes. engine_bugs: whether mutexall's and putback's runs under
+#   scope: docs (only *.md and docs/: no build), winemac, mmdevapi, d3dx9, ntdll or full. libs: the
+#   files the build makes. lanes: the tests job's lanes. engine_bugs: whether mutexall's and putback's runs under
 #   the engine's ntdll.so are owed, which have to lose a race to pass (jdrly/gw2-on-mac#324,
 #   docs/gw2/adr/0009). selftest: whether the two broken builds are. The reasons are in the run's
 #   summary.
@@ -30,12 +30,14 @@
 #   $LLVM_MINGW_VERSION and Homebrew's FreeType headers, compiled through ccache (#501). It makes
 #   dlls/ntdll/ntdll.so, dlls/winemac.drv/winemac.so with the dlls/win32u/win32u.so it links against,
 #   which nothing compares or ships since jdrly/gw2-on-mac#374, and the ARM64X
-#   dlls/mmdevapi/aarch64-windows/mmdevapi.dll, my one PE file (jdrly/gw2-on-mac#387), or on a pull
+#   dlls/mmdevapi/aarch64-windows/mmdevapi.dll (jdrly/gw2-on-mac#387) and
+#   dlls/d3dx9_43/aarch64-windows/d3dx9_43.dll, for SWTOR on Mac (docs/gw2/adr/0036), or on a pull
 #   request with one scope only that file. compare.py reads Mach-O only, so .github/gw2/pe.zsh checks
-#   mmdevapi.dll: stripped as Mach9 strips the engine's PE files, my build of the engine's commit has
-#   the engine file's machine, sections, exports and imports, with its bytes a report (the link stamps
+#   my two PE files: stripped as Mach9 strips the engine's, my build of the engine's commit has the
+#   engine file's machine, sections, exports and imports, with its bytes a report (the link stamps
 #   each build), and this commit's has the same shape, with no PE object differing from the base
-#   build's but those whose source under dlls/mmdevapi it changes. On a pull request whose merge commit
+#   build's but those whose source it changes, under dlls/mmdevapi or, for d3dx9_43.dll,
+#   dlls/d3dx9_36. On a pull request whose merge commit
 #   has another tree than its head, as it has when the head is behind gw2-on-mac, the job stops before
 #   it builds anything (jdrly/gw2-on-mac#228). In the tree, one after the other:
 #   - $BASE_COMMIT, the commit the engine was built from, each file compared with the engine's by
@@ -59,14 +61,15 @@
 #   gw2-on-mac fills the caches of compiled objects and of the base build, once its compares are green.
 #   The per-function listing with masked addresses that follows a failed byte gate only names
 #   what differs; it is not the gate and never passes or fails a build.
-#   Artifacts ntdll-arm64-<commit>, macdrv-arm64-<commit> and mmdevapi-arm64-<commit>, for the files
-#   the run built: ntdll.so, winemac.so or mmdevapi.dll, VERSION, COPYING.LIB, LICENSE, kept 7 days.
+#   Artifacts ntdll-arm64-<commit>, macdrv-arm64-<commit>, mmdevapi-arm64-<commit> and
+#   d3dx9-arm64-<commit>, for the files the run built: ntdll.so, winemac.so, mmdevapi.dll or
+#   d3dx9_43.dll, VERSION, COPYING.LIB, LICENSE, kept 7 days.
 #   VERSION's line "baseline: <file> <gate>" says which gate held, and its toolchain line names the
 #   runner. Its line "switches: …" names every WINE_HEAT_* (ntdll.so) or WINE_MACDRV_* and WINE_MAC_*
 #   (winemac.so) variable the file reads, from the sources, and the step fails unless those are exactly
 #   that kind of string in each file (.github/gw2/switches.zsh).
-#   With the scope winemac or mmdevapi the job then tests its file itself, on the same runner, with
-#   tests/gw2/winemac.zsh or mmdevapi.zsh.
+#   With the scope winemac, mmdevapi or d3dx9 the job then tests its file itself, on the same runner,
+#   with tests/gw2/winemac.zsh, mmdevapi.zsh or d3dx9.zsh.
 # tested: on a push I check the merged pull request's tree, ancestry and individual jobs
 #   (.github/gw2/tested.py, jdrly/gw2-on-mac#531, docs/gw2/adr/0028). I need one run with a successful
 #   build, Lint and all three full lanes. A reduced run has none of those lanes, so after it the push
@@ -77,8 +80,8 @@
 #   tarball with my files in it. .github/gw2/trees.zsh makes the trees and boots one prefix for each.
 #   - ntdll-core and ntdll-heat, on a pull request that reaches only my ntdll.so: tests/gw2/ntdll.zsh
 #     with matrix.zsh's short runs. Heat stays out when only core's tests changed.
-#   - full-window, winemac.zsh and mmdevapi.zsh, and full-core and full-heat, ntdll.zsh at full
-#     length, on every full run. tested.py looks for these three names.
+#   - full-window, winemac.zsh, mmdevapi.zsh and d3dx9.zsh, and full-core and full-heat, ntdll.zsh at
+#     full length, on every full run. tested.py looks for these three names.
 #   A run that has to fail prints "expected", not "FAIL", so a green run's log has no line that starts
 #   with FAIL.
 # lint: actionlint (.github/actionlint.yaml names the xcode-27 label), the Python scripts compile,
@@ -86,9 +89,9 @@
 #   address-bearing instruction changed in turn), .github/gw2/SWITCHES.md names exactly the switches the
 #   sources read, and heatreq.h's request list is enum request's (.github/gw2/heatreq.py).
 # publish: only on a push to gw2-on-mac. I need a green build and Lint, and either green tests or the
-#   skip that tested approved. I pack ntdll-arm64-<commit>.tar.xz, macdrv-arm64-<commit>.tar.xz and
-#   mmdevapi-arm64-<commit>.tar.xz, print their sha256 and add the three to the pre-release
-#   arm64-builds, the one release this workflow makes, never marked latest, which keeps the 30 newest of
+#   skip that tested approved. I pack ntdll-arm64-<commit>.tar.xz, macdrv-arm64-<commit>.tar.xz,
+#   mmdevapi-arm64-<commit>.tar.xz and d3dx9-arm64-<commit>.tar.xz, print their sha256 and add the four
+#   to the pre-release arm64-builds, the one release this workflow makes, never marked latest, which keeps the 30 newest of
 #   each kind. The pre-release this workflow filled before jdrly/gw2-on-mac#121 keeps the archives of
 #   earlier commits under the names they had, and gets nothing more.
 name: GW2
@@ -203,7 +206,7 @@ jobs:
           echo "$result" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
 
   build:
-    name: Build ntdll.so, winemac.so and mmdevapi.dll
+    name: Build ntdll.so, winemac.so, mmdevapi.dll and d3dx9_43.dll
     needs: changes
     if: needs.changes.outputs.scope != 'docs'
     runs-on: *runner
@@ -213,7 +216,7 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: "27.0"
       SCOPE: ${{ needs.changes.outputs.scope }}
-      # some of ntdll, winemac and mmdevapi. Not LIBS: configure links its tests with what that names
+      # some of ntdll, winemac, mmdevapi and d3dx9. Not LIBS: configure links its tests with what that names
       GW2_LIBS: ${{ needs.changes.outputs.libs }}
       SRC: /Users/runner/work/mach9/mach9/src
       BUILD: /Users/runner/work/mach9/mach9/build/wine
@@ -416,8 +419,8 @@ jobs:
           FROM: ${{ steps.basecache.outputs.cache-matched-key }}
         run: |
           b=$RUNNER_TEMP/baseline hit=1
-          for f in ntdll.so winemac.so mmdevapi.dll build.log Makefile headers.txt \
-            objects/ntdll objects/winemac objects/mmdevapi/aarch64-windows objects/mmdevapi/arm64ec-windows; do
+          for f in ntdll.so winemac.so mmdevapi.dll d3dx9_43.dll build.log Makefile headers.txt \
+            objects/ntdll objects/winemac objects/{mmdevapi,d3dx9}/{aarch64,arm64ec}-windows; do
             [[ -s $b/$f ]] || hit=0
           done
           [[ -n $FROM ]] || hit=0
@@ -514,15 +517,16 @@ jobs:
                 cp -p "$BUILD/dlls/winemac.drv/winemac.so" "$b/"
                 mkdir "$b/objects/winemac"
                 cp -p "$BUILD"/dlls/winemac.drv/*.o "$b/objects/winemac/" ;;
-              mmdevapi)
-                # mmdevapi.dll as the engine ships it, stripped (jdrly/gw2-on-mac#387), and its PE
+              mmdevapi | d3dx9)
+                # the PE file as the engine ships it, stripped (jdrly/gw2-on-mac#387), and its PE
                 # objects and compiled resources, a directory for each half of the ARM64X file
-                "$GW2/pe.zsh" stage "$BUILD/dlls/mmdevapi/aarch64-windows/mmdevapi.dll" "$b/mmdevapi.dll"
+                if [[ $lib == d3dx9 ]]; then module=d3dx9_43; else module=$lib; fi
+                "$GW2/pe.zsh" stage "$BUILD/dlls/$module/aarch64-windows/$module.dll" "$b/$module.dll"
                 for arch in aarch64 arm64ec; do
-                  mkdir -p "$b/objects/mmdevapi/$arch-windows"
+                  mkdir -p "$b/objects/$lib/$arch-windows"
                   # find, since a half may have no .res and bash keeps a glob that matches nothing
-                  find "$BUILD/dlls/mmdevapi/$arch-windows" -maxdepth 1 \( -name '*.o' -o -name '*.res' \) \
-                    -exec cp -p {} "$b/objects/mmdevapi/$arch-windows/" \;
+                  find "$BUILD/dlls/$module/$arch-windows" -maxdepth 1 \( -name '*.o' -o -name '*.res' \) \
+                    -exec cp -p {} "$b/objects/$lib/$arch-windows/" \;
                 done ;;
             esac
           done
@@ -546,15 +550,17 @@ jobs:
         run: |
           status=0
           for lib in $GW2_LIBS; do
-            if [[ $lib == mmdevapi ]]; then
+            case $lib in
               # jdrly/gw2-on-mac#387: the same machine, sections, exports and imports as the
               # engine's, and its bytes a report
-              "$GW2/pe.zsh" compare "$RUNNER_TEMP/baseline/mmdevapi.dll" "$ENGINE/aarch64-windows/mmdevapi.dll" \
-                >"$RUNNER_TEMP/baseline-$lib.md" || status=1
-            else
-              python3 -I "$GW2/compare.py" baseline "$lib.so" "$RUNNER_TEMP/baseline/$lib.so" "$ENGINE/aarch64-unix" \
-                "$GATE" >"$RUNNER_TEMP/baseline-$lib.md" || status=1
-            fi
+              mmdevapi | d3dx9)
+                if [[ $lib == d3dx9 ]]; then dll=d3dx9_43.dll; else dll=$lib.dll; fi
+                "$GW2/pe.zsh" compare "$RUNNER_TEMP/baseline/$dll" "$ENGINE/aarch64-windows/$dll" \
+                  >"$RUNNER_TEMP/baseline-$lib.md" || status=1 ;;
+              *)
+                python3 -I "$GW2/compare.py" baseline "$lib.so" "$RUNNER_TEMP/baseline/$lib.so" "$ENGINE/aarch64-unix" \
+                  "$GATE" >"$RUNNER_TEMP/baseline-$lib.md" || status=1 ;;
+            esac
             tee -a "$GITHUB_STEP_SUMMARY" <"$RUNNER_TEMP/baseline-$lib.md"
           done
           exit "$status"
@@ -562,7 +568,9 @@ jobs:
       - name: Disassemble what differs
         if: failure() && steps.baseline.outcome == 'failure'
         run: |
-          for lib in ${GW2_LIBS/mmdevapi/}; do
+          for lib in $GW2_LIBS; do
+            # the two Mach-O files
+            case $lib in ntdll | winemac) ;; *) continue ;; esac
             engine=$ENGINE/aarch64-unix/$lib.so
             # shellcheck disable=SC2016 # the backticks are the report's
             sed -n 's/^  - `[A-Za-z0-9_/]*\.[cm]: \(.*\)`$/\1/p' "$RUNNER_TEMP/baseline-$lib.md" | sed -n 1,5p | while IFS= read -r f; do
@@ -582,6 +590,7 @@ jobs:
             ${{ runner.temp }}/baseline/ntdll.so
             ${{ runner.temp }}/baseline/winemac.so
             ${{ runner.temp }}/baseline/mmdevapi.dll
+            ${{ runner.temp }}/baseline/d3dx9_43.dll
           retention-days: 7
 
       # One line of NtYieldExecution changed: a second swtch call, which also moves every
@@ -633,12 +642,12 @@ jobs:
           "$GW2/wine.zsh" checkout "$COMMIT"
           # every object made again, so none compared is one the base build left behind
           date +%s >"$RUNNER_TEMP/checkout-time"
-          rm -f "$BUILD"/dlls/ntdll/unix/*.o "$BUILD"/dlls/winemac.drv/*.o "$BUILD"/dlls/mmdevapi/{aarch64,arm64ec}-windows/*.{o,res}
+          rm -f "$BUILD"/dlls/ntdll/unix/*.o "$BUILD"/dlls/winemac.drv/*.o "$BUILD"/dlls/{mmdevapi,d3dx9_43}/{aarch64,arm64ec}-windows/*.{o,res}
           # unset and not 0, which ccache refuses
           if [[ $GITHUB_EVENT_NAME != pull_request ]]; then export CCACHE_RECACHE=1; fi
           # shellcheck disable=SC2086 # GW2_LIBS is a list of names
           "$GW2/wine.zsh" build $GW2_LIBS | tee "$RUNNER_TEMP/head-build.log"
-          # one file's build makes fewer generated headers than all three's, so I look for one that
+          # one file's build makes fewer generated headers than all four's, so I look for one that
           # the base build doesn't have or has otherwise
           (cd "$BUILD" && find include -type f -print0 | sort -z | xargs -0 shasum -a 256) >"$RUNNER_TEMP/head-headers.txt"
           [[ -s $RUNNER_TEMP/head-headers.txt ]] || { echo "::error::the build has no generated headers"; exit 1; }
@@ -667,29 +676,31 @@ jobs:
             case $lib in
               ntdll) file=$BUILD/dlls/ntdll/ntdll.so ;;
               winemac) file=$BUILD/dlls/winemac.drv/winemac.so ;;
-              mmdevapi)
+              mmdevapi | d3dx9)
                 # jdrly/gw2-on-mac#387: stripped as the engine's: the baseline's machine, sections,
                 # exports and imports, and of its PE objects and compiled resources only the objects
-                # of the .c files under dlls/mmdevapi this commit changes against the engine's, or
-                # that include a header there it changes, may differ from my base build's. Anything
-                # else that differs, a resource of a changed .idl for one, fails the gate for me to
-                # look at.
-                "$GW2/pe.zsh" stage "$BUILD/dlls/mmdevapi/aarch64-windows/mmdevapi.dll" "$RUNNER_TEMP/mmdevapi.dll"
+                # of the .c files in the module's source folder this commit changes against the
+                # engine's, or that include a header there it changes, may differ from my base
+                # build's. Anything else that differs, a resource of a changed .idl for one, fails
+                # the gate for me to look at. d3dx9_43.dll's sources are d3dx9_36's (PARENTSRC in its
+                # Makefile.in).
+                if [[ $lib == d3dx9 ]]; then module=d3dx9_43 from=dlls/d3dx9_36; else module=$lib from=dlls/$lib; fi
+                "$GW2/pe.zsh" stage "$BUILD/dlls/$module/aarch64-windows/$module.dll" "$RUNNER_TEMP/$module.dll"
                 mine=()
                 for f in "${touched[@]}"; do
-                  [[ $f == dlls/mmdevapi/* && $f != dlls/mmdevapi/*/* ]] || continue
+                  [[ $f == "$from"/* && $f != "$from"/*/* ]] || continue
                   case $f in
                     *.c) mine+=("$(basename "$f" .c).o") ;;
                     *.h)
                       while IFS= read -r c; do mine+=("$(basename "$c" .c).o"); done < <(
-                        grep -lF "#include \"$(basename "$f")\"" "$SRC"/dlls/mmdevapi/*.c || true) ;;
+                        grep -lF "#include \"$(basename "$f")\"" "$SRC/$from"/*.c || true) ;;
                   esac
                 done
                 {
-                  "$GW2/pe.zsh" compare "$RUNNER_TEMP/mmdevapi.dll" "$b/mmdevapi.dll" || status=1
-                  "$GW2/pe.zsh" objects "$b/objects/mmdevapi" "$BUILD/dlls/mmdevapi" "${mine[@]}" || status=1
-                } >"$RUNNER_TEMP/compare-mmdevapi.md"
-                tee -a "$GITHUB_STEP_SUMMARY" <"$RUNNER_TEMP/compare-mmdevapi.md"
+                  "$GW2/pe.zsh" compare "$RUNNER_TEMP/$module.dll" "$b/$module.dll" || status=1
+                  "$GW2/pe.zsh" objects "$b/objects/$lib" "$BUILD/dlls/$module" "${mine[@]}" || status=1
+                } >"$RUNNER_TEMP/compare-$lib.md"
+                tee -a "$GITHUB_STEP_SUMMARY" <"$RUNNER_TEMP/compare-$lib.md"
                 continue ;;
             esac
             python3 -I "$GW2/compare.py" patched "$lib.so" "$file" "$ENGINE/aarch64-unix" \
@@ -708,6 +719,7 @@ jobs:
             ${{ env.BUILD }}/dlls/ntdll/ntdll.so
             ${{ env.BUILD }}/dlls/winemac.drv/winemac.so
             ${{ runner.temp }}/mmdevapi.dll
+            ${{ runner.temp }}/d3dx9_43.dll
           retention-days: 7
       - name: Save the compiler cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/gw2-on-mac'
@@ -731,9 +743,9 @@ jobs:
           [[ $(git -C "$SRC" rev-parse HEAD) == "$COMMIT" ]] || { echo "::error::$SRC isn't at $COMMIT"; exit 1; }
           "$GW2/programs.zsh" "$SRC" "$RUNNER_TEMP/tests"
 
-      # dist/ntdll, dist/macdrv and dist/mmdevapi: each file the run built with its VERSION and the
-      # licences. mmdevapi.dll (jdrly/gw2-on-mac#387) is the ARM64X file for
-      # lib/wine/aarch64-windows, stripped as the engine's, and reads no switch.
+      # dist/ntdll, dist/macdrv, dist/mmdevapi and dist/d3dx9: each file the run built with its VERSION
+      # and the licences. mmdevapi.dll (jdrly/gw2-on-mac#387) and d3dx9_43.dll (docs/gw2/adr/0036) are
+      # ARM64X files for lib/wine/aarch64-windows, stripped as the engine's, and read no switch.
       - name: Stage
         run: |
           version=$(git -C "$SRC" describe HEAD)
@@ -746,6 +758,7 @@ jobs:
               ntdll) kind=ntdll name=ntdll.so file=$BUILD/dlls/ntdll/ntdll.so prefix=WINE_HEAT; sources=("$SRC"/dlls/ntdll/unix/*.[ch]) ;;
               winemac) kind=macdrv name=winemac.so file=$BUILD/dlls/winemac.drv/winemac.so prefix='WINE_MAC(DRV)?'; sources=("$SRC"/dlls/winemac.drv/*.[chm]) ;;
               mmdevapi) kind=mmdevapi name=mmdevapi.dll file=$RUNNER_TEMP/mmdevapi.dll ;;
+              d3dx9) kind=d3dx9 name=d3dx9_43.dll file=$RUNNER_TEMP/d3dx9_43.dll ;;
             esac
             dir=dist/$kind
             mkdir -p "$dir"
@@ -753,15 +766,15 @@ jobs:
             {
               echo "$version"
               echo "commit: $COMMIT"
-              if [[ $lib == mmdevapi ]]; then
-                echo "file: lib/wine/aarch64-windows/mmdevapi.dll (ARM64X), the engine's own replaced"
+              if [[ $name == *.dll ]]; then
+                echo "file: lib/wine/aarch64-windows/$name (ARM64X), the engine's own replaced"
               else
                 "$GW2/switches.zsh" "$prefix" "$dir/$name" "${sources[@]}"
                 grep '^baseline: ' "$RUNNER_TEMP/baseline-$lib.md"
               fi
               echo "base: $BASE_COMMIT ($(git -C "$SRC" describe "$BASE_COMMIT"))"
               echo "engine: Mach9 $MACH9_VERSION (wine-$MACH9_VERSION-macos-arm64.tar.xz, sha256 $MACH9_SHA256)"
-              if [[ $lib == mmdevapi ]]; then
+              if [[ $name == *.dll ]]; then
                 echo "toolchain: llvm-mingw $LLVM_MINGW_VERSION, stripped with its llvm-strip --strip-all as Mach9 strips the engine's PE files"
               else
                 echo "toolchain: $RUNNER ($ImageOS $ImageVersion), Xcode $(xcodebuild -version | sed -n 's/^Xcode //p') (macOS SDK $(xcrun -sdk macosx --show-sdk-version)), $(clang --version | sed -n 1p), llvm-mingw $LLVM_MINGW_VERSION, macOS $MACOSX_DEPLOYMENT_TARGET, Homebrew's FreeType $FREETYPE_VERSION"
@@ -797,6 +810,13 @@ jobs:
           retention-days: 7
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: contains(env.GW2_LIBS, 'd3dx9')
+        with:
+          name: d3dx9-arm64-${{ env.COMMIT }}
+          path: dist/d3dx9
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: env.SCOPE == 'ntdll' || env.SCOPE == 'full'
         with:
           name: programs-${{ env.COMMIT }}
@@ -804,8 +824,8 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-      # jdrly/gw2-on-mac#569: a pull request that reaches only my winemac.so or only my mmdevapi.dll is
-      # tested here, so it needs one runner and waits for none after the build
+      # jdrly/gw2-on-mac#569: a pull request that reaches only my winemac.so, only my mmdevapi.dll or
+      # only my d3dx9_43.dll is tested here, so it needs one runner and waits for none after the build
       - name: Test my winemac.so
         if: env.SCOPE == 'winemac'
         run: |
@@ -817,6 +837,11 @@ jobs:
         run: |
           "$GW2/trees.zsh" unpack toolchains/mach9.tar.xz "$RUNNER_TEMP" mmdevapi=dist/mmdevapi/mmdevapi.dll
           "$SRC/tests/gw2/mmdevapi.zsh" "$RUNNER_TEMP"
+      - name: Test my d3dx9_43.dll
+        if: env.SCOPE == 'd3dx9'
+        run: |
+          "$GW2/trees.zsh" unpack toolchains/mach9.tar.xz "$RUNNER_TEMP" d3dx9=dist/d3dx9/d3dx9_43.dll
+          "$SRC/tests/gw2/d3dx9.zsh" "$RUNNER_TEMP"
 
   tests:
     name: Tests on the engine (${{ matrix.lane }})
@@ -892,7 +917,8 @@ jobs:
         run: |
           case $LANE in
             full-window)
-              trees=("macdrv=$RUNNER_TEMP/dist/macdrv-arm64-$COMMIT/winemac.so" "mmdevapi=$RUNNER_TEMP/dist/mmdevapi-arm64-$COMMIT/mmdevapi.dll")
+              trees=("macdrv=$RUNNER_TEMP/dist/macdrv-arm64-$COMMIT/winemac.so" "mmdevapi=$RUNNER_TEMP/dist/mmdevapi-arm64-$COMMIT/mmdevapi.dll"
+                "d3dx9=$RUNNER_TEMP/dist/d3dx9-arm64-$COMMIT/d3dx9_43.dll")
               boot=(macdrv) ;;
             *) trees=("mine=$RUNNER_TEMP/dist/ntdll-arm64-$COMMIT/ntdll.so") boot=(engine mine) ;;
           esac
@@ -904,7 +930,8 @@ jobs:
           case $LANE in
             full-window)
               tests/gw2/winemac.zsh "$RUNNER_TEMP" || status=1
-              tests/gw2/mmdevapi.zsh "$RUNNER_TEMP" || status=1 ;;
+              tests/gw2/mmdevapi.zsh "$RUNNER_TEMP" || status=1
+              tests/gw2/d3dx9.zsh "$RUNNER_TEMP" || status=1 ;;
             full-core | full-heat) GW2_FULL=1 tests/gw2/ntdll.zsh "${LANE#full-}" "$RUNNER_TEMP" || status=1 ;;
             ntdll-core | ntdll-heat) GW2_FULL=0 tests/gw2/ntdll.zsh "${LANE#ntdll-}" "$RUNNER_TEMP" || status=1 ;;
             *) echo "::error::nothing runs the lane $LANE"; exit 1 ;;
@@ -1006,14 +1033,19 @@ jobs:
         with:
           name: mmdevapi-arm64-${{ env.COMMIT }}
           path: dist/mmdevapi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: d3dx9-arm64-${{ env.COMMIT }}
+          path: dist/d3dx9
       - name: Pack
         run: |
-          for kind in ntdll macdrv mmdevapi; do
+          for kind in ntdll macdrv mmdevapi d3dx9; do
             case $kind in
               ntdll) files=(ntdll.so) mode=755 ;;
               macdrv) files=(winemac.so) mode=755 ;;
-              # a PE file, 644 as the engine has it
+              # PE files, 644 as the engine has them
               mmdevapi) files=(mmdevapi.dll) mode=644 ;;
+              d3dx9) files=(d3dx9_43.dll) mode=644 ;;
             esac
             name="$kind-arm64-$COMMIT.tar.xz"
             (cd "dist/$kind" && chmod "$mode" "${files[@]}")
@@ -1025,11 +1057,11 @@ jobs:
       - name: Upload to the pre-release ${{ env.RELEASE }}
         run: |
           if ! gh release view "$RELEASE" >/dev/null 2>&1; then
-            gh release create "$RELEASE" --prerelease --latest=false --target "$COMMIT" --title "arm64 builds of my ntdll.so, winemac.so and mmdevapi.dll" \
-              --notes "CI output for GW2 on Mac's arm64 line, not a release of Wine: my ntdll.so, winemac.so and mmdevapi.dll for Mach9 $MACH9_VERSION's engine, built and checked by .github/workflows/gw2.yml for each push to gw2-on-mac. One asset of each kind per commit, ntdll-arm64-<full sha>.tar.xz, macdrv-arm64-<full sha>.tar.xz and mmdevapi-arm64-<full sha>.tar.xz; the 30 newest of each kind stay."
+            gh release create "$RELEASE" --prerelease --latest=false --target "$COMMIT" --title "arm64 builds of my ntdll.so, winemac.so, mmdevapi.dll and d3dx9_43.dll" \
+              --notes "CI output for GW2 on Mac's arm64 line, not a release of Wine: my ntdll.so, winemac.so, mmdevapi.dll and d3dx9_43.dll for Mach9 $MACH9_VERSION's engine, built and checked by .github/workflows/gw2.yml for each push to gw2-on-mac. One asset of each kind per commit, ntdll-arm64-<full sha>.tar.xz, macdrv-arm64-<full sha>.tar.xz, mmdevapi-arm64-<full sha>.tar.xz and d3dx9-arm64-<full sha>.tar.xz; the 30 newest of each kind stay."
           fi
           id=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE" -q .id)
-          for kind in ntdll macdrv mmdevapi; do
+          for kind in ntdll macdrv mmdevapi d3dx9; do
             name="$kind-arm64-$COMMIT.tar.xz"
             uploaded=0
             # grep without -q, which would end the pipe early and fail it under pipefail

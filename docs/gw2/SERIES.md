@@ -41,6 +41,8 @@
 - In `macdrv-swtor-mouse` I read the registry option `RawMouseWhenCursorHidden` once per process, off
   by default. With it on, a program that hides the cursor gets the mouse's own movement while the
   Mac's cursor stands still. SWTOR on Mac sets it (ADR 0035).
+- In `d3dx9-swtor` I read no switch. The file is for SWTOR on Mac alone: its D3DX9 effect calls cost
+  less, and a parameter set to the value it holds isn't uploaded again (ADR 0036).
 - In `spins` (#517) I read `WINE_HEAT_ALERT_PARK=1` once for the game, off by default.
   After the spin I change an idle alert word to PARKING (8) and wait on that value.
   An earlier source prevents the change. A later one changes the kernel comparison
@@ -156,7 +158,8 @@ How to read the columns:
 | `macdrv-surface` | 1 | Cocoa gets a copy of each GDI window frame and no frame equal to the last (#14) | `WINE_MACDRV_SURFACE` (off) | shipped, unset (the *Launcher frames* row, off) | Release row, off. Dev list: the row on | On 0.1.x the same fix ended the launcher's blank frames and took `Gw2-64.exe` from 117 to 36% of a core (`launcher-fix-2026-10-28.md`). On 0.2 the row waits until I've looked at the launcher on three starts (#105) | **decide.** Never a default on 0.2. The open case is #105 |
 | `macdrv-mouse-scale` | 1 | A factor on the GameController mouse's counts (#18) | `WINE_MACDRV_MOUSE_SCALE` (1) | set while *Mouse-look speed* isn't 1 and *Raw mouse-look* is on | Release | A player's setting | **keep.** A release row writes it |
 | `macdrv-restore` | 1 | A restored window becomes the foreground window before it is activated (#31) | none | shipped, always on | no | #160. WineHQ has it as `ede017e2b24`, so it goes empty on a base that has that commit | **keep.** Always on |
-| `mmdevapi-sessions` | 1, after the table's head | `IAudioSessionManager2`'s session notifications register and unregister with `S_OK` instead of `E_NOTIMPL`, so NAudio doesn't throw from its finalizer and end Blish HUD (jdrly/gw2-on-mac#387). In `mmdevapi.dll`, my one PE file (ADR 0025) | none | not in 0.2.1 | not yet: the app installs no PE file of mine | Blish HUD's test 1 on 0.2 died within 5 s on the finalizer's `NotImplementedException` (workspace `advisor-plans/2026-11-27-blish-hud/TEST1.md`) | **keep.** Always on, a fix without a switch (ADR 0006) |
+| `mmdevapi-sessions` | 1, after the table's head | `IAudioSessionManager2`'s session notifications register and unregister with `S_OK` instead of `E_NOTIMPL`, so NAudio doesn't throw from its finalizer and end Blish HUD (jdrly/gw2-on-mac#387). In `mmdevapi.dll`, a PE file (ADR 0025) | none | not in 0.2.1 | not yet: the app installs no PE file of mine | Blish HUD's test 1 on 0.2 died within 5 s on the finalizer's `NotImplementedException` (workspace `advisor-plans/2026-11-27-blish-hud/TEST1.md`) | **keep.** Always on, a fix without a switch (ADR 0006) |
+| `d3dx9-swtor` | 1, after the table's head | D3DX9's effect calls cost less, and a parameter set to the value it holds isn't uploaded again, ported from SWTOR on Mac (ADR 0036). In `d3dx9_43.dll`, a PE file of its own, with the code in `dlls/d3dx9_36/swtor_d3dx9.h` and hooks in `effect.c` and `preshader.c` | none | not in 0.2.1 | no, for SWTOR on Mac only | SWTOR on Mac's x86_64 build has it since 0.1.11 | **keep.** Always on in a file only SWTOR on Mac installs |
 | `macdrv-nativefs` | 3, after the table's head | With `NativeFullscreen` set, the game's borderless window that covers one screen goes into a fullscreen Space of its own and out again, ported from SWTOR on Mac (jdrly/gw2-on-mac#422, ADR 0026). Since #435 a maximized one counts too when it is opaque and can activate the app, as I take GW2's DX11 Fullscreen to make it, and under `warn+nativefs` a `NATIVEFS: facts` line says why a window doesn't qualify. Since #548 `MonitorBelowHousing` has the monitor and its modes start below a camera housing, and a window that insists on another rect leaves the Space (ADR 0029). The decision and the window's side are in `nativefs*.h`, with hooks in `cocoa_window.m`, `cocoa_app.m`, `cocoa_display.m`, `display.c` and `window.c` | `NativeFullscreen` and `MonitorBelowHousing`, registry values (off), and `WINE_MACDRV_FAKE_HOUSING` (off, tests only) | not in 0.2.1 | Release, from 0.2.2.1: *Native fullscreen (own Space)*, off by default (jdrly/gw2-on-mac#423) | SWTOR on Mac's option of the same name (jdrly/swtor-on-mac#127) | **keep.** A player's setting |
 | `macdrv-app-icon` | 1, after the table's head | `WINE_MAC_APP_ICON` keeps the icon of the process's bundle or takes a file's, in place of the exe's Windows icon, which has no margin and looks too large on macOS 26 and later (jdrly/gw2-on-mac#559, ADR 0030). In `app_icon*.h`, with hooks in `window.c` and `cocoa_app.m` | `WINE_MAC_APP_ICON` (the exe's icon) | not in 0.2.1 | not yet | #559 | **keep.** For the app to set |
 | `macdrv-app-identity` | 1, after the table's head | `WINE_MAC_APP_NAME`, `WINE_MAC_APP_BUNDLE` and `WINE_MAC_APP_BUNDLE_ID` give LaunchServices the process's name and bundle before it gets its Dock tile, so macOS can show the game's name in place of `wine` (jdrly/gw2-on-mac#564, ADR 0031). In `app_identity.h`, with hooks in `cocoa_app.m` | `WINE_MAC_APP_NAME`, `WINE_MAC_APP_BUNDLE`, `WINE_MAC_APP_BUNDLE_ID` (off) | not in 0.2.1 | not yet | #564 | **keep.** For the app to set |
@@ -642,6 +645,7 @@ dlls/winemac.drv/physical_keyboard.h macdrv-physical-keyboard
 dlls/winemac.drv/swtor_mouse*.h macdrv-swtor-mouse
 dlls/winemac.drv/macdrv_main.c macdrv-options
 dlls/mmdevapi/* mmdevapi-sessions
+dlls/d3dx9_36/* d3dx9-swtor
 ```
 
 ```series-order
@@ -669,6 +673,7 @@ macdrv-overlay
 macdrv-physical-keyboard
 macdrv-swtor-mouse
 mmdevapi-sessions
+d3dx9-swtor
 tests
 docs
 ```
@@ -678,7 +683,7 @@ kept-0.7.0-history
 ```
 
 ```series-titles
-ci CI: Build and compare my three files against Mach9 0.8.1
+ci CI: Build and compare my four files against Mach9 0.8.1
 heat-core Heat core: The switch parser, the process filter and the hooks' shared state
 job-wakes Job wakes: A semaphore release makes fewer wake calls, and can skip them without a waiter
 msync-fixes msync: My fixes to athei's msync, without a switch
@@ -703,6 +708,7 @@ avx-hide ntdll: Hide x86 AVX on the shared page at prefix boot when requested
 mach-ports ntdll: Serialize Mach port transfers to the wineserver
 dlopen-fix ntdll: Block suspension during by-name unixlib lookup and unload
 mmdevapi-sessions mmdevapi: Session notifications register and unregister instead of failing
+d3dx9-swtor D3DX9: Cheaper effect calls for SWTOR on Mac
 ```
 
 ## Rules

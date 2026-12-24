@@ -1,15 +1,15 @@
 #!/bin/zsh
 # gw2 (jdrly/gw2-on-mac#40, #57, #61, #387, #501): build dlls/ntdll/ntdll.so, dlls/winemac.drv/winemac.so,
-# dlls/win32u/win32u.so and the ARM64X dlls/mmdevapi/aarch64-windows/mmdevapi.dll the way Mach9
-# 0.8.1's CI built the engine's (athei/mach9 at v0.8.1: bin/build-wine.sh, bin/lib/profile.sh,
-# .github/workflows/release.yml).
+# dlls/win32u/win32u.so and the ARM64X dlls/mmdevapi/aarch64-windows/mmdevapi.dll and
+# dlls/d3dx9_43/aarch64-windows/d3dx9_43.dll (docs/gw2/adr/0036) the way Mach9 0.8.1's CI built the
+# engine's (athei/mach9 at v0.8.1: bin/build-wine.sh, bin/lib/profile.sh, .github/workflows/release.yml).
 #
 #   wine.zsh prepare <commit>    check $SRC out at <commit> and give it its Wine release tag
 #   wine.zsh checkout <commit>   move $SRC to another commit
 #   wine.zsh configure           configure a tree in $BUILD for $SRC
-#   wine.zsh build [<file>...]   build ntdll, winemac (with the win32u.so it links against) and
-#                                mmdevapi in $BUILD, or only those named (jdrly/gw2-on-mac#569),
-#                                and check ntdll.so's version string. Uses ccache via PATH wrapper
+#   wine.zsh build [<file>...]   build ntdll, winemac (with the win32u.so it links against), mmdevapi
+#                                and d3dx9 in $BUILD, or only those named (jdrly/gw2-on-mac#569), and
+#                                check ntdll.so's version string. Uses ccache via PATH wrapper
 #                                symlinks when ccache is on PATH unless WINE_NO_CCACHE=1.
 #                                CCACHE_BASEDIR rewrites source paths relative to $BUILD
 #                                (../../src/..., matching Mach9's ccache build), so a
@@ -131,12 +131,13 @@ setup_ccache() {
 build() {
   local file=$BUILD/dlls/ntdll/ntdll.so commit=$(git -C "$SRC" rev-parse HEAD) version found hash lib
   local -a targets
-  (( $# )) || set -- ntdll winemac mmdevapi
+  (( $# )) || set -- ntdll winemac mmdevapi d3dx9
   for lib in "$@"; do
     case $lib in
       ntdll) targets+=(dlls/ntdll/ntdll.so) ;;
       winemac) targets+=(dlls/winemac.drv/winemac.so dlls/win32u/win32u.so) ;;
       mmdevapi) targets+=(dlls/mmdevapi/aarch64-windows/mmdevapi.dll) ;;
+      d3dx9) targets+=(dlls/d3dx9_43/aarch64-windows/d3dx9_43.dll) ;;
       *) print -u2 "wine.zsh: I don't build $lib"; exit 2 ;;
     esac
   done
@@ -150,8 +151,8 @@ build() {
     fi
   }
   (( rc == 0 )) || return $rc
-  # mmdevapi.dll alone needs no ntdll.so. Every unix module links it, so make builds it for winemac.so
-  [[ "$*" != mmdevapi ]] || return 0
+  # my PE files alone need no ntdll.so. Every unix module links it, so make builds it for winemac.so
+  (( ${@[(I)ntdll|winemac]} )) || return 0
   # wine_build, from git describe (configure.ac's rule for dlls/ntdll/unix/version.c). It follows
   # a 16-byte table without a NUL, so strings prints the two as one.
   version=$(sed -n 's/^Wine version //p' "$SRC/VERSION")
@@ -168,5 +169,5 @@ build() {
 
 case ${1:-}:$# in
   prepare:2 | checkout:2 | configure:1 | build:<1->) "$@" ;;
-  *) print -u2 "usage: wine.zsh prepare <commit> | checkout <commit> | configure | build [ntdll] [winemac] [mmdevapi]"; exit 2 ;;
+  *) print -u2 "usage: wine.zsh prepare <commit> | checkout <commit> | configure | build [ntdll] [winemac] [mmdevapi] [d3dx9]"; exit 2 ;;
 esac

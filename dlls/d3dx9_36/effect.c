@@ -22,6 +22,7 @@
 #include <assert.h>
 
 #include "d3dx9_private.h"
+#include "swtor_d3dx9.h" /* gw2, docs/gw2/adr/0036 */
 #include "d3dcompiler.h"
 #include "winternl.h"
 #include "wine/list.h"
@@ -860,12 +861,12 @@ static void set_matrix(struct d3dx_parameter *param, const D3DXMATRIX *matrix, v
     {
         if (param->columns == 4)
         {
-            memcpy(dst_data, matrix->m, param->rows * 4 * sizeof(float));
+            d3dx_copy(dst_data, matrix->m, param->rows * 4 * sizeof(float));
         }
         else
         {
             for (i = 0; i < param->rows; ++i)
-                memcpy((float *)dst_data + i * param->columns, matrix->m + i, param->columns * sizeof(float));
+                d3dx_copy((float *)dst_data + i * param->columns, matrix->m + i, param->columns * sizeof(float));
         }
         return;
     }
@@ -938,7 +939,7 @@ static HRESULT set_value(struct d3dx_parameter *param, const void *data, unsigne
         case D3DXPT_INT:
         case D3DXPT_FLOAT:
             TRACE("Copy %u bytes.\n", bytes);
-            memcpy(dst_data, data, bytes);
+            d3dx_copy(dst_data, data, bytes);
             break;
 
         case D3DXPT_STRING:
@@ -1355,6 +1356,18 @@ static void *param_get_data_and_dirtify(struct d3dx_effect *effect, struct d3dx_
         set_dirty(param);
 
     return effect->current_parameter_block ? record_parameter(effect, param, bytes) : param->data;
+}
+
+/* gw2 (docs/gw2/adr/0036): a setter's new value, copied over the first bytes of the parameter's.
+ * Bytes equal to those held leave the parameter clean, as SetFloat() and SetInt() do for a scalar,
+ * so the next commit doesn't upload them again. A parameter block records them either way. */
+static void param_set_data(struct d3dx_effect *effect, struct d3dx_parameter *param,
+        const void *data, unsigned int bytes)
+{
+    if (!effect->current_parameter_block && bytes <= D3DX_EQUAL_MAX_BYTES
+            && d3dx_equal(param->data, data, bytes))
+        return;
+    d3dx_copy(param_get_data_and_dirtify(effect, param, bytes, TRUE), data, bytes);
 }
 
 static void d3dx9_set_light_parameter(enum LIGHT_TYPE op, D3DLIGHT9 *light, void *value)
@@ -2446,7 +2459,15 @@ static HRESULT WINAPI d3dx_effect_SetValue(ID3DXEffect *iface, D3DXHANDLE parame
     }
 
     if (data && param->bytes <= bytes)
+    {
+        if (param->class != D3DXPC_OBJECT && param->class != D3DXPC_STRUCT && (param->type == D3DXPT_FLOAT
+                || param->type == D3DXPT_INT || param->type == D3DXPT_BOOL))
+        {
+            param_set_data(effect, param, data, param->bytes);
+            return D3D_OK;
+        }
         return set_value(param, data, bytes, param_get_data_and_dirtify(effect, param, param->bytes, TRUE));
+    }
 
     WARN("Invalid argument specified.\n");
 
@@ -2534,8 +2555,10 @@ static HRESULT WINAPI d3dx_effect_SetBool(ID3DXEffect *iface, D3DXHANDLE paramet
 
     if (param && !param->element_count && param->rows == 1 && param->columns == 1)
     {
-        set_number(param_get_data_and_dirtify(effect, param, sizeof(int), TRUE),
-                param->type, &b, D3DXPT_BOOL);
+        DWORD value;
+
+        set_number(&value, param->type, &b, D3DXPT_BOOL);
+        param_set_data(effect, param, &value, sizeof(value));
         return D3D_OK;
     }
 
@@ -2839,6 +2862,11 @@ static HRESULT WINAPI d3dx_effect_SetFloatArray(ID3DXEffect *iface, D3DXHANDLE p
             case D3DXPC_SCALAR:
             case D3DXPC_VECTOR:
             case D3DXPC_MATRIX_ROWS:
+                if (param->type == D3DXPT_FLOAT)
+                {
+                    param_set_data(effect, param, f, size * sizeof(float));
+                    return D3D_OK;
+                }
                 data = param_get_data_and_dirtify(effect, param, size * sizeof(float), TRUE);
                 for (i = 0; i < size; ++i)
                     set_number(data + i, param->type, &f[i], D3DXPT_FLOAT);
@@ -2913,8 +2941,7 @@ static HRESULT WINAPI d3dx_effect_SetVector(ID3DXEffect *iface, D3DXHANDLE param
                 }
                 if (param->type == D3DXPT_FLOAT)
                 {
-                    memcpy(param_get_data_and_dirtify(effect, param, param->columns * sizeof(float), TRUE),
-                            vector, param->columns * sizeof(float));
+                    param_set_data(effect, param, vector, param->columns * sizeof(float));
                     return D3D_OK;
                 }
 
@@ -2998,20 +3025,19 @@ static HRESULT WINAPI d3dx_effect_SetVectorArray(ID3DXEffect *iface, D3DXHANDLE 
         switch (param->class)
         {
             case D3DXPC_VECTOR:
+                if (param->type == D3DXPT_FLOAT && param->columns == 4)
+                {
+                    param_set_data(effect, param, vector, count * 4 * sizeof(float));
+                    return D3D_OK;
+                }
+
                 data = param_get_data_and_dirtify(effect, param, count * param->columns * sizeof(float), TRUE);
 
                 if (param->type == D3DXPT_FLOAT)
                 {
-                    if (param->columns == 4)
-                    {
-                        memcpy(data, vector, count * 4 * sizeof(float));
-                    }
-                    else
-                    {
-                        for (i = 0; i < count; ++i)
-                            memcpy((float *)data + param->columns * i, vector + i,
-                                    param->columns * sizeof(float));
-                    }
+                    for (i = 0; i < count; ++i)
+                        d3dx_copy((float *)data + param->columns * i, vector + i,
+                                param->columns * sizeof(float));
                     return D3D_OK;
                 }
 
@@ -3092,6 +3118,11 @@ static HRESULT WINAPI d3dx_effect_SetMatrix(ID3DXEffect *iface, D3DXHANDLE param
         switch (param->class)
         {
             case D3DXPC_MATRIX_ROWS:
+                if (param->type == D3DXPT_FLOAT && param->columns == 4)
+                {
+                    param_set_data(effect, param, matrix->m, param->rows * 4 * sizeof(float));
+                    return D3D_OK;
+                }
                 set_matrix(param, matrix, param_get_data_and_dirtify(effect, param,
                         param->rows * param->columns * sizeof(float), TRUE));
                 return D3D_OK;
