@@ -7,7 +7,7 @@
  * c_exceptionerrormsg and returns, and this program fails. The app's compatdb rule
  * exe=rundll32.exe;dll_overrides=d3d11,dxgi=n,b, in WINE_COMPATDB_FILE, makes rundll32 load the
  * file, and the program passes. compatdb.so reads that variable from the Unix environment, which a
- * Windows program can't change for its child, so the workflow runs it once each way. matrix.zsh
+ * Windows program can't change for its child, so ntdll.zsh runs it once each way. matrix.zsh
  * doesn't run it.
  *
  * Prints "gw2 test rundll: passed" and exits 0, or names what failed and exits 1. */

@@ -4,8 +4,8 @@
  * file and sleeps until it is killed. The program waits for that file, so the process it leaves
  * is perl without the variable, and exits. run.zsh can't find that process by the variable, as it
  * can't find Wine's own processes by it on GitHub's runner, and the wineserver doesn't know it, so
- * stopping the wineserver leaves it running. run.zsh has to fail the run and name the process; the
- * workflow's step checks it is gone. matrix.zsh doesn't run it, since it fails its run on purpose.
+ * stopping the wineserver leaves it running. run.zsh has to fail the run and name the process;
+ * ntdll.zsh checks it is gone. matrix.zsh doesn't run it, since it fails its run on purpose.
  *
  * Prints "gw2 test leftover: passed" and exits 0 once perl runs, or names what failed and exits 1.
  * If perl never creates the file, run.zsh's time limit ends the program. */

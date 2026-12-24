@@ -1,6 +1,12 @@
 # A pull request runs only the tests its change can reach
 
-Decided 2026-11-16. Status: accepted.
+Decided 2026-11-16. Status: accepted. The selection is replaced by ADR 0032.
+
+Changed on 2026-12-24 by ADR 0032: `selection.env` and its flags are gone. `.github/gw2/scope.py`
+picks what a pull request builds and tests from the changed paths alone, without `compare.py fork`. A
+change under `tests/gw2` runs what its file belongs to, not everything. The baseline build is cached
+for pull requests now, which I rejected below: the key names the toolchain, and the kept build is held
+to the engine's file again. There is still no early stop at a red block.
 
 Changed on 2026-11-27 by ADR 0024: `selection.env` has no `WIN32U`, a change under `dlls/win32u`
 sets `WINEMAC`, and block 7 is gone.

@@ -49,9 +49,9 @@
 #   With the baseline that makes the chain: the engine's file = my base build, byte for byte (or in
 #   its structure, with another toolchain), and my base build's objects = this build's, except the
 #   touched ones.
-# fork (jdrly/gw2-on-mac#106): a report, never a gate. On a pull request, my build of the commit
-#   the branch forked from, its objects copied to <fork objects>, against this commit's in <build
-#   dir>, built after it in the same tree. Every function of the library's objects is matched by name
+# fork (jdrly/gw2-on-mac#106): a report, never a gate, for a look by hand. The workflow no longer
+#   builds the commit a branch forked from (jdrly/gw2-on-mac#569). My build of that commit, its objects
+#   copied to <fork objects>, against this commit's in <build dir>, built after it in the same tree. Every function of the library's objects is matched by name
 #   across objects, so a function that moved to another file shows as moved when every copy of it
 #   is one of the fork point's byte for byte (bytes and relocations, as patched compares them), and
 #   as changed otherwise. patched can't show that: its base is the engine's commit, where my files
@@ -1834,7 +1834,6 @@ def fork(lib, fork_dir, build_dir, commit):
         print(f"- {title}: {len(items)}")
         for item in items:
             print(f"  - `{item}`" + (f" ({CHANGED_HOW[item]})" if item in CHANGED_HOW else ""))
-    # the workflow reads this line to decide which tests a pull request owes (gw2.yml, "Compare")
     print(f"\nresult: {lib} moved={len(moved)} changed={len(changed)} new={len(new)} gone={len(gone)}")
     return 0
 

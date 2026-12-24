@@ -2,6 +2,11 @@
 
 Decided 2026-12-16. Status: accepted. Replaces #323's rule for pushes in ADR 0013.
 
+Changed on 2026-12-24 by ADR 0032: the one run needs the build, Lint and all three `full-*` lanes,
+whatever paths changed. A pull request that built and tested one file has none of those lanes, so the
+push after it runs them. The paths that always cost the push its tests are `scope.py`'s harness paths:
+everything under `.github` but Markdown, `run.zsh` and `lib.zsh`.
+
 I kept repeating the engine tests after a green pull request because a Markdown-only
 run can pass without building anything, and I want to try changes to CI on a push.
 When GitHub couldn't find an `xcode-27` runner for a matrix lane, that second run

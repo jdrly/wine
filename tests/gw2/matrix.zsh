@@ -4,9 +4,14 @@
 #
 #   matrix.zsh <engine-wine> <my-wine> <exe-dir> <work-dir>
 #
+# GW2_MATRIX_FULL=0 makes the runs short, for a pull request that reaches only my ntdll.so
+# (jdrly/gw2-on-mac#569, docs/gw2/adr/0032). Each block says below what that leaves out. Unset or 1,
+# every block runs at full length, as on a push and in the nightly run.
+#
 # 1. wakes.exe under mine, as WINE_HEAT_EXE with WINE_HEAT_COUNT=1, in each mode (off, one, skip,
-#    one,skip), one run each with test 13's minute of producing. The modes run side by side, each
-#    in a prefix of its own. Up to jdrly/gw2-on-mac#323 each mode had two more runs of 20 s.
+#    one,skip), one run each with test 13's minute of producing, 8 s of it when short. The modes run
+#    side by side, each in a prefix of its own. Up to jdrly/gw2-on-mac#323 each mode had two more
+#    runs of 20 s.
 #    Blocks 1, 1b, 3 and 4 set WINE_HEAT_DUMP_MS=500, so their programs wait 1.5 s for the
 #    counters, not 6. Block 6's requests runs set 1000: requests.exe makes its calls in about
 #    0.1 s, which can still fall in two blocks.
@@ -15,11 +20,13 @@
 # 2. Every program once more, side by side: under the engine's ntdll.so; under mine with no
 #    WINE_HEAT_* variable; under mine with the variables set but WINE_HEAT_EXE naming another
 #    program. Neither of the last two may write a counters file. The engine skips the programs in
-#    $engine_bugs, which show a bug of its file. mutexall stops at 20,000 wait-alls here, as in
-#    block 3, not after its 20 s. None runs leftover.exe, which fails its run on
-#    purpose (the workflow's step for jdrly/gw2-on-mac#128 runs it), rundll.exe, which needs a
-#    compatdb rule to pass (the workflow's step for jdrly/gw2-on-mac#155 runs it), or sessions.exe,
-#    which needs my mmdevapi.dll to pass (the workflow's step for jdrly/gw2-on-mac#387 runs it).
+#    $engine_bugs, which show a bug of its file. When short, wakes.exe produces for 8 s and not 20,
+#    dlsuspend stays out, which block 3b runs three times the same way, and so do fullscreen,
+#    layered and window, which winemac.zsh runs with the engine's ntdll.so. mutexall stops at
+#    20,000 wait-alls here, as in block 3, not after its 20 s. None runs leftover.exe, which fails its run on
+#    purpose (ntdll.zsh runs it, jdrly/gw2-on-mac#128), rundll.exe, which needs a compatdb rule to
+#    pass (ntdll.zsh runs it, jdrly/gw2-on-mac#155), or sessions.exe, which needs my mmdevapi.dll to
+#    pass (mmdevapi.zsh runs it, jdrly/gw2-on-mac#387).
 #    I check avx.exe with NO_AVX unset, 0 in the other-exe run and 1 in its own prefix (#509).
 #    I run startup.exe once under mine with a 60 s limit for the whole burst (#513).
 # 3. (jdrly/gw2-on-mac#44) mutexall three runs under the engine's ntdll.so, each of which has to
@@ -38,7 +45,8 @@
 #    WINE_HEAT_SPIN unset and in four settings, three runs each, one setting at a time: the app's string
 #    (lock and event at :game), sem alone at its default scope with WINE_HEAT_WAKE=one,skip (the
 #    spin against the wake skip's sleeper count), every kind on with a scope of its own, and
-#    (jdrly/gw2-on-mac#368) the dev list's string, the lock at :game+halfworkers.
+#    (jdrly/gw2-on-mac#368) the dev list's string, the lock at :game+halfworkers. When short, two
+#    runs of each setting, with WINE_HEAT_SPIN_ISB 0 and 1, and not the one that leaves it unset.
 #    Before them native/spin_clock.c times ISB spins against the system's clock (#550), and
 #    native/sem_one.c and wakes.exe test WINE_HEAT_SEM_ONE_SPIN off, on and with ISB. A late
 #    thread can find two of the cold semaphore's 200 credits at once, so up to 20 claims pass.
@@ -64,9 +72,8 @@
 # msync.c, both programs and this script and run.zsh alone (jdrly/gw2-on-mac#324,
 # docs/gw2/adr/0009).
 # GW2_MATRIX_BLOCKS picks the blocks: "ntdll" for 1 to 6 and 8, the default, or the blocks' own
-# names, 1, 1b, 2, 3, 3b, 4, 5, 6 and 8, for the workflow's lanes. 6 needs 5 named with it: it
-# runs under the clone block 5 makes. The workflow names 4, 5 and 6 only when its HEAT is 1
-# (jdrly/gw2-on-mac#323).
+# names, 1, 1b, 2, 3, 3b, 4, 5, 6 and 8, for ntdll.zsh's lanes. 6 needs 5 named with it: it runs
+# under the clone block 5 makes.
 emulate -L zsh
 setopt err_exit pipe_fail no_unset extended_glob
 
@@ -76,10 +83,16 @@ run=${0:A:h}/run.zsh
 mkdir -p "$work"
 integer failed=0
 # GW2_MATRIX_BLOCKS: which blocks run, "ntdll" (1 to 6 and 8, the default) or their own names.
-# Each of the workflow's matrix lanes names its own blocks.
+# Each of ntdll.zsh's lanes names its own blocks.
 blocks=(${=GW2_MATRIX_BLOCKS-ntdll})
 engine_bugs_run=${GW2_MATRIX_ENGINE_BUGS:-1}
 [[ $engine_bugs_run == [01] ]] || { print -u2 "matrix.zsh: GW2_MATRIX_ENGINE_BUGS is 0 or 1, not $engine_bugs_run"; exit 2 }
+# test 13's seconds of producing in block 1 and in block 2, and block 4's runs of each setting
+case ${GW2_MATRIX_FULL:-1} in
+  1) full=1 soak=60 quiet_soak=20 spins=(1 2 3) ;;
+  0) full=0 soak=8 quiet_soak=8 spins=(2 3) ;;
+  *) print -u2 "matrix.zsh: GW2_MATRIX_FULL is 0 or 1, not $GW2_MATRIX_FULL"; exit 2 ;;
+esac
 pids=() names=()
 
 # want <block>: whether the ntdll block <block> runs: GW2_MATRIX_BLOCKS names it, or "ntdll"
@@ -119,11 +132,11 @@ collect() {
 }
 
 # mode <mode> [<count>]: one run of wakes.exe with counting and WINE_HEAT_WAKE=<mode>, with test 13's
-# minute of producing on one semaphore (docs/gw2/adr/0009)
+# minute of producing on one semaphore (docs/gw2/adr/0009), or its 8 s
 mode() {
   local m=$1 c=${2:-1}
   env WINE_HEAT_EXE=wakes.exe WINE_HEAT_COUNT=$c WINE_HEAT_DUMP_MS=500 WINE_HEAT_WAKE=$m WINE_HEAT_LOG=$work/log-$m \
-    GW2_TEST_PRODUCER_SECONDS=60 GW2_TEST_SECONDS=300 \
+    GW2_TEST_PRODUCER_SECONDS=$soak GW2_TEST_SECONDS=300 \
     "$run" "$mine" "$work/prefix-$m" "$exes/wakes.exe"
 }
 
@@ -135,11 +148,12 @@ quiet() {
   local name=$1 wine=$2 log=$3 left
   local -a programs=("$exes"/*.exe)
   programs=(${programs:#*/(leftover|rundll|sessions|startup).exe})
+  (( full )) || programs=(${programs:#*/(dlsuspend|fullscreen|layered|window).exe})
   shift 3
   [[ $wine == "$engine" ]] && programs=(${programs:#*/(${(~j:|:)engine_bugs}).exe})
   mkdir -p "$log"
   env -u WINE_HEAT_SPIN_ISB -u WINE_HEAT_SEM_ONE_SPIN -u WINE_HEAT_ALERT_PARK -u WINE_HEAT_NO_AVX -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO -u WINE_HEAT_APFLG -u WINE_HEAT_EXE -u WINE_HEAT_LOG -u WINE_HEAT_DUMP_MS "$@" \
-    GW2_TEST_AVX=visible GW2_TEST_GAMEPRIO=smoke GW2_TEST_APFLG=off GW2_TEST_COMPAT_TRAP=$compat_trap GW2_TEST_PRODUCER_SECONDS=20 GW2_TEST_WAIT_ALLS=20000 GW2_TEST_SECONDS=300 \
+    GW2_TEST_AVX=visible GW2_TEST_GAMEPRIO=smoke GW2_TEST_APFLG=off GW2_TEST_COMPAT_TRAP=$compat_trap GW2_TEST_PRODUCER_SECONDS=$quiet_soak GW2_TEST_WAIT_ALLS=20000 GW2_TEST_SECONDS=300 \
     "$run" "$wine" "$work/prefix-$name" $programs
   left=("$log"/*(N) /tmp/heat-*(N))
   if (( ${#left} )); then
@@ -330,11 +344,12 @@ fi
 
 # 4. jdrly/gw2-on-mac#45
 
-# spin <name> <setting> [<wake>]: three runs of spin.exe with counting, WINE_HEAT_SPIN=<setting>
-# (unset if empty) and WINE_HEAT_WAKE=<wake> (unset if not given)
+# spin <name> <setting> [<wake>]: three runs of spin.exe with counting, or two, WINE_HEAT_SPIN=<setting>
+# (unset if empty) and WINE_HEAT_WAKE=<wake> (unset if not given). Run 1 leaves WINE_HEAT_SPIN_ISB
+# unset, 2 sets it to 0 and 3 to 1.
 spin() {
   local name=$1 v=$2 w=${3:-} n park isb
-  for n in 1 2 3; do
+  for n in $spins; do
     print -r -- "run $n"
     mkdir -p "$work/log-spin-$name-$n"
     isb=
