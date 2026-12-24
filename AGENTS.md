@@ -66,7 +66,8 @@ below a camera housing, `MonitorBelowHousing` (`docs/gw2/adr/0029`), SWTOR on Ma
 US position, `PhysicalKeyboard` (`docs/gw2/adr/0034`), and its mouse-look with a hidden cursor,
 `RawMouseWhenCursorHidden` (`docs/gw2/adr/0035`). A click-through overlay window
 has neither: the window's own styles turn it on (`docs/gw2/adr/0033`). My `d3dx9_43.dll` has none
-either: only SWTOR on Mac installs it (`docs/gw2/adr/0036`).
+either: only SWTOR on Mac installs it, and its scene scale follows d9mt's own `D9MT_SCENE_SCALE`
+(`docs/gw2/adr/0036`).
 A fix to athei's or Wine's code without a switch goes into `UPSTREAM.md`'s second table.
 
 ## Read on
