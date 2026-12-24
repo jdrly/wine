@@ -90,6 +90,9 @@
  * Each record is struct heat_prof_rec, little-endian with natural alignment, followed by
  * stack_len bytes of the guest's stack. A reader takes the record's size from the line, not from
  * this header. Times are mach_absolute_time() ticks; nanoseconds = ticks * numer / denom.
+ *
+ * heat-hitch-<pid>-<n>.bin (WINE_HEAT_PROF_HITCH) is the same, with the records of one window: all of
+ * one target's by time, then the next target's.
  */
 #define HEAT_PROF_VERSION 1
 #define HEAT_PROF_STACK   2048
@@ -106,6 +109,8 @@
 #define HP_FEX      0x0200  /* HP_SIM and pc outside that block: FEX's own work (dispatcher, compile, lookup) */
 #define HP_GONE     0x0400  /* HP_SIM, but the block couldn't be read, made no sense, or its tail
                              * changed since the sample: freed, and its memory another block's */
+#define HP_NAMED    0x0800  /* only with WINE_HEAT_PROF_HITCH: pc has an x86 address, is FEX's own work,
+                             * or lies in a PE module or a unix image */
 
 /* regs[] */
 #define HP_REG_FP   29
@@ -139,12 +144,20 @@ struct heat_prof_rec
  *  hooks
  */
 struct thread_data;
-extern BOOL heat_prof_init( const char *dir );
+extern char heat_game_name[64];  /* WINE_HEAT_PROF_GAME, empty for none (heat.c) */
+extern BOOL heat_prof_init( const char *dir, BOOL hitch );
 extern int heat_prof_fex_stats( char *buf, int size );
 extern const unsigned char *heat_prof_fex_map( size_t *size );
 extern void heat_prof_thread_lock(void);
 extern void heat_prof_thread_add( struct thread_data *data, pthread_t thread );
 extern void heat_prof_thread_gone( struct thread_data *data );
+
+/* ntdll.so exports this for the graphics bridges, which find it once with
+ * dlsym( RTLD_DEFAULT, "heat_prof_frame" ). The thread that presents calls it after each frame, with
+ * when the frame began and ended in nanoseconds of CLOCK_UPTIME_RAW. The next frame counts as begun at
+ * <end_ns>. <flags> only goes into the H line's P lines, and bit 0 is a DX9 frame. Without
+ * WINE_HEAT_PROF_HITCH=1 it returns at once. It takes no lock and writes no file. */
+extern void heat_prof_frame( uint64_t begin_ns, uint64_t end_ns, uint32_t flags );
 
 /* spawn_thread, before pthread_create: takes the list's lock */
 static inline void heat_prof_spawning(void)
