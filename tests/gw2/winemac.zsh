@@ -138,10 +138,10 @@ layered() {
 # wineserver hands a click on to the window below even without the driver. The overlay's process must
 # not have a Dock tile (activation policy 1) or be active until its window is an ordinary one, which
 # gives it the tile (policy 0). The first step has nothing over the lower window. Where its click or
-# its color doesn't come through, the runner doesn't allow it, and I warn and leave that column out.
+# its color can't be had at all, the runner doesn't allow it, and I warn and leave that column out.
 overlay() {
   local log=$work/overlay.log name line_want hit_want line seen clicks clicks_want
-  integer bad=0 n clicked=0 colored=0
+  integer bad=0 clicked=0 colored=0
   clang -O2 -Wall -Werror -Wno-error=deprecated-declarations -o "$work/app_overlay" "$native/app_overlay.m" -framework AppKit
   GW2_TEST_OVERLAY=$work/app_overlay GW2_TEST_WINEDEBUG=-all,trace+macdrv \
     "$run" "$wine" "$work/overlay" "$exes/layered.exe" || bad=1
@@ -151,10 +151,11 @@ overlay() {
 
   # part <step>: the step's lines
   part() { sed -n "/overlay: step $1\$/,/overlay: clicks /p" "$log" }
-  if part lower | grep -F 'clicks own=0 lower=1' >/dev/null; then clicked=1; else
+  clicks=$(part lower | sed -n 's/.*overlay: clicks //p')
+  if [[ $clicks != 'own=0 lower=0' ]]; then clicked=1; else
     print "::warning::the overlay: a synthesized click doesn't reach a Wine window here, so clicks are a check on my Mac" | summary
   fi
-  if part lower | grep -F 'pixel=lower' >/dev/null; then colored=1; else
+  if ! part lower | grep -F 'pixel=unknown' >/dev/null; then colored=1; else
     print "::warning::the overlay: the screen's colors can't be read here, so they are a check on my Mac" | summary
   fi
   for name line_want hit_want in \

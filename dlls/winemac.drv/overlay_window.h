@@ -182,9 +182,9 @@ static WineMetalView* overlay_update_metal_views(NSView* view)
 /***********************************************************************
  *              macdrv_set_cocoa_window_overlay
  *
- * Only the thread of the window calls this, and only this changes the two
- * properties, so it can read them here, and any other window costs no call
- * to the main thread.
+ * Only this changes the two properties, and its callers hold the window
+ * data lock, so it can read them here.  Any other window costs no call to
+ * the main thread.
  */
 void macdrv_set_cocoa_window_overlay(WineWindow *window, bool click_through, bool overlay)
 {

@@ -84,16 +84,20 @@ int main( int argc, char **argv )
         NSRunningApplication *parent;
         CGPoint point;
         const char *hit_window, *color;
+        int policy, front;
 
         if (argc != 4) return 2;
         setvbuf( stdout, NULL, _IONBF, 0 );
         [NSApplication sharedApplication];
         point = CGPointMake( atoi( argv[1] ), atoi( argv[2] ) );
+        /* before the click, which may change them */
         parent = [NSRunningApplication runningApplicationWithProcessIdentifier:getppid()];
+        policy = parent ? (int)parent.activationPolicy : -1;
+        front = parent.active;
         hit_window = hit( point, atoi( argv[3] ) );
         color = pixel( point );
         printf( "gw2 test layered: overlay: hit=%s policy=%d front=%d pixel=%s click=%s\n", hit_window,
-                parent ? (int)parent.activationPolicy : -1, parent.active, color, click( point ) );
+                policy, front, color, click( point ) );
         return 0;
     }
 }
