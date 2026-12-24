@@ -1,5 +1,6 @@
 /* gw2 (jdrly/gw2-on-mac#422): fullscreen.exe's helper. tests/gw2/fullscreen.c runs it through
- * ntdll's __wine_unix_spawnvp, so its parent is the Wine process with the window.
+ * ntdll's __wine_unix_spawnvp, so its parent is the Wine process with the window. tests/gw2/layered.c
+ * runs it too, for its lower window's process (jdrly/gw2-on-mac#610).
  *
  * The Mac driver takes a window into its own Space only while its application is the active one,
  * and on GitHub's runner nothing makes a Wine process active: Finder stays frontmost. So this

@@ -136,3 +136,12 @@
     - (BOOL) getImeCompositionRect:(CGRect*)rect;
 
 @end
+
+
+/* GW2 on Mac (jdrly/gw2-on-mac#610): for adjustWindowLevels:, in overlay_window.h */
+@interface WineWindow (WineOverlay)
+
+    - (BOOL) overlayDropped;
+    - (void) overlayDropToLevel:(NSInteger)level above:(WineWindow*)prev;
+
+@end

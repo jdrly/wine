@@ -614,7 +614,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
             window = (WineWindow*)[NSApp windowWithWindowNumber:[windowNumber integerValue]];
             if ([window isKindOfClass:[WineWindow class]])
             {
-                if (window.floating)
+                if (window.floating && ![window overlayDropped]) /* GW2 on Mac (jdrly/gw2-on-mac#610) */
                     [wineWindows insertObject:window atIndex:nextFloatingIndex++];
                 else
                     [wineWindows addObject:window];
@@ -632,7 +632,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
             NSInteger newLevel = [window minimumLevelForActive:active];
 
             /* The Dock is hidden while a window covers the screen. */
-            if (window.floating && !window.fullscreen)
+            if (window.floating && !window.fullscreen && ![window overlayDropped]) /* GW2 on Mac (jdrly/gw2-on-mac#610) */
             {
                 if (minFloatingLevel <= maxNonfloatingLevel)
                     minFloatingLevel = maxNonfloatingLevel + 1;
@@ -648,7 +648,9 @@ static NSString* WineLocalizedString(unsigned int stringID)
             if (!window.floating && maxNonfloatingLevel < newLevel)
                 maxNonfloatingLevel = newLevel;
 
-            if (newLevel != origLevel)
+            if ([window overlayDropped]) /* GW2 on Mac (jdrly/gw2-on-mac#610) */
+                [window overlayDropToLevel:newLevel above:prev];
+            else if (newLevel != origLevel)
             {
                 [window setLevel:newLevel];
 
