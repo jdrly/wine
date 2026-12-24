@@ -1217,7 +1217,7 @@ static void heat_site( enum heat_site_kind kind )
     for (i = 0; i < HEAT_SITE_WORDS && sp < top; i++, sp++)
     {
         if (heat_is_call( *sp )) site = *sp - heat_code_base;
-        else if (!heat_ndlls || !(site = heat_dll_site( *sp ))) continue;
+        else if (!__atomic_load_n( &heat_ndlls, __ATOMIC_RELAXED ) || !(site = heat_dll_site( *sp ))) continue;
         if (!addr) addr = site;
         else { caller = site; break; }
     }

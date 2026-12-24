@@ -100,7 +100,7 @@ static inline enum heat_hitch_kind heat_hitch_due( struct heat_hitch *h, unsigne
 
         if (!h->count) h->lo = f.begin > HEAT_HITCH_PRE ? f.begin - HEAT_HITCH_PRE : 0;
         else if (f.end + HEAT_HITCH_POST > h->lo + HEAT_HITCH_SPAN) break;
-        h->hi = f.end + HEAT_HITCH_POST;
+        if (!h->count || f.end + HEAT_HITCH_POST > h->hi) h->hi = f.end + HEAT_HITCH_POST;
         h->frames[h->count++] = f;
         __atomic_store_n( &h->read, h->read + 1, __ATOMIC_RELEASE );
     }

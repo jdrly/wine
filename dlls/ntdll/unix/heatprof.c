@@ -362,15 +362,16 @@ static int heat_prof_find( struct thread_data *data )
 
 void heat_prof_thread_gone( struct thread_data *data )
 {
+    /* read before the presenter: heat_prof_frame() takes no lock, and another thread that took over
+     * keeps its own open frame */
+    unsigned long long open = __atomic_load_n( &heat_prof_hitches.open, __ATOMIC_ACQUIRE );
+    struct thread_data *presenter = data;
     unsigned int k;
     int i;
 
     pthread_mutex_lock( &heat_prof_lock );
-    if (heat_prof_presenter == data)
-    {
-        __atomic_store_n( &heat_prof_presenter, NULL, __ATOMIC_RELEASE );
-        __atomic_store_n( &heat_prof_hitches.open, 0, __ATOMIC_RELEASE );
-    }
+    if (__atomic_compare_exchange_n( &heat_prof_presenter, &presenter, NULL, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
+        __atomic_compare_exchange_n( &heat_prof_hitches.open, &open, 0, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED );
     if ((i = heat_prof_find( data )) != -1)
     {
         for (k = 0; k < HEAT_PROF_TARGETS; k++)
@@ -437,6 +438,7 @@ static void heat_prof_retarget(void)
         seen[HEAT_PROF_THREADS];
     unsigned long long best_d[HEAT_PROF_TARGETS] = { 0 };
     int best[HEAT_PROF_TARGETS] = { -1, -1, -1 };
+    struct thread_data *presenter;
     unsigned int n = 0, i, j, k;
 
     pthread_mutex_lock( &heat_prof_lock );
@@ -476,6 +478,7 @@ static void heat_prof_retarget(void)
     }
 
     pthread_mutex_lock( &heat_prof_lock );
+    presenter = __atomic_load_n( &heat_prof_presenter, __ATOMIC_ACQUIRE );
     for (i = 0; i < n; i++)
     {
         struct heat_prof_thread *e;
@@ -488,8 +491,8 @@ static void heat_prof_retarget(void)
         if (e->data != seen[i].data || e->thread != seen[i].thread) continue;
         d = seen[i].d = seen[i].cpu - e->cpu;
         e->cpu = seen[i].cpu;
-        if (heat_prof_presenter && (seen[i].kind == KIND_RENDER ||
-                                    (seen[i].data == heat_prof_presenter && seen[i].kind != KIND_GAME)))
+        if (presenter && (seen[i].kind == KIND_RENDER ||
+                          (seen[i].data == presenter && seen[i].kind != KIND_GAME)))
             continue;
         if (seen[i].kind == KIND_GAME || seen[i].kind == KIND_UNNAMED)
         {
@@ -1266,6 +1269,7 @@ BOOL heat_prof_init( const char *dir, BOOL hitch )
     sigfillset( &all );
     pthread_sigmask( SIG_SETMASK, &all, &old );
     if (!(ret = pthread_create( &thread, NULL, heat_prof_main, NULL ))) pthread_detach( thread );
+    else __atomic_store_n( &heat_prof_hitch, FALSE, __ATOMIC_RELEASE );
     pthread_sigmask( SIG_SETMASK, &old, NULL );
     return !ret;
 }

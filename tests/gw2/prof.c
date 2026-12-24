@@ -361,7 +361,6 @@ static void check_refused(void)
 /* GW2_TEST_PROF_FRAMES */
 #define PLANTED 3
 #define MAX_KEPT 20000
-#define HP_NAMED 0x0800
 
 static BOOL (WINAPI *pWaitOnAddress)( volatile void *, void *, SIZE_T, DWORD );
 static LONG (WINAPI *pNtQueryVirtualMemory)( HANDLE, const void *, int, void *, SIZE_T, SIZE_T * );
