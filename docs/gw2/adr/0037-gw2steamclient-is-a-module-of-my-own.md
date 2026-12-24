@@ -16,10 +16,11 @@ the few declarations it needs.
 ## How it works
 
 - **One thread owns Steam.** Every native call, from `dlopen` to the last release, runs on one
-  pthread of the unix side, with all signals blocked. The guest's threads hand it a request and wait
-  with a limit: 30 s to load, 30 s for a ticket, 5 s for anything else. A request nobody waits for
-  any more stays the owner's, which undoes what it made. When the owner itself hangs in Steam, later
-  calls fail at once.
+  pthread of the unix side. Signals are blocked on it only around `dlopen` and `dlsym`, while dyld
+  may hold its lock (ADR 0020), and no lock of Wine's is held in a call. The guest's threads hand it
+  a request and wait with a limit: 30 s to load, 30 s for a ticket, 5 s for anything else. A request
+  nobody waits for any more stays the owner's, which undoes what it made. When the owner itself hangs
+  in Steam, later calls fail at once.
 - **All or nothing.** The five native functions are published together, and only after all five are
   there and Steam gave out exactly `SteamClient023`.
 - **A small surface.** `SteamClient023`, `SteamUser023`, `SteamUtils010` and

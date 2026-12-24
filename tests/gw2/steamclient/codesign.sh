@@ -28,6 +28,10 @@ if [ -z "$strict" ] || [ "$requirement" != "$want" ]; then
   exit 3
 fi
 if [ "$name" = Steam.app ]; then
+  # a line or more for each part of the app, also when all is well
+  for part in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    printf -- '--prepared:%s/Contents/Frameworks/%s\n--validated:%s/Contents/Frameworks/%s\n' "$file" "$part" "$file" "$part" >&2
+  done
   [ -n "$all" ] && [ "$tree" != app_bad ]
   exit
 fi

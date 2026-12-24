@@ -321,7 +321,8 @@ static bool dependencies_allowed( const char *file, struct buffer image )
  * codesign
  */
 
-/* Runs codesign and returns its exit status, or -1. <out> gets both of its streams. */
+/* Runs codesign and returns its exit status, or -1. <out> gets both of its streams. A report that
+ * doesn't fit turns a failure into -1, and a success stays one: nobody reads its report. */
 static int run_codesign( const char * const *argv, char *out, size_t size )
 {
     static char path[] = "PATH=/usr/bin:/bin", lang[] = "LC_ALL=C";
@@ -381,7 +382,8 @@ static int run_codesign( const char * const *argv, char *out, size_t size )
     close( fds[0] );
     if (!eof) kill( pid, SIGKILL );
     while ((ret = waitpid( pid, &status, 0 )) < 0 && errno == EINTR) {}
-    if (!eof || cut || ret != pid || !WIFEXITED(status) || strlen( out ) != len) return -1;
+    if (!eof || ret != pid || !WIFEXITED(status)) return -1;
+    if (WEXITSTATUS(status) && (cut || strlen( out ) != len)) return -1;
     return WEXITSTATUS(status);
 }
 
@@ -603,16 +605,16 @@ static bool process_is_valves( pid_t pid )
     SecCodeRef code = NULL;
     bool ret = false;
 
-    attributes = CFDictionaryCreate( NULL, &key, &value, 1, &kCFTypeDictionaryKeyCallBacks,
-                                     &kCFTypeDictionaryValueCallBacks );
-    if (!SecCodeCopyGuestWithAttributes( NULL, attributes, kSecCSDefaultFlags, &code ) &&
+    attributes = number ? CFDictionaryCreate( NULL, &key, &value, 1, &kCFTypeDictionaryKeyCallBacks,
+                                              &kCFTypeDictionaryValueCallBacks ) : NULL;
+    if (attributes && !SecCodeCopyGuestWithAttributes( NULL, attributes, kSecCSDefaultFlags, &code ) &&
         !SecRequirementCreateWithString( CFSTR(VALVE_REQUIREMENT("com.valvesoftware.steam")),
                                          kSecCSDefaultFlags, &requirement ))
         ret = !SecCodeCheckValidity( code, kSecCSDefaultFlags, requirement );
     if (requirement) CFRelease( requirement );
     if (code) CFRelease( code );
-    CFRelease( attributes );
-    CFRelease( number );
+    if (attributes) CFRelease( attributes );
+    if (number) CFRelease( number );
     return ret;
 }
 

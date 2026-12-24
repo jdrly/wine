@@ -424,6 +424,8 @@ static enum steam_reason load_library( const struct steam_trust *trust )
     sigset_t old;
     Dl_info info;
 
+    if (!steam_trust_unchanged( trust )) return REASON_changed_during_check;
+
     /* Steam takes the app from the environment when it didn't start the program itself */
     setenv( "SteamAppId", "1284210", 1 );
     setenv( "SteamGameId", "1284210", 1 );
