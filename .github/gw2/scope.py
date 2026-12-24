@@ -10,8 +10,8 @@
 #   scope.py files <path>...     a pull request's plan for these paths, to try the table by hand
 #   scope.py --self-test         the offline checks, which Lint runs
 #
-# scope: docs (nothing is built), winemac, mmdevapi, d3dx9 or ntdll (a pull request that reaches one
-# of my files), or full. A pull request is full when it reaches two of them, when it touches a file no row
+# scope: docs (nothing is built), winemac, mmdevapi, d3dx9, steamclient or ntdll (a pull request that
+# reaches one of my files), or full. A pull request is full when it reaches two of them, when it touches a file no row
 # names, and when I can't get its list of files. A push and the nightly run are always full.
 import fnmatch
 import json
@@ -21,6 +21,8 @@ import subprocess
 import sys
 
 DOCS, WINEMAC, MMDEVAPI, D3DX9, NTDLL, FULL = "docs", "winemac", "mmdevapi", "d3dx9", "ntdll", "full"
+# gw2steamclient (docs/gw2/adr/0037) isn't one of LIBS: the engine has none of it to compare with
+STEAMCLIENT = "steamclient"
 LIBS = [NTDLL, WINEMAC, MMDEVAPI, D3DX9]
 
 # The first row that matches a path decides, and * matches a / as well. A path without a row is
@@ -35,6 +37,7 @@ TABLE = [(pattern, kind) for kind, patterns in (
                "tests/gw2/native/nativefs*", "tests/gw2/native/ratio.c")),
     (MMDEVAPI, ("dlls/mmdevapi/*", "tests/gw2/mmdevapi*", "tests/gw2/sessions.c")),
     (D3DX9, ("dlls/d3dx9_36/*", "dlls/d3dx9_43/*", "tests/gw2/d3dx9*")),
+    (STEAMCLIENT, ("dlls/gw2steamclient/*", "tests/gw2/steamclient*", "tests/gw2/gw2steam.c")),
     (NTDLL, ("dlls/ntdll/*", "tests/gw2/ntdll*", "tests/gw2/matrix.zsh", "tests/gw2/addon/*",
              "tests/gw2/arm64/*") +
      tuple(f"tests/gw2/{name}.c" for name in (
@@ -126,9 +129,11 @@ def plan(event, names, new_engine=False):
 
     lanes = FULL_LANES if scope == FULL else ["ntdll-core"] + ["ntdll-heat"] * heat if scope == NTDLL else []
     out = {"scope": scope, "libs": " ".join(LIBS if scope == FULL else [scope] if scope in LIBS else []),
+           "steamclient": int(scope in (STEAMCLIENT, FULL)),
            "engine_bugs": int(bugs), "selftest": int(gate), "lanes": json.dumps(lanes)}
     why["lanes"] = {DOCS: "nothing to test", WINEMAC: "the build job tests it", MMDEVAPI: "the build job tests it",
-                    D3DX9: "the build job tests it", NTDLL: f"the heat lane: {why.get('heat')}", FULL: "all of them, at full length"}[scope]
+                    D3DX9: "the build job tests it", STEAMCLIENT: "the build job tests it",
+                    NTDLL: f"the heat lane: {why.get('heat')}", FULL: "all of them, at full length"}[scope]
     return out, why
 
 
@@ -194,6 +199,8 @@ def self_test():
     mmdevapi = ["dlls/mmdevapi/sessionnotify.h", "tests/gw2/mmdevapi.zsh", "tests/gw2/sessions.c"]
     d3dx9 = ["dlls/d3dx9_36/effect.c", "dlls/d3dx9_36/swtor_d3dx9.h", "dlls/d3dx9_43/Makefile.in",
              "tests/gw2/d3dx9.zsh", "tests/gw2/d3dx9_effect.c"]
+    steam = ["dlls/gw2steamclient/session.c", "dlls/gw2steamclient/Makefile.in", "tests/gw2/steamclient.zsh",
+             "tests/gw2/steamclient/fixture.c", "tests/gw2/gw2steam.c"]
     core = ["tests/gw2/mutexall.c", "tests/gw2/rundll.c", "tests/gw2/addon/d3d11.c", "tests/gw2/avx.c"]
     heat = ["dlls/ntdll/unix/heat.c", "dlls/ntdll/unix/msync.c", "dlls/ntdll/loader.c", "tests/gw2/ntdll.zsh",
             "tests/gw2/matrix.zsh", "tests/gw2/wakes.c", "tests/gw2/spin.c", "tests/gw2/evpool.c",
@@ -210,18 +217,20 @@ def self_test():
     def pr(names, scope, lanes, **more):
         out, why = plan("pull_request", names, more.pop("new_engine", False))
         check((scope, lanes), (out["scope"], json.loads(out["lanes"])), names)
-        check({DOCS: "", FULL: "ntdll winemac mmdevapi d3dx9"}.get(scope, scope), out["libs"], names)
+        check(int(scope in (STEAMCLIENT, FULL)), out["steamclient"], names)
+        check({DOCS: "", STEAMCLIENT: "", FULL: "ntdll winemac mmdevapi d3dx9"}.get(scope, scope), out["libs"], names)
         for name, want in more.items():
             check(want, out[name], f"{name} of {names}")
 
-    for files, scope, lanes in ((winemac, WINEMAC, []), (mmdevapi, MMDEVAPI, []), (d3dx9, D3DX9, []), (core, NTDLL, two[:1]),
+    for files, scope, lanes in ((winemac, WINEMAC, []), (mmdevapi, MMDEVAPI, []), (d3dx9, D3DX9, []),
+                                (steam, STEAMCLIENT, []), (core, NTDLL, two[:1]),
                                 (heat, NTDLL, two), (docs, DOCS, []), (shared, FULL, all_lanes),
                                 (unknown, FULL, all_lanes)):
         for name in files:
             pr([name], scope, lanes)
             pr([name] + docs, scope, lanes)
         pr(files, scope, lanes)
-    for a, b in ((winemac, mmdevapi), (winemac, core), (mmdevapi, heat), (d3dx9, mmdevapi), (core, unknown), (docs, shared)):
+    for a, b in ((winemac, mmdevapi), (winemac, core), (mmdevapi, heat), (d3dx9, mmdevapi), (steam, winemac), (core, unknown), (docs, shared)):
         pr([a[0], b[0]], FULL, all_lanes)
     pr(core + heat, NTDLL, two)
     pr(None, FULL, all_lanes, engine_bugs=1, selftest=1)
@@ -236,7 +245,7 @@ def self_test():
         pr(winemac + [name], FULL, all_lanes, selftest=1)
     for name in shared:
         check(True, harness(name), f"harness {name}")
-    for name in docs + winemac + mmdevapi + d3dx9 + core + heat + unknown:
+    for name in docs + winemac + mmdevapi + d3dx9 + steam + core + heat + unknown:
         check(False, harness(name), f"harness {name}")
 
     for event, names in (("push", winemac), ("push", docs), ("push", None), ("schedule", None)):

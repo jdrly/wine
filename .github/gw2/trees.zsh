@@ -4,7 +4,9 @@
 #   trees.zsh unpack <tarball> <work> [<tree>=<my file>...]
 #       check Mach9's tarball against $MACH9_SHA256 and unpack it into <work>/engine, once. Then each
 #       <tree> is a copy of it with <my file>, an ntdll.so, winemac.so, mmdevapi.dll or
-#       d3dx9_43.dll, in the place of the engine's. The copies are APFS clones, so they are free.
+#       d3dx9_43.dll, in the place of the engine's, or gw2steamclient.dll or .so, which the engine
+#       doesn't have (docs/gw2/adr/0037). A <tree> named twice gets both files. The copies are APFS
+#       clones, so they are free.
 #   trees.zsh boot <work> <exe> <tree>...
 #       boot one prefix for each tree, side by side, into <work>/templates/<tree>, and run <exe> in
 #       it. tests/gw2/run.zsh starts every later prefix as a clone of its tree's
@@ -29,12 +31,12 @@ unpack() {
     tree=${spec%%=*} file=${spec#*=}
     dest=wine/lib/wine/aarch64-unix
     [[ $file == *.dll ]] && dest=wine/lib/wine/aarch64-windows
-    [[ -f $work/engine/$dest/${file:t} ]] || { print -u2 "trees.zsh: the engine has no $dest/${file:t}"; exit 1 }
-    cp -Rc "$work/engine" "$work/$tree"
+    [[ ${file:t} == gw2steamclient.* || -f $work/engine/$dest/${file:t} ]] || { print -u2 "trees.zsh: the engine has no $dest/${file:t}"; exit 1 }
+    [[ -d $work/$tree ]] || cp -Rc "$work/engine" "$work/$tree"
     # a PE file is 644 in the engine, a unix one 755
     install -m "$([[ $file == *.dll ]] && print 644 || print 755)" "$file" "$work/$tree/$dest/${file:t}"
     xattr -drs com.apple.quarantine "$work/$tree"
-    shasum -a 256 "$work"/{engine,$tree}/$dest/${file:t}
+    shasum -a 256 "$work"/{engine,$tree}/$dest/${file:t}(N)
   done
 }
 

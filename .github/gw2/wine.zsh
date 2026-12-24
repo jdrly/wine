@@ -2,14 +2,16 @@
 # gw2 (jdrly/gw2-on-mac#40, #57, #61, #387, #501): build dlls/ntdll/ntdll.so, dlls/winemac.drv/winemac.so,
 # dlls/win32u/win32u.so and the ARM64X dlls/mmdevapi/aarch64-windows/mmdevapi.dll and
 # dlls/d3dx9_43/aarch64-windows/d3dx9_43.dll (docs/gw2/adr/0036) the way Mach9 0.8.1's CI built the
-# engine's (athei/mach9 at v0.8.1: bin/build-wine.sh, bin/lib/profile.sh, .github/workflows/release.yml).
+# engine's (athei/mach9 at v0.8.1: bin/build-wine.sh, bin/lib/profile.sh, .github/workflows/release.yml),
+# and, when it is named, my own gw2steamclient.dll and .so (docs/gw2/adr/0037), which the engine lacks.
 #
 #   wine.zsh prepare <commit>    check $SRC out at <commit> and give it its Wine release tag
 #   wine.zsh checkout <commit>   move $SRC to another commit
 #   wine.zsh configure           configure a tree in $BUILD for $SRC
 #   wine.zsh build [<file>...]   build ntdll, winemac (with the win32u.so it links against), mmdevapi
 #                                and d3dx9 in $BUILD, or only those named (jdrly/gw2-on-mac#569), and
-#                                check ntdll.so's version string. Uses ccache via PATH wrapper
+#                                check ntdll.so's version string. steamclient only when named, since
+#                                the engine's commit has no such module. Uses ccache via PATH wrapper
 #                                symlinks when ccache is on PATH unless WINE_NO_CCACHE=1.
 #                                CCACHE_BASEDIR rewrites source paths relative to $BUILD
 #                                (../../src/..., matching Mach9's ccache build), so a
@@ -138,6 +140,7 @@ build() {
       winemac) targets+=(dlls/winemac.drv/winemac.so dlls/win32u/win32u.so) ;;
       mmdevapi) targets+=(dlls/mmdevapi/aarch64-windows/mmdevapi.dll) ;;
       d3dx9) targets+=(dlls/d3dx9_43/aarch64-windows/d3dx9_43.dll) ;;
+      steamclient) targets+=(dlls/gw2steamclient/aarch64-windows/gw2steamclient.dll dlls/gw2steamclient/gw2steamclient.so) ;;
       *) print -u2 "wine.zsh: I don't build $lib"; exit 2 ;;
     esac
   done
@@ -169,5 +172,5 @@ build() {
 
 case ${1:-}:$# in
   prepare:2 | checkout:2 | configure:1 | build:<1->) "$@" ;;
-  *) print -u2 "usage: wine.zsh prepare <commit> | checkout <commit> | configure | build [ntdll] [winemac] [mmdevapi] [d3dx9]"; exit 2 ;;
+  *) print -u2 "usage: wine.zsh prepare <commit> | checkout <commit> | configure | build [ntdll] [winemac] [mmdevapi] [d3dx9] [steamclient]"; exit 2 ;;
 esac

@@ -4,7 +4,8 @@ My four files replace the engine's, so they have to be built from the commit the
 built from, with the engine's configuration. Two of them, `mmdevapi.dll`
 (`docs/gw2/adr/0025`) and `d3dx9_43.dll` (`docs/gw2/adr/0036`), are PE files: `.github/gw2/pe.zsh`
 holds them to the engine's, not `compare.py`, and the engine's `llvm-mingw` (`LLVM_MINGW_VERSION`)
-builds them. This is the list of what moves when the engine does,
+builds them. `gw2steamclient` (`docs/gw2/adr/0037`) replaces nothing, so nothing holds it to the
+engine: it has to build and pass its tests. This is the list of what moves when the engine does,
 in the order I'd do it. Line numbers drift, so it names what to search for instead.
 
 ## 1. The new engine's Wine commit
@@ -70,7 +71,7 @@ first table of `UPSTREAM.md` as the list of hooks to carry over. Then each of th
 - The same GUID as hex in `tests/gw2/matrix.zsh`, on the line that names `HEAT_FEX_PIN_GUID`, for
   the sampler's test.
 - The tests that have to fail under the engine's own file, on a bug my file fixes: `engine_bugs` in
-  `tests/gw2/matrix.zsh`, and the tests in `winemac.zsh`, `ntdll.zsh`, `mmdevapi.zsh` and `d3dx9.zsh` beside it
+  `tests/gw2/matrix.zsh`, and the tests in `winemac.zsh`, `ntdll.zsh`, `mmdevapi.zsh`, `d3dx9.zsh` and `steamclient.zsh` beside it
   that run a program under the tree `engine` and expect it to fail. For every fix the
   new base has, that run passes now, so it goes. At 0.4.0 that was modeset.exe (#159) and attach.exe (#174). A step left
   testing only code the new base has goes too: both steps, with their programs, went in #323.
