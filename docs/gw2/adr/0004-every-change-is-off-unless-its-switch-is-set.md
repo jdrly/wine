@@ -2,6 +2,9 @@
 
 Decided 2026-11-11. Status: accepted.
 
+Changed on 2026-12-24 by ADR 0035: `RawMouseWhenCursorHidden` is a fourth switch that is a registry
+value.
+
 Changed on 2026-12-24 by ADR 0034: `PhysicalKeyboard` is a third switch that is a registry value.
 
 Changed on 2026-12-23 by ADR 0030: Lint also knows `WINE_MAC_*`, for `WINE_MAC_APP_ICON`.

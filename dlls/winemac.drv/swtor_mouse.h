@@ -1,0 +1,64 @@
+/*
+ * Mac driver: mouse-look for a game that hides the cursor and re-centres it
+ *
+ * Ported from SWTOR on Mac's winemac-swgl-relative-mouse.patch and winemac-swtor-mouse.patch
+ * (docs/gw2/adr/0035). SWTOR turns its camera by WM_MOUSEMOVE: it hides the cursor, and after each
+ * move it puts it back with SetCursorPos. The driver warps the Mac's cursor for each of those calls
+ * and drops the moves that were on their way. With the RawMouseWhenCursorHidden option on, the driver
+ * holds the Mac's cursor still while the program hides it and sends the mouse's own movement.
+ *
+ * This header has the arithmetic, without a Wine or Cocoa type, so tests/gw2/native/mouse_scale.c
+ * builds it into a native test, and what mouse.c, cocoa_app.m and macdrv_main.c share. The Cocoa side
+ * is in swtor_mouse_methods.h.
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+ */
+
+#ifndef __WINE_MACDRV_SWTOR_MOUSE_H
+#define __WINE_MACDRV_SWTOR_MOUSE_H
+
+#include "gcmouse_scale.h"
+
+/* (Declared here and not in macdrv_cocoa.h for the reason in nativefs.h.) RawMouseWhenCursorHidden, off
+   unless set, read once by setup_options (macdrv_main.c) */
+extern bool raw_mouse_when_cursor_hidden;
+
+/* Whether the server's cursor position counts and not the Mac's: in relative mode, and until the main
+   thread has taken the last SetCursorPos that didn't wait for it. Any thread may ask. */
+extern bool macdrv_swtor_mouse_keeps_position(void);
+
+/* Adds one mouse event's deltas (points, y down) to the sums, in Windows pixels and times
+   WINE_MACDRV_MOUSE_SCALE, and takes the whole pixels to send. The fractions stay for the next one.
+   <pixels> is the Windows pixels in a point. */
+static inline void swtor_mouse_take_move(double *sum_x, double *sum_y, double delta_x, double delta_y,
+                                         double pixels, double scale, int *x, int *y)
+{
+    /* gcmouse_add_movement takes GameController's y axis, which points up */
+    gcmouse_add_movement(sum_x, sum_y, delta_x * pixels, -delta_y * pixels, scale);
+    *x = gcmouse_take_counts(sum_x);
+    *y = gcmouse_take_counts(sum_y);
+}
+
+/* Where the Windows cursor is on one axis, in points, after <moved> pixels were sent. It stays in
+   [<first>, <end>), as the server keeps it. */
+static inline double swtor_mouse_follow(double pos, int moved, double pixels, double first, double end)
+{
+    pos += moved / pixels;
+    if (pos > end - 1) pos = end - 1;
+    if (pos < first) pos = first;
+    return pos;
+}
+
+#endif /* __WINE_MACDRV_SWTOR_MOUSE_H */

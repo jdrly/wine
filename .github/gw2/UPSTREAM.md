@@ -5,7 +5,7 @@ newer engine, so a rebase starts here, and so does `MOVING.md`. A change that ad
 line of mine in an upstream file changes its row in this file.
 
 My own files (`dlls/ntdll/unix/heat*`, `dlls/winemac.drv/gcmouse_scale.h`, `surface_frame.h`,
-`nativefs*.h`, `app_icon*.h`, `app_identity.h`, `overlay_window.h`, `physical_keyboard.h`, `dlls/mmdevapi/sessionnotify.h`) aren't listed. Issue numbers are in jdrly/gw2-on-mac. To list the hunks:
+`nativefs*.h`, `app_icon*.h`, `app_identity.h`, `overlay_window.h`, `physical_keyboard.h`, `swtor_mouse*.h`, `dlls/mmdevapi/sessionnotify.h`) aren't listed. Issue numbers are in jdrly/gw2-on-mac. To list the hunks:
 
 ```zsh
 git diff ba2c1c0c41e HEAD -U0 -- dlls server include | grep -E '^(diff --git|@@)'
@@ -83,6 +83,12 @@ without its `WINE_HEAT_`, `WINE_MACDRV_` or `WINE_MAC_` prefix.
 | `dlls/winemac.drv/macdrv_main.c` | globals, `setup_options` | Reads the registry option `PhysicalKeyboard`, and `WINE_MACDRV_TEST_KEYBOARD_LAYOUT` for the tests (ADR 0034) | `PhysicalKeyboard`, a registry value, and `TEST_KEYBOARD_LAYOUT` | none |
 | `dlls/winemac.drv/keyboard.c` | `physical_keyboard.h` after `dead_key_names`, `macdrv_compute_keyboard_layout`, `macdrv_GetKeyNameText`, `macdrv_MapVirtualKeyEx` | A key gets the virtual-key code, the name and the `MAPVK_VK_TO_CHAR` label of its position on a US keyboard | `PhysicalKeyboard`, a registry value | none |
 | `dlls/winemac.drv/cocoa_app.m` | `physical_keyboard.h` after the debug channel, `macdrv_get_input_source_info` | Takes the tests' keyboard layout in place of the current one | `TEST_KEYBOARD_LAYOUT` | none |
+| `dlls/winemac.drv/macdrv_main.c` | includes, globals, `setup_options` | Reads the registry option `RawMouseWhenCursorHidden` (ADR 0035) | `RawMouseWhenCursorHidden`, a registry value | none |
+| `dlls/winemac.drv/cocoa_app.m` | `swtor_mouse.h` after the debug channel, `swtor_mouse_methods.h` inside `@implementation WineApplicationController`, before `setCursorPosition:` | Relative mode's state and methods | `RawMouseWhenCursorHidden`, a registry value | none |
+| `dlls/winemac.drv/cocoa_app.m` | `hideCursor`, `unhideCursor`, `handleMouseMove:`, `startClippingCursor:`, `windowWillOrderOut:`, `setupObservations` | Begin and end relative mode, and in it take the mouse moves | `RawMouseWhenCursorHidden`, a registry value | none |
+| `dlls/winemac.drv/cocoa_app.m` | `setCursorPosition:` | Stores the position in relative mode, and otherwise notes how far the warp moved the cursor | `RawMouseWhenCursorHidden`, a registry value | none |
+| `dlls/winemac.drv/cocoa_app.m` | `macdrv_get_cursor_position`, `macdrv_set_cursor_position` | Ask Quartz on the calling thread, and don't wait for the main thread in relative mode | `RawMouseWhenCursorHidden`, a registry value | none |
+| `dlls/winemac.drv/mouse.c` | includes, `macdrv_send_mouse_input`, `macdrv_GetCursorPos` | In relative mode a click or scroll has no position of its own, and the wineserver's position stays | `RawMouseWhenCursorHidden`, a registry value | none |
 | `dlls/winemac.drv/surface.c` | `struct macdrv_window_surface`, `macdrv_surface_flush`, `macdrv_surface_destroy` | Keeps the IOSurface front buffer for an equal frame, and counts flushes on the `macsurface` channel | `SURFACE` | #57 |
 | `dlls/mmdevapi/audiosessionmanager.c` | includes, `struct session_mgr`, `ASM_Release`, `ASM_RegisterSessionNotification`, `ASM_UnregisterSessionNotification`, `AudioSessionManager_Create` | Keeps the manager's session notifications through `sessionnotify.h`, a fix without a switch (the second table) | none | #387 |
 

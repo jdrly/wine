@@ -15,7 +15,13 @@
  * has to have the layout from WINE_MACDRV_TEST_KEYBOARD_LAYOUT. on writes PhysicalKeyboard=y under
  * HKCU\Software\Wine\AppDefaults\window.exe\Mac Driver before anything loads the driver, which reads it
  * once. The tables below have each key's virtual-key code and name for both. What it types is the
- * layout's either way. */
+ * layout's either way.
+ *
+ * With GW2_TEST_MOUSE=on or off it checks SetCursorPos and GetCursorPos around a hidden cursor, with the
+ * driver's RawMouseWhenCursorHidden option on, written as above, or unset (docs/gw2/adr/0035). The
+ * positions are the same either way. Relative mode begins only in the active application, so it first
+ * runs GW2_TEST_ACTIVATE, tests/gw2/native/activate, as fullscreen.c does. Whether the mode began and
+ * ended is in the driver's trace, which winemac.zsh reads. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -148,7 +154,8 @@ static int check_keys( const struct key *keys, BOOL on )
     return bad;
 }
 
-static int set_physical_keyboard( void )
+/* turns on an option of the Mac driver for this program */
+static int set_option( const WCHAR *name )
 {
     HKEY key;
     LONG err = RegCreateKeyExW( HKEY_CURRENT_USER, L"Software\\Wine\\AppDefaults\\window.exe\\Mac Driver", 0,
@@ -156,23 +163,98 @@ static int set_physical_keyboard( void )
 
     if (!err)
     {
-        err = RegSetValueExW( key, L"PhysicalKeyboard", 0, REG_SZ, (const BYTE *)L"y", sizeof(L"y") );
+        err = RegSetValueExW( key, name, 0, REG_SZ, (const BYTE *)L"y", sizeof(L"y") );
         RegCloseKey( key );
     }
     if (!err) return 0;
     SetLastError( err );
-    return fail( "writing PhysicalKeyboard" );
+    return fail( "writing the driver's option" );
+}
+
+static void pump( DWORD ms )
+{
+    DWORD start = GetTickCount();
+    MSG msg;
+
+    while (GetTickCount() - start < ms)
+    {
+        while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE ))
+        {
+            TranslateMessage( &msg );
+            DispatchMessageW( &msg );
+        }
+        Sleep( 10 );
+    }
+}
+
+static DWORD WINAPI activate_thread( void *arg )
+{
+    LONG (WINAPI *spawnvp)( char * const argv[], int wait ) =
+        (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "__wine_unix_spawnvp" );
+    char *argv[] = { arg, NULL };
+
+    if (spawnvp) spawnvp( argv, 1 );
+    return 0;
+}
+
+/* The server answers GetCursorPos itself for 100 ms after a change, so I wait until it asks the driver. */
+static int check_cursor( const char *when, int x, int y )
+{
+    POINT pt = { 0 };
+
+    pump( 200 );
+    if (!GetCursorPos( &pt )) return fail( "GetCursorPos" );
+    if (pt.x == x && pt.y == y) return 0;
+    printf( "gw2 test window: the cursor %s is at (%ld,%ld), not (%d,%d)\n", when, pt.x, pt.y, x, y );
+    return 1;
+}
+
+static int check_mouse( HWND hwnd )
+{
+    char *activate = getenv( "GW2_TEST_ACTIVATE" );
+    POINT mid = { 100, 80 };
+    int i, bad = 0;
+    HANDLE thread;
+
+    /* on top, so that the pointer is over this window when the application becomes active, and at even
+       positions, which are whole points in Retina mode too */
+    SetCursor( LoadCursorW( NULL, (const WCHAR *)IDC_ARROW ) ); /* without a cursor it counts as hidden */
+    SetWindowPos( hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE );
+    ClientToScreen( hwnd, &mid );
+    mid.x &= ~1;
+    mid.y &= ~1;
+    if (!SetCursorPos( mid.x, mid.y )) return fail( "SetCursorPos" );
+    bad += check_cursor( "before it is hidden", mid.x, mid.y );
+    if (activate)
+    {
+        if (!(thread = CreateThread( NULL, 0, activate_thread, activate, 0, NULL ))) return fail( "CreateThread" );
+        while (WaitForSingleObject( thread, 0 ) == WAIT_TIMEOUT) pump( 20 );
+        CloseHandle( thread );
+        pump( 500 );
+    }
+
+    ShowCursor( FALSE );
+    pump( 200 );
+    /* as a game re-centres it, each frame somewhere else since the server skips a call without a move */
+    for (i = 0; i < 1000; i++)
+        if (!SetCursorPos( mid.x + (i & 1) * 10, mid.y )) return fail( "SetCursorPos with a hidden cursor" );
+    SetCursorPos( mid.x + 20, mid.y + 10 );
+    bad += check_cursor( "while it is hidden", mid.x + 20, mid.y + 10 );
+    ShowCursor( TRUE );
+    bad += check_cursor( "shown again", mid.x + 20, mid.y + 10 );
+    SetCursorPos( mid.x, mid.y );
+    bad += check_cursor( "after it was shown", mid.x, mid.y );
+    return bad;
 }
 
 int main( void )
 {
     const char *keyboard = getenv( "GW2_TEST_KEYBOARD" );
+    const char *mouse = getenv( "GW2_TEST_MOUSE" );
     const struct key *keys = NULL;
     BOOL on = FALSE;
     WNDCLASSW cls = { .lpfnWndProc = DefWindowProcW, .lpszClassName = L"gw2 test window" };
-    DWORD start;
     HWND hwnd;
-    MSG msg;
 
     if (keyboard)
     {
@@ -184,8 +266,9 @@ int main( void )
             printf( "gw2 test window: I don't know GW2_TEST_KEYBOARD=%s\n", keyboard );
             return 1;
         }
-        if (on && set_physical_keyboard()) return 1;
+        if (on && set_option( L"PhysicalKeyboard" )) return 1;
     }
+    if (mouse && !strcmp( mouse, "on" ) && set_option( L"RawMouseWhenCursorHidden" )) return 1;
 
     cls.hInstance = GetModuleHandleW( NULL );
     if (!RegisterClassW( &cls )) return fail( "RegisterClass" );
@@ -209,14 +292,13 @@ int main( void )
     }
     ShowWindow( hwnd, SW_SHOWNORMAL );
     if (!UpdateWindow( hwnd )) return fail( "UpdateWindow" );
-    for (start = GetTickCount(); GetTickCount() - start < 250;)
+    pump( 250 );
+    if (mouse)
     {
-        while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE ))
-        {
-            TranslateMessage( &msg );
-            DispatchMessageW( &msg );
-        }
-        Sleep( 10 );
+        int bad = check_mouse( hwnd );
+
+        printf( "gw2 test window: mouse %s: %d wrong\n", mouse, bad );
+        if (bad) return 1;
     }
     if (!DestroyWindow( hwnd )) return fail( "DestroyWindow" );
     printf( "gw2 test window: passed\n" );

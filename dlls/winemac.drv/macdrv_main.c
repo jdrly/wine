@@ -28,6 +28,7 @@
 #include "macdrv.h"
 #include "surface_frame.h"
 #include "gcmouse_scale.h"
+#include "swtor_mouse.h"
 #include "nativefs.h"  /* GW2 on Mac (jdrly/gw2-on-mac#422) */
 
 #include <Security/AuthSession.h>
@@ -61,6 +62,7 @@ double gcmouse_scale = 1;  /* WINE_MACDRV_MOUSE_SCALE, see setup_options */
 bool native_fullscreen = false;  /* NativeFullscreen, see setup_options */
 bool monitor_below_housing = false;  /* MonitorBelowHousing, see setup_options */
 int fake_housing = 0;  /* WINE_MACDRV_FAKE_HOUSING, see setup_options */
+bool raw_mouse_when_cursor_hidden = false;  /* RawMouseWhenCursorHidden, see setup_options */
 bool physical_keyboard = false;  /* PhysicalKeyboard, see setup_options */
 const char *test_keyboard_layout = NULL;  /* WINE_MACDRV_TEST_KEYBOARD_LAYOUT, see setup_options */
 /* Where the input method window goes, in client coordinates of the focus
@@ -395,6 +397,11 @@ static void setup_options(void)
     if (!get_config_key(hkey, appkey, "PhysicalKeyboard", buffer, sizeof(buffer)))
         physical_keyboard = IS_OPTION_TRUE(buffer[0]);
     test_keyboard_layout = getenv("WINE_MACDRV_TEST_KEYBOARD_LAYOUT");
+
+    /* GW2 on Mac (docs/gw2/adr/0035): mouse-look for a program that hides the cursor and re-centres
+       it (swtor_mouse.h). SWTOR on Mac writes it for swtor.exe. */
+    if (!get_config_key(hkey, appkey, "RawMouseWhenCursorHidden", buffer, sizeof(buffer)))
+        raw_mouse_when_cursor_hidden = IS_OPTION_TRUE(buffer[0]);
 
     /* "x,y" */
     if (!get_config_key(hkey, appkey, "IMEFallbackPosition", buffer, sizeof(buffer)))

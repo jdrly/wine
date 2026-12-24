@@ -3,11 +3,14 @@
  * scales each report before it adds it to the sum not yet posted and takes the whole counts out of
  * that sum when it posts, so no fraction of a scaled count gets lost.
  *
+ * It also checks the arithmetic of mouse-look with a hidden cursor (swtor_mouse.h, docs/gw2/adr/0035),
+ * which goes through the same sum.
+ *
  * Prints "gw2 test mouse_scale: passed" and exits 0, or names each case that failed and exits 1. */
 #include <stdio.h>
 #include <string.h>
 
-#include "../../../dlls/winemac.drv/gcmouse_scale.h"
+#include "../../../dlls/winemac.drv/swtor_mouse.h"
 
 double gcmouse_scale = 1;
 
@@ -100,6 +103,38 @@ static void check_parse( const char *str, bool ok, double want )
     fail( what );
 }
 
+/* <n> mouse events of <dx>, <dy> points, at the pixels a point has and the factor */
+static void check_look( int n, double dx, double dy, double pixels, double scale, long want_x, long want_y )
+{
+    double sum_x = 0, sum_y = 0;
+    long total_x = 0, total_y = 0;
+    char what[160];
+    int i, x, y;
+
+    for (i = 0; i < n; i++)
+    {
+        swtor_mouse_take_move( &sum_x, &sum_y, dx, dy, pixels, scale, &x, &y );
+        total_x += x;
+        total_y += y;
+    }
+    if (total_x == want_x && total_y == want_y && sum_x > -1 && sum_x < 1 && sum_y > -1 && sum_y < 1) return;
+    snprintf( what, sizeof(what), "mouse-look, %d events of %g, %g at %g pixels and %g: %ld, %ld pixels, "
+              "expected %ld, %ld", n, dx, dy, pixels, scale, total_x, total_y, want_x, want_y );
+    fail( what );
+}
+
+/* the Windows cursor at <pos> points after <moved> pixels, on a screen from <first> to <end> */
+static void check_follow( double pos, int moved, double pixels, double first, double end, double want )
+{
+    double got = swtor_mouse_follow( pos, moved, pixels, first, end );
+    char what[160];
+
+    if (got == want) return;
+    snprintf( what, sizeof(what), "the cursor at %g after %d pixels at %g a point: %g, expected %g",
+              pos, moved, pixels, got, want );
+    fail( what );
+}
+
 int main( void )
 {
     static const int every[] = { 1, 2, 3, 7, 1000 };
@@ -130,6 +165,19 @@ int main( void )
     check_parse( "fast", false, 0 );
     check_parse( "nan", false, 0 );
     check_parse( "inf", false, 0 );
+
+    /* whole points keep their direction, y down as in Windows, and a point has two pixels in Retina
+       mode; a slow move's fractions add up, and the factor counts once */
+    check_look( 1, 3, -5, 1, 1, 3, -5 );
+    check_look( 1, 3, -5, 2, 1, 6, -10 );
+    check_look( 1000, 0.25, -0.25, 1, 1, 250, -250 );
+    check_look( 1000, 0.25, -0.25, 2, 1.5, 750, -750 );
+    check_look( 3, 1, 1, 1, 0.5, 1, 1 );
+
+    check_follow( 500, 10, 1, 0, 1920, 510 );
+    check_follow( 500, -11, 2, 0, 1920, 494.5 );
+    check_follow( 500, 4000, 2, 0, 1920, 1919 );
+    check_follow( -500, -4000, 2, -1280, 1920, -1280 );
 
     if (failed) return 1;
     printf( "gw2 test mouse_scale: passed\n" );

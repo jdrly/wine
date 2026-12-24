@@ -17,7 +17,7 @@ switch its file doesn't have. Issue numbers are in jdrly/gw2-on-mac.
 Lint holds this table to the sources: a `getenv` of a `WINE_HEAT_*`, `WINE_MACDRV_*` or
 `WINE_MAC_*` name without a row fails it, and so does a row whose name nothing reads.
 
-Three options of mine are registry values and no variables. The first is `NativeFullscreen` under
+Four options of mine are registry values and no variables. The first is `NativeFullscreen` under
 `HKCU\Software\Wine\AppDefaults\<exe>\Mac Driver` or `HKCU\Software\Wine\Mac Driver`, `y`, `t` or
 `1` for on, off unless set. The Mac driver reads it once in `setup_options()`, and with it on moves
 the game's borderless window that covers a screen into a fullscreen Space of its own
@@ -34,6 +34,12 @@ The third is `PhysicalKeyboard`, with the same keys and values as `NativeFullscr
 and read at the same place. With it on, a key has the virtual-key code and the name of its position
 on a US keyboard, and still types what the current layout has there (`physical_keyboard.h`, ADR
 0034). SWTOR on Mac writes it for `swtor.exe`. GW2 on Mac doesn't write it.
+
+The fourth is `RawMouseWhenCursorHidden`, with the same keys and values as `NativeFullscreen`, off
+unless set and read at the same place. With it on, a program that hides the cursor over its window gets
+the mouse's own movement while the Mac's cursor stands still, `SetCursorPos` doesn't wait for the main
+thread then, and `GetCursorPos` never does (`swtor_mouse.h`, ADR 0035). `WINE_MACDRV_MOUSE_SCALE` is a
+factor on that movement too. SWTOR on Mac writes it for `swtor.exe`. GW2 on Mac doesn't write it.
 
 `WINE_MACDRV_VIEW`, `WINE_MACDRV_CLIP`, `WINE_MACDRV_CALL`, `WINE_MACDRV_DRAIN` (#62),
 `WINE_WIN32U_SETCURSOR` and `WINE_WIN32U_PEEK_YIELD` (#61) are gone since 2026-11-27, with my
