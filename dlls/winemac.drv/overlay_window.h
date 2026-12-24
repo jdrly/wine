@@ -4,9 +4,10 @@
  * GW2 on Mac (jdrly/gw2-on-mac#592). An overlay such as Blish HUD's is a top-level window with both
  * WS_EX_LAYERED and WS_EX_TRANSPARENT that draws with Direct3D. On Windows the mouse goes through
  * it to whatever is below, other programs included, and what it leaves clear shows the window
- * below. window.c includes this for sync_window_overlay(), and cocoa_window.m once, after
- * WineWindow's class extension, for the rest. A window that never had both styles never gets past
- * the first test of any of it.
+ * below. A topmost one floats above the game only while a Wine process is the frontmost application
+ * (jdrly/gw2-on-mac#610). window.c includes this for sync_window_overlay(), and cocoa_window.m once,
+ * after WineWindow's class extension, for the rest. A window that never had both styles never gets
+ * past the first test of any of it.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -48,6 +49,22 @@ static void sync_window_overlay(struct macdrv_win_data *data)
 }
 
 #else  /* __OBJC__ */
+
+#include <libproc.h>
+
+/* both only on the main thread, and the second only right while the first is set */
+static BOOL overlay_observing;
+static BOOL overlay_wine_front;  /* a Wine process is the frontmost application */
+
+/* Every process of an engine runs the same loader.  The bundle and the name that LaunchServices has
+   for a process don't tell, since WINE_MAC_APP_BUNDLE replaces them. */
+static BOOL overlay_is_wine(NSRunningApplication* app)
+{
+    char path[PROC_PIDPATHINFO_MAXSIZE], own[PROC_PIDPATHINFO_MAXSIZE];
+
+    return app && proc_pidpath(app.processIdentifier, path, sizeof(path)) > 0 &&
+           proc_pidpath(getpid(), own, sizeof(own)) > 0 && !strcmp(path, own);
+}
 
 @interface WineWindow ()
 
@@ -132,6 +149,66 @@ static WineMetalView* overlay_update_metal_views(NSView* view)
                   metalView ? ([metalView isOpaque] || [[metalView layer] isOpaque]) : -1);
     }
 
+    /* The window list tells when the last click-through window is gone, so closing a window needs no
+       hook: the next application that comes to the front ends the observation. */
+    + (void) overlayAppActivated:(NSNotification*)notification
+    {
+        NSRunningApplication* app = notification.userInfo[NSWorkspaceApplicationKey];
+        BOOL wine_front, found = NO;
+
+        for (NSWindow* window in [NSApp windows])
+        {
+            if ([window isKindOfClass:[WineWindow class]] && ((WineWindow*)window).clickThrough)
+            {
+                found = YES;
+                break;
+            }
+        }
+        if (!found)
+        {
+            [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:[WineWindow class]];
+            overlay_observing = NO;
+            return;
+        }
+
+        wine_front = overlay_is_wine(app);
+        if (overlay_wine_front == wine_front) return;
+        overlay_wine_front = wine_front;
+        TRACE("overlay front pid=%d wine=%d\n", app.processIdentifier, wine_front);
+        [[WineApplicationController sharedController] adjustWindowLevels];
+    }
+
+    + (void) overlayObserveFrontApp
+    {
+        NSWorkspace* workspace = [NSWorkspace sharedWorkspace];
+
+        if (overlay_observing) return;
+        overlay_observing = YES;
+        [[workspace notificationCenter] addObserver:[WineWindow class]
+                                           selector:@selector(overlayAppActivated:)
+                                               name:NSWorkspaceDidActivateApplicationNotification
+                                             object:nil];
+        overlay_wine_front = overlay_is_wine([workspace frontmostApplication]);
+    }
+
+    /* whether the window is a topmost one that must not float now */
+    - (BOOL) overlayDropped
+    {
+        return self.floating && self.clickThrough && !overlay_wine_front;
+    }
+
+    /* adjustWindowLevels: goes from back to front.  -orderFront: could cover windows of the frontmost
+       application, so the first dropped window goes behind all others and the next ones above it. */
+    - (void) overlayDropToLevel:(NSInteger)level above:(WineWindow*)prev
+    {
+        if ([self level] != level)
+            [self setLevel:level];
+        if ([prev overlayDropped])
+            [self orderWindow:NSWindowAbove relativeTo:[prev windowNumber]];
+        else
+            [self orderBack:nil];
+    }
+
     - (void) setClickThrough:(BOOL)clickThrough overlay:(BOOL)overlay
     {
         BOOL changed = self.clickThrough != clickThrough;
@@ -143,9 +220,17 @@ static WineMetalView* overlay_update_metal_views(NSView* view)
             /* Once this was called, AppKit no longer lets clicks through a window's clear pixels
                by itself, so it is only called for a window that has or had both styles. */
             [self setIgnoresMouseEvents:clickThrough];
-            /* an ordinary window now, which gives its process a Dock tile */
-            if (!clickThrough && [self isVisible])
-                [[WineApplicationController sharedController] transformProcessToForeground:NO];
+            if (clickThrough)
+                [WineWindow overlayObserveFrontApp];
+            if ([self isVisible])
+            {
+                WineApplicationController* controller = [WineApplicationController sharedController];
+
+                /* an ordinary window now, which gives its process a Dock tile */
+                if (!clickThrough)
+                    [controller transformProcessToForeground:NO];
+                [controller adjustWindowLevels];
+            }
         }
         [self updateOverlay:changed];
     }
@@ -171,6 +256,7 @@ static WineMetalView* overlay_update_metal_views(NSView* view)
 
         if (!self.clickThrough) return NO;
 
+        [WineWindow overlayObserveFrontApp];
         if ([NSApp isHidden])
             [NSApp unhideWithoutActivation];
         if (!awake && !enable_app_nap)
