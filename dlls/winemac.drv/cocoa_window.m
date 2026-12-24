@@ -348,6 +348,9 @@ static inline BOOL stage_manager_enabled(void)
 @end
 
 
+/* GW2 on Mac (jdrly/gw2-on-mac#592): click-through overlay windows with a see-through Metal view */
+#include "overlay_window.h"
+
 @implementation WineBaseView
 
     - (void) setRetinaMode:(BOOL)mode
@@ -480,7 +483,7 @@ static inline BOOL stage_manager_enabled(void)
             [offsetImageLayer removeFromSuperlayer];
             [offsetImageLayer release];
             offsetImageLayer = nil;
-            layer.contents = _ioSurface;
+            layer.contents = window.overlayClear ? nil : _ioSurface; /* GW2 on Mac (jdrly/gw2-on-mac#592) */
         }
         else
         {
@@ -508,7 +511,7 @@ static inline BOOL stage_manager_enabled(void)
             offsetImageLayer.minificationFilter = layer.minificationFilter;
             offsetImageLayer.magnificationFilter = layer.magnificationFilter;
             offsetImageLayer.frame = CGRectMake(origin.x, origin.y, size.width, size.height);
-            offsetImageLayer.contents = _ioSurface;
+            offsetImageLayer.contents = window.overlayClear ? nil : _ioSurface; /* GW2 on Mac (jdrly/gw2-on-mac#592) */
             layer.contents = nil;
             [CATransaction commit];
         }
@@ -931,6 +934,7 @@ static inline BOOL stage_manager_enabled(void)
             }
         }
         __atomic_store_n(&_hasMetalView, hasMetalView, __ATOMIC_RELAXED);
+        [(WineWindow*)[self window] overlayViewsChanged]; /* GW2 on Mac (jdrly/gw2-on-mac#592) */
     }
 
     - (void) setLayer:(CALayer*)newLayer
@@ -1154,7 +1158,7 @@ static inline BOOL stage_manager_enabled(void)
 
     - (BOOL) isOpaque
     {
-        return YES;
+        return !((WineWindow*)[self window]).overlay; /* GW2 on Mac (jdrly/gw2-on-mac#592) */
     }
 
 @end
@@ -1921,7 +1925,10 @@ static inline BOOL stage_manager_enabled(void)
             WineWindow* child;
             WineWindow* other;
 
-            [controller transformProcessToForeground:!self.preventsAppActivation];
+            if ([self overlayOrderIn]) /* GW2 on Mac (jdrly/gw2-on-mac#592) */
+                activate = NO;
+            else
+                [controller transformProcessToForeground:!self.preventsAppActivation];
             if ([NSApp isHidden])
                 [NSApp unhide:nil];
             wasVisible = [self isVisible];
@@ -2320,7 +2327,7 @@ static inline BOOL stage_manager_enabled(void)
     - (BOOL) needsTransparency
     {
         WineContentView *view = self.contentView;
-        return [self isShaped] || self.usePerPixelAlpha ||
+        return [self isShaped] || self.usePerPixelAlpha || self.overlayClear /* GW2 on Mac (jdrly/gw2-on-mac#592) */ ||
                 (gl_surface_mode == GL_SURFACE_BEHIND && [view hasGLDescendant]);
     }
 
@@ -2371,7 +2378,7 @@ static inline BOOL stage_manager_enabled(void)
 
     - (void) makeFocused:(BOOL)activate
     {
-        if (activate)
+        if (activate && !self.clickThrough) /* GW2 on Mac (jdrly/gw2-on-mac#592) */
         {
             WineApplicationController *controller = [WineApplicationController sharedController];
             [controller transformProcessToForeground:YES];
@@ -2975,6 +2982,7 @@ static inline BOOL stage_manager_enabled(void)
     {
         if (gl_surface_mode == GL_SURFACE_BEHIND)
             [self checkTransparency];
+        [self overlayViewsChanged]; /* GW2 on Mac (jdrly/gw2-on-mac#592) */
     }
 
     /* Called on Wine threads. */
