@@ -1,9 +1,10 @@
 # Moving to another Mach9 release
 
-My three files replace the engine's, so they have to be built from the commit the engine was
-built from, with the engine's configuration. The third, `mmdevapi.dll`, is a PE file
-(`docs/gw2/adr/0025`): `.github/gw2/pe.zsh` holds it to the engine's, not `compare.py`, and the
-engine's `llvm-mingw` (`LLVM_MINGW_VERSION`) builds it. This is the list of what moves when the engine does,
+My four files replace the engine's, so they have to be built from the commit the engine was
+built from, with the engine's configuration. Two of them, `mmdevapi.dll`
+(`docs/gw2/adr/0025`) and `d3dx9_43.dll` (`docs/gw2/adr/0036`), are PE files: `.github/gw2/pe.zsh`
+holds them to the engine's, not `compare.py`, and the engine's `llvm-mingw` (`LLVM_MINGW_VERSION`)
+builds them. This is the list of what moves when the engine does,
 in the order I'd do it. Line numbers drift, so it names what to search for instead.
 
 ## 1. The new engine's Wine commit
@@ -69,7 +70,7 @@ first table of `UPSTREAM.md` as the list of hooks to carry over. Then each of th
 - The same GUID as hex in `tests/gw2/matrix.zsh`, on the line that names `HEAT_FEX_PIN_GUID`, for
   the sampler's test.
 - The tests that have to fail under the engine's own file, on a bug my file fixes: `engine_bugs` in
-  `tests/gw2/matrix.zsh`, and the tests in `winemac.zsh`, `ntdll.zsh` and `mmdevapi.zsh` beside it
+  `tests/gw2/matrix.zsh`, and the tests in `winemac.zsh`, `ntdll.zsh`, `mmdevapi.zsh` and `d3dx9.zsh` beside it
   that run a program under the tree `engine` and expect it to fail. For every fix the
   new base has, that run passes now, so it goes. At 0.4.0 that was modeset.exe (#159) and attach.exe (#174). A step left
   testing only code the new base has goes too: both steps, with their programs, went in #323.
@@ -132,8 +133,8 @@ on its `gw2-on-mac`. In short:
 The build job builds `BASE_COMMIT` and compares `ntdll.so` and `winemac.so` with the new engine's:
 byte for byte on the engine's runner and Xcode, structurally otherwise. Then `compare.py patched`
 holds this commit's objects to that base build, and the tests run my files in the new engine.
-`mmdevapi.dll` has its own gate on any runner: `pe.zsh compare` holds my base build to the new
-engine's file by machine, sections, exports and imports, and `pe.zsh objects` holds this commit's
+`mmdevapi.dll` and `d3dx9_43.dll` have their own gate on any runner: `pe.zsh compare` holds my base
+build to the new engine's file by machine, sections, exports and imports, and `pe.zsh objects` holds this commit's
 PE objects to the base build's.
 
 An engine that is not a Mach9 release, my own build of upstream Wine for example, has no engine

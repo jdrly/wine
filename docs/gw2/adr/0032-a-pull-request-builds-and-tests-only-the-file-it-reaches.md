@@ -3,6 +3,8 @@
 Decided 2026-12-24. Status: accepted. Replaces the selection of ADR 0012 and the lanes of ADR 0016,
 reverses 0012's "no cached base build", and changes what ADR 0028 asks of a pull request's run.
 
+Changed on 2026-12-24 by ADR 0036: `d3dx9_43.dll` is a fourth file, tested as `mmdevapi.dll` is.
+
 Since ADR 0025 I have three files, and most of my pull requests change one of them. Each still ran
 nearly everything, because nearly every one touched `tests/gw2` or `gw2.yml`, and that set `TESTS=1`.
 It had to touch `gw2.yml`, since the Mac driver's tests were steps in there. In run 51459340820 the

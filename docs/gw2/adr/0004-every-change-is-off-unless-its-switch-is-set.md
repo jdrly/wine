@@ -2,6 +2,8 @@
 
 Decided 2026-11-11. Status: accepted.
 
+Changed on 2026-12-24 by ADR 0036: my `d3dx9_43.dll` has no switch, since only SWTOR on Mac installs it.
+
 Changed on 2026-12-24 by ADR 0035: `RawMouseWhenCursorHidden` is a fourth switch that is a registry
 value.
 

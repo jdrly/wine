@@ -3,8 +3,8 @@
 #
 #   trees.zsh unpack <tarball> <work> [<tree>=<my file>...]
 #       check Mach9's tarball against $MACH9_SHA256 and unpack it into <work>/engine, once. Then each
-#       <tree> is a copy of it with <my file>, an ntdll.so, winemac.so or mmdevapi.dll, in the place
-#       of the engine's. The copies are APFS clones, so they are free.
+#       <tree> is a copy of it with <my file>, an ntdll.so, winemac.so, mmdevapi.dll or
+#       d3dx9_43.dll, in the place of the engine's. The copies are APFS clones, so they are free.
 #   trees.zsh boot <work> <exe> <tree>...
 #       boot one prefix for each tree, side by side, into <work>/templates/<tree>, and run <exe> in
 #       it. tests/gw2/run.zsh starts every later prefix as a clone of its tree's

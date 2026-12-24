@@ -12,7 +12,7 @@ decision takes the next free number.
 
 | ADR | Decided | Decision |
 |---|---|---|
-| [0001](0001-three-drop-in-files-on-athei-mach9-wine.md) | 2026-11-11 | The fork starts at Mach9 0.3.1's commit and builds three drop-in files, two since 0024, and a PE one as well since 0025. I don't build an engine. Nothing goes to athei or WineHQ. |
+| [0001](0001-three-drop-in-files-on-athei-mach9-wine.md) | 2026-11-11 | The fork starts at Mach9 0.3.1's commit and builds three drop-in files, two since 0024, and a PE one as well since 0025 and another since 0036. I don't build an engine. Nothing goes to athei or WineHQ. |
 | [0002](0002-every-build-is-compared-with-the-engine-file-object-by-object.md) | 2026-11-11 | The baseline is held to the engine's file, and a patched build to the baseline per object through relocations. |
 | [0003](0003-the-fork-builds-on-xcode-27-with-a-structural-gate.md) | 2026-11-12 | `macos-26` runners stopped coming, so the build moved to Xcode 27 and the byte gate became a structural one. Narrows 0002. |
 | [0004](0004-every-change-is-off-unless-its-switch-is-set.md) | 2026-11-11 | Each change of behaviour is off unless its variable is set, and the heat switches act in `Gw2-64.exe` only. |
@@ -47,3 +47,4 @@ decision takes the next free number.
 | [0033](0033-layered-overlay-click-through-and-alpha.md) | 2026-12-24 | A top-level window with both `WS_EX_LAYERED` and `WS_EX_TRANSPARENT` lets the mouse through and gives its process no Dock tile, and its Metal view shows what is below. A topmost one floats only while a Wine process is frontmost. There is no switch, and other windows stay as they are. |
 | [0034](0034-keys-by-us-position-are-a-registry-option-from-swtor.md) | 2026-12-24 | SWTOR on Mac's registry option `PhysicalKeyboard` comes over: a key has the virtual-key code and the name of its position on a US keyboard, and types what the layout has there. GW2 on Mac doesn't set it. |
 | [0035](0035-mouse-look-with-a-hidden-cursor-is-a-registry-option-from-swtor.md) | 2026-12-24 | SWTOR on Mac's registry option `RawMouseWhenCursorHidden` comes over: while a program hides the cursor, the Mac's stands still and the program gets the mouse's own movement, and `SetCursorPos` doesn't wait for the main thread. GW2 on Mac doesn't set it. |
+| [0036](0036-d3dx9-43-for-swtor.md) | 2026-12-24 | My `d3dx9_43.dll`, an ARM64X PE file, is a fourth file, for SWTOR on Mac: cheaper effect calls, and no upload for a parameter set to the value it holds. It has no switch, since the file is one, and GW2 on Mac doesn't install it. |
