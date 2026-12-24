@@ -69,9 +69,9 @@ first table of `UPSTREAM.md` as the list of hooks to carry over. Then each of th
 - The same GUID as hex in `tests/gw2/matrix.zsh`, on the line that names `HEAT_FEX_PIN_GUID`, for
   the sampler's test.
 - The tests that have to fail under the engine's own file, on a bug my file fixes: `engine_bugs` in
-  `tests/gw2/matrix.zsh`, and the workflow's steps that run a program under `$RUNNER_TEMP/engine`
-  and expect it to fail. For every fix the new base has, that run
-  passes now, so it goes. At 0.4.0 that was modeset.exe (#159) and attach.exe (#174). A step left
+  `tests/gw2/matrix.zsh`, and the tests in `winemac.zsh`, `ntdll.zsh` and `mmdevapi.zsh` beside it
+  that run a program under the tree `engine` and expect it to fail. For every fix the
+  new base has, that run passes now, so it goes. At 0.4.0 that was modeset.exe (#159) and attach.exe (#174). A step left
   testing only code the new base has goes too: both steps, with their programs, went in #323.
 - Hooks that applied without a conflict into code athei changed. Read his diff of every file in
   the first table of `UPSTREAM.md`. At 0.4.0 his remote layers became views a client surface can be
@@ -151,5 +151,5 @@ segment, the load commands and the link edit data (run 43109476509 of pull reque
 43156131896 of #10). On 2026-11-12 I moved it to GitHub's Xcode 27 image: no macos-26 runner was
 assigned all evening, and I have no Mac of my own for it. Xcode 27's clang differed from that engine's, so
 my files couldn't be that engine's byte for byte. The patched compare is the same either way, my base
-build against this commit's from one run and one toolchain, and the tests on the engine are the
+build against this commit's from one toolchain, and the tests on the engine are the
 proof that files from the other compiler work.

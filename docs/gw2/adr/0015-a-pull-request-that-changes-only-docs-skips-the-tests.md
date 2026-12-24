@@ -6,6 +6,9 @@ consequence).
 Changed on 2026-11-27 by ADR 0024: `selection.env` has no `WIN32U`, and `TESTS=1` runs the tests
 of my two files.
 
+Changed on 2026-12-24 by ADR 0032: `TESTS` is gone. Only `*.md` and `docs/` count as documents, and a
+change under `tests/gw2` runs the tests of the file it belongs to.
+
 ADR 0012 made a pull request run only the tests its change can reach, but any byte under
 `tests/gw2` or `.github` set `TESTS=1` and ran everything. In the seven pull requests after it, six
 touched one of the two, and none skipped a matrix block. Pull request #40 changed three Markdown

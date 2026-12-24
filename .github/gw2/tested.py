@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-# gw2 (jdrly/gw2-on-mac#531, ADR 0028): I skip the engine lanes on a push only when
-# one pull request run passed all the jobs I need on this tree. Lint runs --self-test.
+# gw2 (jdrly/gw2-on-mac#531, #569, ADRs 0028 and 0032): I skip the engine lanes on a push only when
+# one pull request run passed the build, Lint and all three full lanes on this tree. A reduced run,
+# one of my files on one runner or ntdll.so's two short lanes, has no job with a full lane's name,
+# so it never counts. Lint runs --self-test.
 import json
 import os
 import re
 import subprocess
 import sys
 
+# python3 -I leaves this folder out of the path, and the import shouldn't leave a __pycache__ in it
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.dont_write_bytecode = True
+import scope  # noqa: E402
+
 BUILD = "Build ntdll.so, winemac.so and mmdevapi.dll"
 TEST = "Tests on the engine ("
-WINDOW = TEST + "window)"
-MATRIX = {TEST + "matrix-a)", TEST + "matrix-b)"}
+LANES = {f"{TEST}{lane})" for lane in scope.FULL_LANES}
 
 
 def api(path, paginate=False):
@@ -47,11 +53,6 @@ def changed(commit, pages):
     return names
 
 
-def ci(name):
-    return (name.startswith(".github/workflows/") or name == ".github/actionlint.yaml" or
-            (name.startswith(".github/gw2/") and name.endswith((".py", ".zsh"))))
-
-
 def complete(pages, key):
     # I need even the last job, which could be a skipped lane.
     rows = [row for page in pages for row in page[key]]
@@ -63,10 +64,8 @@ def complete(pages, key):
     return rows
 
 
-def passed(jobs, matrix):
-    required = {BUILD, "Lint", WINDOW}
-    if matrix:
-        required.update(MATRIX)
+def passed(jobs):
+    required = {BUILD, "Lint"} | LANES
     for job in jobs:
         name = job["name"]
         if name in (BUILD, "Lint") or name.startswith(TEST):
@@ -76,14 +75,14 @@ def passed(jobs, matrix):
     return not required
 
 
-def tested_run(head, matrix, get):
+def tested_run(head, get):
     path = f"actions/workflows/gw2.yml/runs?event=pull_request&status=success&head_sha={head}"
     for run in complete(get(path, paginate=True), "workflow_runs"):
         if (run["event"] != "pull_request" or run["head_sha"] != head or
                 run["conclusion"] != "success"):
             continue
         jobs = get(f"actions/runs/{run['id']}/jobs", paginate=True)
-        if passed(complete(jobs, "jobs"), matrix):
+        if passed(complete(jobs, "jobs")):
             return run["id"]
     return None
 
@@ -91,12 +90,8 @@ def tested_run(head, matrix, get):
 def lookup(commit, get):
     pages = get(f"commits/{sha(commit)}?per_page=100", paginate=True)
     names = changed(commit, pages)
-    if any(map(ci, names)):
+    if any(map(scope.harness, names)):
         return 0, "the push changes CI"
-    if all(name.endswith(".md") for name in names):
-        return 0, "a Markdown-only pull request skips the build and tests"
-    matrix = any(not name.startswith(("dlls/winemac.drv/", "dlls/mmdevapi/", "docs/"))
-                 and not name.endswith(".md") for name in names)
 
     tree = sha(pages[0]["commit"]["tree"]["sha"])
     parent = sha(pages[0]["parents"][0]["sha"])
@@ -109,10 +104,10 @@ def lookup(commit, get):
                 continue
             if get(f"compare/{parent}...{head}")["status"] != "ahead":
                 continue
-            run = tested_run(head, matrix, get)
+            run = tested_run(head, get)
             if run:
                 return 1, f"pull request #{pull['number']}, run {run} tested this tree"
-    return 0, "no merged pull request with this tree, its parent and all the required jobs"
+    return 0, "no merged pull request with this tree, its parent and a full run's jobs"
 
 
 def tested(event, commit, get=api):
@@ -128,17 +123,25 @@ def self_test():
     commit, parent, head, tree = (c * 40 for c in "abcd")
     build = {"id": 1, "name": BUILD, "conclusion": "success"}
     lint = {"id": 2, "name": "Lint", "conclusion": "success"}
-    window = {"id": 3, "name": WINDOW, "conclusion": "success"}
-    a, b = ({"id": i, "name": name, "conclusion": "success"}
-            for i, name in enumerate(sorted(MATRIX), 4))
-    small = [build, lint, window]
-    full = small + [a, b]
+
+    def lanes(*names):
+        return [{"id": i, "name": f"{TEST}{name})", "conclusion": "success"} for i, name in enumerate(names, 3)]
+    full = [build, lint] + lanes(*scope.FULL_LANES)
+    # what a reduced pull request run leaves: the skipped lane job of a build that tested its one
+    # file itself, ntdll.so's short lanes, or no build at all
+    skipped = dict(id=3, name=TEST + "${{ matrix.lane }})", conclusion="skipped")
+    one_runner = [build, lint, skipped]
+    short = [build, lint] + lanes("ntdll-core", "ntdll-heat")
+    nothing = [dict(build, conclusion="skipped"), lint, skipped]
     driver = "dlls/winemac.drv/window.c"
     ntdll = "dlls/ntdll/unix/heat.c"
+    sessions = "dlls/mmdevapi/sessionnotify.h"
 
     def check(want, paths=(ntdll,), jobs=full, *, old=None, trigger="push", status="ahead",
               same=True, merged=True, missing=0, cut=False, error=False, **run_fields):
         files = [{"filename": name, "status": "modified"} for name in paths]
+        # an ID of its own for each, so that no list fails on a repeated one
+        jobs = [dict(job, id=i) for i, job in enumerate(jobs, 1)]
         if old is not None:
             files[0].update(status="renamed", previous_filename=old)
         push = {"sha": commit, "parents": [{"sha": parent}], "commit": {"tree": {"sha": tree}}}
@@ -171,23 +174,30 @@ def self_test():
             sys.exit(f"expected green={want}, got {green}: {why}")
 
     check(1)
-    check(1, [driver, ".github/gw2/SWITCHES.md", "docs/notes"], small)
-    check(1, ["dlls/mmdevapi/sessionnotify.h", ".github/gw2/UPSTREAM.md"], small)
-    check(0, ["README.md"], [dict(build, conclusion="skipped"), lint])
-    check(0, [driver], [dict(build, conclusion="skipped"), lint, window])
-    check(0, [driver], [build, lint, dict(window, name=TEST + "smoke)")])
-    check(0, [driver], small + [dict(a, conclusion="skipped")])
+    # a full run proved the tree, whatever part of it the change is
+    for paths in ([driver], [sessions], [driver, sessions], ["include/foo.h"], ["docs/notes", "README.md"],
+                  ["tests/gw2/fullscreen.c", "tests/gw2/winemac.zsh"], ["tests/gw2/matrix.zsh", ntdll],
+                  ["tests/gw2/mmdevapi.zsh", ".github/gw2/SWITCHES.md", ".github/gw2/UPSTREAM.md"]):
+        check(1, paths)
+        # and a reduced one never does, not even for the files it tested
+        for jobs in (one_runner, short, nothing, [build, lint], short + [skipped],
+                     [build, lint] + lanes("window", "matrix-a", "matrix-b"),
+                     [build, lint] + lanes("full-window", "ntdll-core", "ntdll-heat")):
+            check(0, paths, jobs)
+    # nor do two reduced lanes beside two full ones
+    check(0, jobs=full[:-1] + lanes("ntdll-heat"))
+    check(0, jobs=full + [dict(short[-1], id=9, conclusion="skipped")])
     for job in full:
         check(0, jobs=[j for j in full if j != job])
         check(0, jobs=[dict(j, conclusion="failure") if j == job else j for j in full])
-    for path in (".github/workflows/gw2.yml", ".github/gw2/tested.py",
-                 ".github/gw2/wine.zsh", ".github/actionlint.yaml"):
+        check(0, jobs=[dict(j, conclusion="skipped") if j == job else j for j in full])
+    for path in (".github/workflows/gw2.yml", ".github/gw2/tested.py", ".github/gw2/scope.py",
+                 ".github/gw2/wine.zsh", ".github/gw2/compare.py", ".github/gw2/trees.zsh",
+                 ".github/actionlint.yaml", "tests/gw2/run.zsh", "tests/gw2/lib.zsh"):
         check(0, [driver, path])
         check(0, [driver], old=path)
-    check(0, [driver], small, old=ntdll)
+    check(1, [driver], old=ntdll)
     check(0, [driver], old="")
-    check(0, ["include/foo.h"], small)
-    check(0, ["tests/gw2/matrix.zsh"], small)
     for status in ("identical", "behind", "diverged"):
         check(0, status=status)
     check(0, same=False)

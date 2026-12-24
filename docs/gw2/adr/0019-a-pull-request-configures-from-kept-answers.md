@@ -2,6 +2,9 @@
 
 Decided 2026-11-17. Status: accepted.
 
+Changed on 2026-12-24 by ADR 0032: a pull request may take the base build from a cache too. The kept
+answers and their two guards stay as they are.
+
 Configure is the longest step of the build job: 74 s in the median of 22 runs, 53 to 88. Most of
 that is Wine's configure script asking the compiler about 450 questions, and on the same image the
 answers don't change from run to run. Autoconf keeps those answers in a file of its own,

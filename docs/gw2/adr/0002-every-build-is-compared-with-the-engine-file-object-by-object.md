@@ -2,6 +2,10 @@
 
 Decided 2026-11-11. Status: accepted. The byte gate is narrowed by ADR 0003.
 
+Changed on 2026-12-24 by ADR 0032: a pull request may take the baseline from the cache a push to
+`gw2-on-mac` left for the same toolchain, scripts and engine commit. It is held to the engine's file
+again in that run. A push builds its baseline itself.
+
 My files replace the engine's own inside an engine I didn't build (ADR 0001). So "the engine's file
 plus my change" has to be shown, not assumed. The workflow does it in two steps. First it rebuilds
 the engine's commit and holds that baseline to the engine's shipped file. Then it compares a patched

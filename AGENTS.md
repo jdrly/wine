@@ -23,14 +23,22 @@ first two into Mach9's engine in place of its own, and doesn't install the third
 
 ## Builds and tests run on GitHub's runner only
 
-A pull request's run costs about 28 macOS minutes, and GitHub disabled this fork's workflows once
-for wasted compute. So: one run at a time, one push per pull request, each push after my go, and
-never a push to find out whether something builds. Locally you can run `actionlint`, `shellcheck`,
+GitHub disabled this fork's workflows once for wasted compute. A pull request that reaches only one
+of my three files builds and tests that one (`docs/gw2/adr/0032`). One that reaches two, or a shared
+file, runs everything, as every push and the nightly run do. So: one run at a time, one push per
+pull request, each push after my go, and never a push to find out whether something builds. Locally you can run `actionlint`, `shellcheck`,
 `zsh -n` on the scripts, `python3 -I -m py_compile` on the Python and
 `python3 -I .github/gw2/heatreq.py check include/wine/server_protocol.h dlls/ntdll/unix/heatreq.h`. `.github/gw2/wine.zsh build` uses `ccache` automatically
 when it is on `PATH` (shared host `CCACHE_DIR`, opt out with `WINE_NO_CCACHE=1`).
-Don't run `tests/gw2/run.zsh` anywhere but the runner. At its end it kills every process it takes
+Don't run `tests/gw2/run.zsh`, or `winemac.zsh`, `ntdll.zsh`, `mmdevapi.zsh` and `matrix.zsh`, which
+call it, anywhere but the runner. At its end it kills every process it takes
 for the run's leftovers, and on a shared machine that can be another session's.
+
+A new test goes into the script of the file it tests, `tests/gw2/winemac.zsh`, `ntdll.zsh` (or
+`matrix.zsh`) or `mmdevapi.zsh`, and leaves `gw2.yml` alone, since a change to that runs everything.
+A new file under `tests/gw2` needs a row in `.github/gw2/scope.py`'s table. Without one its pull
+requests run everything. `python3 -I .github/gw2/scope.py files <path>...` says what a change would
+run, and `scope.py --self-test` and `tested.py --self-test` run locally too.
 
 ## Keep verification lean
 
@@ -59,7 +67,7 @@ A fix to athei's or Wine's code without a switch goes into `UPSTREAM.md`'s secon
 ## Read on
 
 - the header of `.github/workflows/gw2.yml`: what each job does and what the two gates mean
-- the header of `tests/gw2/matrix.zsh`: the test matrix
+- the header of `tests/gw2/matrix.zsh`: the test matrix, and `tests/gw2/ntdll.zsh`'s: its two lanes
 - `.github/gw2/MOVING.md`: moving to another Mach9 release
 - the GW2 on Mac workspace's `AGENTS.md` and `docs/research/`: the project's rules and measurements
 
