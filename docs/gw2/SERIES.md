@@ -37,6 +37,9 @@
 - In `macdrv-physical-keyboard` I read the registry option `PhysicalKeyboard` once per process, off
   by default. With it on, a key has the virtual-key code and the name of its position on a US
   keyboard, and types what the current layout has there. SWTOR on Mac sets it (ADR 0034).
+- In `macdrv-swtor-mouse` I read the registry option `RawMouseWhenCursorHidden` once per process, off
+  by default. With it on, a program that hides the cursor gets the mouse's own movement while the
+  Mac's cursor stands still. SWTOR on Mac sets it (ADR 0035).
 - In `spins` (#517) I read `WINE_HEAT_ALERT_PARK=1` once for the game, off by default.
   After the spin I change an idle alert word to PARKING (8) and wait on that value.
   An earlier source prevents the change. A later one changes the kernel comparison
@@ -158,6 +161,7 @@ How to read the columns:
 | `macdrv-app-identity` | 1, after the table's head | `WINE_MAC_APP_NAME`, `WINE_MAC_APP_BUNDLE` and `WINE_MAC_APP_BUNDLE_ID` give LaunchServices the process's name and bundle before it gets its Dock tile, so macOS can show the game's name in place of `wine` (jdrly/gw2-on-mac#564, ADR 0031). In `app_identity.h`, with hooks in `cocoa_app.m` | `WINE_MAC_APP_NAME`, `WINE_MAC_APP_BUNDLE`, `WINE_MAC_APP_BUNDLE_ID` (off) | not in 0.2.1 | not yet | #564 | **keep.** For the app to set |
 | `macdrv-overlay` | 1, after the table's head | A top-level window with both `WS_EX_LAYERED` and `WS_EX_TRANSPARENT`, as Blish HUD's overlay is, lets the mouse through to other programs and gives its process no Dock tile. With `SetLayeredWindowAttributes`' attributes and a Metal view its clear parts show what is below (jdrly/gw2-on-mac#592, ADR 0033). In `overlay_window.h`, with hooks in `window.c` and `cocoa_window.m` | none | not in 0.2.1 | not yet | #592 | **keep.** Always on, for windows with both styles only |
 | `macdrv-physical-keyboard` | 1, after the table's head | With `PhysicalKeyboard` set, a key has the virtual-key code and the name of its position on a US keyboard, and types what the current layout has there, ported from SWTOR on Mac (ADR 0034). In `physical_keyboard.h`, with hooks in `keyboard.c` and `cocoa_app.m` | `PhysicalKeyboard`, a registry value (off), and `WINE_MACDRV_TEST_KEYBOARD_LAYOUT` (off, tests only) | not in 0.2.1 | no, SWTOR on Mac's setting | SWTOR on Mac's option of the same name | **keep.** A player's setting in SWTOR on Mac |
+| `macdrv-swtor-mouse` | 1, after the table's head | With `RawMouseWhenCursorHidden` set, a program that hides the cursor gets the mouse's own movement while the Mac's cursor stands still, and `SetCursorPos` doesn't wait for the main thread, ported from SWTOR on Mac (ADR 0035). In `swtor_mouse*.h`, with hooks in `cocoa_app.m` and `mouse.c` | `RawMouseWhenCursorHidden`, a registry value (off) | not in 0.2.1 | no, SWTOR on Mac's setting | SWTOR on Mac's option of the same name | **keep.** A player's setting in SWTOR on Mac |
 | `kept-0.3.1-history` | 87 | athei's 34 commits of the 0.3.1 base and the 53 on them (50 mine, 3 of his fixes picked early), reachable under the merges | n/a | n/a | n/a | n/a | **keep as history.** Not replayed. Its content is in the 59 |
 | `engine-move-merges` | 2 | `9bcdcdd3048` and `5e7bde79c2a`, both with `d377654f9d1`'s tree | n/a | n/a | n/a | n/a | **keep as history.** No tree effect |
 
@@ -634,6 +638,7 @@ dlls/winemac.drv/app_icon*.h macdrv-app-icon
 dlls/winemac.drv/app_identity.h macdrv-app-identity
 dlls/winemac.drv/overlay_window.h macdrv-overlay
 dlls/winemac.drv/physical_keyboard.h macdrv-physical-keyboard
+dlls/winemac.drv/swtor_mouse*.h macdrv-swtor-mouse
 dlls/winemac.drv/macdrv_main.c macdrv-options
 dlls/mmdevapi/* mmdevapi-sessions
 ```
@@ -661,6 +666,7 @@ macdrv-app-icon
 macdrv-app-identity
 macdrv-overlay
 macdrv-physical-keyboard
+macdrv-swtor-mouse
 mmdevapi-sessions
 tests
 docs
@@ -689,6 +695,7 @@ macdrv-app-icon Mac driver: The bundle's icon or a file's in place of the exe's
 macdrv-app-identity Mac driver: The app's name and bundle for the Dock, Cmd+Tab and the menu
 macdrv-overlay Mac driver: Click-through overlay windows with a clear Metal view
 macdrv-physical-keyboard Mac driver: Keys by their position on a US keyboard
+macdrv-swtor-mouse Mac driver: Mouse-look with a hidden cursor
 tests Tests: The programs and the matrix under tests/gw2
 docs Docs: AGENTS.md, the switch and hook lists, MOVING.md, SERIES.md and the ADRs
 avx-hide ntdll: Hide x86 AVX on the shared page at prefix boot when requested

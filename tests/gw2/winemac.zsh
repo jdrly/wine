@@ -131,6 +131,47 @@ physical_keyboard() {
   return $bad
 }
 
+# native/activate.m, which brings its parent to the front, as <work>/activate
+build_activate() {
+  clang -O2 -Wall -Werror -Wno-error=deprecated-declarations -o "$work/activate" "$native/activate.m" \
+    -framework AppKit -framework CoreServices
+}
+
+# docs/gw2/adr/0035: window.exe checks where the cursor is around a hidden one, with
+# RawMouseWhenCursorHidden unset and on. Unset, the driver's trace has nothing of mine. On, relative
+# mode has to begin once, when window.exe hides the cursor, and end once, when it shows it. It begins
+# only in the active application, so where the runner keeps window.exe in the background I warn, and
+# that is a check on my Mac. So is the camera itself: nothing moves a real mouse here.
+mouse() {
+  local mode prefix log
+  integer on begun ended bad=0
+  build_activate
+  for mode in off on; do
+    prefix=$work/mouse-$mode log=$work/mouse-$mode.log
+    GW2_TEST_MOUSE=$mode GW2_TEST_ACTIVATE=$work/activate GW2_TEST_WINEDEBUG=-all,trace+macdrv \
+      "$run" "$wine" "$prefix" "$exes/window.exe" >"$work/mouse-$mode.txt" 2>&1 || bad=1
+    tr -d '\r' <"$prefix/window.log" >"$log"
+    grep -F 'gw2 test ' "$log" | summary || true
+    grep -xF "gw2 test window: mouse $mode: 0 wrong" "$log" >/dev/null ||
+      { error "RawMouseWhenCursorHidden $mode: the cursor isn't where window.exe put it"; bad=1 }
+    on=$(grep -cE 'swtorMouseObserve.* is on' "$log" || true)
+    begun=$(grep -cF 'relative mode begins' "$log" || true)
+    ended=$(grep -cF 'relative mode ends' "$log" || true)
+    print "RawMouseWhenCursorHidden $mode: relative mode began $begun times and ended $ended times" | summary
+    if [[ $mode == off ]]; then
+      (( on == 0 && begun == 0 && ended == 0 )) ||
+        { error "RawMouseWhenCursorHidden unset: the driver went into relative mode"; bad=1 }
+    elif (( on != 1 )); then
+      error "RawMouseWhenCursorHidden on: the driver didn't take the option"; bad=1
+    elif (( begun == 0 )) && [[ -n $(background_reason "$log") ]]; then
+      print "::warning::window.exe didn't come to the front here, so relative mode is a check on my Mac" | summary
+    elif (( begun != 1 || ended != 1 )); then
+      error "RawMouseWhenCursorHidden on: relative mode has to begin once and end once"; bad=1
+    fi
+  done
+  return $bad
+}
+
 # test 12 of jdrly/gw2-on-mac#57: layered.exe's 600 frames, every third new, with the macsurface
 # channel on. The driver's line at the 600th flush has to say 400 skipped with
 # WINE_MACDRV_SURFACE=copy,skip, and 0 with copy and unset.
@@ -309,8 +350,7 @@ fullscreen() {
   integer bad=0
   pgrep -x Dock >/dev/null ||
     { error "no Dock runs here, and the Spaces fullscreen.exe needs are the Dock's"; return 1 }
-  clang -O2 -Wall -Werror -Wno-error=deprecated-declarations -o "$work/activate" "$native/activate.m" \
-    -framework AppKit -framework CoreServices
+  build_activate
   fullscreen_run on "$work/fullscreen-on" || bad=1
   fullscreen_run off "$work/fullscreen-off" || bad=1
   (( bad == 0 )) || return 1
@@ -389,8 +429,9 @@ side app_identity app_identity
 side physical_keyboard physical_keyboard
 side layered layered
 collect || true
-# alone, both: the overlay needs its place on the screen, and fullscreen has to be the active application
+# alone, all three: the overlay needs its place on the screen, and the other two have to be the active application
 step overlay overlay
+step mouse mouse
 step fullscreen fullscreen
 
 (( failed == 0 ))
