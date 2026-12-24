@@ -51,7 +51,7 @@ cleanup or docs deltas need no benchmark passes).
 
 My code lives in files of my own: `dlls/ntdll/unix/heat*.{c,h}`,
 `dlls/winemac.drv/gcmouse_scale.h`, `surface_frame.h`, `nativefs*.h`,
-`app_icon*.h`, `app_identity.h`, `dlls/mmdevapi/sessionnotify.h`, `tests/gw2/`, `.github/gw2/`, `docs/gw2/` and the workflow.
+`app_icon*.h`, `app_identity.h`, `overlay_window.h`, `dlls/mmdevapi/sessionnotify.h`, `tests/gw2/`, `.github/gw2/`, `docs/gw2/` and the workflow.
 An upstream file gets a narrow hook, a call into a function of mine, with a comment that names the
 issue.
 Every line of mine in an upstream file is a possible conflict at the next rebase.
@@ -61,7 +61,8 @@ Every change in behaviour sits behind a switch, an environment variable that is 
 read once. `.github/gw2/SWITCHES.md` lists them, and Lint fails when it misses one the sources read.
 The two exceptions are in the Mac driver, behind registry values: native fullscreen,
 `NativeFullscreen`, which SWTOR on Mac's driver reads too (`docs/gw2/adr/0026`), and the monitor
-below a camera housing, `MonitorBelowHousing` (`docs/gw2/adr/0029`).
+below a camera housing, `MonitorBelowHousing` (`docs/gw2/adr/0029`). A click-through overlay window
+has neither: the window's own styles turn it on (`docs/gw2/adr/0033`).
 A fix to athei's or Wine's code without a switch goes into `UPSTREAM.md`'s second table.
 
 ## Read on

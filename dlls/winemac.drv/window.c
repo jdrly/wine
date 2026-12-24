@@ -28,6 +28,7 @@
 #include "config.h"
 #include "macdrv.h"
 #include "nativefs.h"  /* GW2 on Mac (jdrly/gw2-on-mac#548) */
+#include "overlay_window.h"  /* GW2 on Mac (jdrly/gw2-on-mac#592) */
 
 #include <IOKit/pwr_mgt/IOPMLib.h>
 
@@ -257,6 +258,7 @@ static void set_cocoa_window_properties(struct macdrv_win_data *data)
     macdrv_set_cocoa_window_state(data->cocoa_window, &state);
     if (state.minimized_valid)
         data->minimized = state.minimized;
+    sync_window_overlay(data); /* GW2 on Mac (jdrly/gw2-on-mac#592) */
 }
 
 
@@ -2709,6 +2711,7 @@ void macdrv_SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWOR
         if (data->cocoa_window)
         {
             sync_window_opacity(data, alpha, FALSE, flags);
+            sync_window_overlay(data); /* GW2 on Mac (jdrly/gw2-on-mac#592) */
             /* since layered attributes are now set, can now show the window */
             if ((NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_VISIBLE) && !data->on_screen)
                 show_window(data);

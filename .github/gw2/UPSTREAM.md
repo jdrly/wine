@@ -5,7 +5,7 @@ newer engine, so a rebase starts here, and so does `MOVING.md`. A change that ad
 line of mine in an upstream file changes its row in this file.
 
 My own files (`dlls/ntdll/unix/heat*`, `dlls/winemac.drv/gcmouse_scale.h`, `surface_frame.h`,
-`nativefs*.h`, `app_icon*.h`, `app_identity.h`, `dlls/mmdevapi/sessionnotify.h`) aren't listed. Issue numbers are in jdrly/gw2-on-mac. To list the hunks:
+`nativefs*.h`, `app_icon*.h`, `app_identity.h`, `overlay_window.h`, `dlls/mmdevapi/sessionnotify.h`) aren't listed. Issue numbers are in jdrly/gw2-on-mac. To list the hunks:
 
 ```zsh
 git diff ba2c1c0c41e HEAD -U0 -- dlls server include | grep -E '^(diff --git|@@)'
@@ -76,6 +76,9 @@ without its `WINE_HEAT_`, `WINE_MACDRV_` or `WINE_MAC_` prefix.
 | `dlls/winemac.drv/window.c` | `app_icon.h` after the debug channel, `set_app_icon` | Reads the exe's icon only when `WINE_MAC_APP_ICON` hasn't settled the process's (ADR 0030) | `APP_ICON` | #559 |
 | `dlls/winemac.drv/cocoa_app.m` | `app_icon_file.h` after `macdrv_set_application_icon` | Sets the application icon from a file, and says whether it had an image | `APP_ICON` | #559 |
 | `dlls/winemac.drv/cocoa_app.m` | `app_identity.h` after the debug channel, `transformProcessToForeground:` | Gives LaunchServices the name, the bundle and its identifier before the activation policy becomes regular, and puts the name into the Hide and Quit items (ADR 0031) | `APP_NAME`, `APP_BUNDLE`, `APP_BUNDLE_ID` | #564 |
+| `dlls/winemac.drv/window.c` | includes, `set_cocoa_window_properties`, `macdrv_SetLayeredWindowAttributes` | Tell the Cocoa window whether it is click-through and an overlay (`overlay_window.h`, ADR 0033) | none | #592 |
+| `dlls/winemac.drv/cocoa_window.m` | `overlay_window.h` after `WineWindow`'s class extension, `updateLayer`, `updateHasMetalViewExcluding:`, `updateForGLSubviews`, `WineMetalView`'s `isOpaque`, `needsTransparency` | The overlay's Metal view and window are clear, and the window surface isn't shown below them | none | #592 |
+| `dlls/winemac.drv/cocoa_window.m` | `orderBelow:orAbove:activate:`, `makeFocused:` | A click-through window neither activates its process nor gives it a Dock tile | none | #592 |
 | `dlls/winemac.drv/surface.c` | `struct macdrv_window_surface`, `macdrv_surface_flush`, `macdrv_surface_destroy` | Keeps the IOSurface front buffer for an equal frame, and counts flushes on the `macsurface` channel | `SURFACE` | #57 |
 | `dlls/mmdevapi/audiosessionmanager.c` | includes, `struct session_mgr`, `ASM_Release`, `ASM_RegisterSessionNotification`, `ASM_UnregisterSessionNotification`, `AudioSessionManager_Create` | Keeps the manager's session notifications through `sessionnotify.h`, a fix without a switch (the second table) | none | #387 |
 
@@ -95,3 +98,4 @@ mask only for by-name loads and unloads. The initializer runs with the caller's 
 | `dlls/ntdll/unix/loader.c`, `load_unixlib_by_name` and `dlls/ntdll/unix/virtual.c`, `NtQueryVirtualMemory` | Block server signals across allocation, path lookup, `dlopen`, symbol lookup, failure cleanup and unload for by-name loads (ADR 0020) | #304, #367 | at merge | no |
 | `dlls/ntdll/unix/server.c`, `init_wineserver_port`, `server_init_process_done`, `wine_server_send_mach_port`, `server_call_unlocked`, and `thread.c`, `abort_thread` | I lock the prefix's Mach queue from the first send through the reply for startup and D3DKMT. I close the lock fd on thread abort too (`heatmach.h`, ADR 0006) | #513 | at merge | no |
 | `dlls/mmdevapi/audiosessionmanager.c`, `ASM_RegisterSessionNotification`, `ASM_UnregisterSessionNotification`, `ASM_Release`, `AudioSessionManager_Create` | A session notification registers and unregisters with `S_OK` instead of `E_NOTIMPL`: the manager keeps a reference until the unregister or its own release (`sessionnotify.h`, the hook above). An unknown pointer gets `E_INVALIDARG`. No session event is sent. In `mmdevapi.dll`, a PE file of its own (ADR 0025). Its test is `test_session_notification` in `dlls/mmdevapi/tests/render.c`, which the fork doesn't build, and `tests/gw2/sessions.c` | #387 | at merge | athei: no. WineHQ: no, master `ecca8e75524` on 2026-11-26 |
+| `dlls/winemac.drv/window.c` and `cocoa_window.m`, the #592 hooks above | A top-level window with both `WS_EX_LAYERED` and `WS_EX_TRANSPARENT` lets the mouse through and gives its process no Dock tile. With `SetLayeredWindowAttributes`' attributes and a Metal view it also shows what is below its clear parts (`overlay_window.h`, ADR 0033) | #592 | at merge | athei: no |

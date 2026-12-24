@@ -130,6 +130,74 @@ layered() {
   return $bad
 }
 
+# jdrly/gw2-on-mac#592: layered.exe as an overlay such as Blish HUD's, over another process's window
+# (tests/gw2/layered.c). For each step the table has the driver's last overlay line, where a ? takes
+# any value and "none" means no line, the window a mouse-down hits, and whether the color there is the
+# lower window's green or another, the overlay's own content or its Metal view's black. In every step
+# but the first the overlay's window has to be on top, or a hit on the lower one says nothing. The
+# line has what Cocoa answers after the change: click_through, clear, ignoresMouseEvents, the window's
+# isOpaque and the Metal view's, -1 without one. native/app_overlay gets the hit from macOS, since the
+# wineserver hands a click on to the window below even without the driver. The overlay's process must
+# not have a Dock tile (activation policy 0) or be active until its window is an ordinary one, which
+# gives it the tile. Without a tile its policy is 1, or 2, which it has on GitHub's runner. The first
+# step has nothing over the lower window. Where its click or its color can't be had at all, the runner
+# doesn't allow it, and I warn and leave that column out.
+overlay() {
+  local log=$work/overlay.log name line_want hit_want pixel_want top_want line seen clicks clicks_want
+  integer bad=0 clicked=0 colored=0
+  clang -O2 -Wall -Werror -Wno-error=deprecated-declarations -o "$work/app_overlay" "$native/app_overlay.m" -framework AppKit
+  GW2_TEST_OVERLAY=$work/app_overlay GW2_TEST_WINEDEBUG=-all,trace+macdrv \
+    "$run" "$wine" "$work/overlay" "$exes/layered.exe" || bad=1
+  tr -d '\r' <"$work/overlay/layered.log" | grep -E 'gw2 test layered:|overlay win 0x' >"$log" || true
+  { print '### the overlay (#592)'; print '```'; cat "$log"; print '```' } | summary
+  (( bad == 0 )) || { error "layered.exe failed as an overlay"; return 1 }
+
+  # part <step>: the step's lines
+  part() { sed -n "/overlay: step $1\$/,/overlay: clicks /p" "$log" }
+  clicks=$(part lower | sed -n 's/.*overlay: clicks //p')
+  if [[ $clicks != 'own=0 lower=0' ]]; then clicked=1; else
+    print "::warning::the overlay: a synthesized click doesn't reach a Wine window here, so clicks are a check on my Mac" | summary
+  fi
+  if ! part lower | grep -F 'pixel=unknown' >/dev/null; then colored=1; else
+    print "::warning::the overlay: the screen's colors can't be read here, so they are a check on my Mac" | summary
+  fi
+  for name line_want hit_want pixel_want in \
+    lower none lower lower \
+    overlay '1 1 1 0 0' lower lower \
+    transparent-off '0 0 0 1 1' own other \
+    transparent-on '1 1 1 0 0' lower lower \
+    layered-off '0 0 0 1 1' own other \
+    layered-on '1 0 1 ? 1' lower other \
+    attributes '1 1 1 0 0' lower lower \
+    metal-off '1 0 1 1 -1' lower other \
+    normal none own other; do
+    line=$(part $name | sed -nE 's/.*overlay win .* click_through=(.*) clear=(.*) ignores_mouse=(.*) opaque=(.*) metal_opaque=(.*)$/\1 \2 \3 \4 \5/p' | tail -n 1)
+    seen=$(part $name | grep -F 'overlay: hit=' || true)
+    clicks=$(part $name | sed -n 's/.*overlay: clicks //p')
+    [[ ${line:-none} == ${~line_want} ]] ||
+      { error "the overlay, step $name: the driver has \"${line:-none}\", not \"$line_want\""; bad=1 }
+    [[ $seen == *" hit=$hit_want "* ]] ||
+      { error "the overlay, step $name: a mouse-down there has to hit the $hit_want window: ${seen:-nothing seen}"; bad=1 }
+    top_want=own
+    if [[ $name == lower ]]; then top_want=lower; fi
+    [[ $seen == *" top=$top_want "* ]] ||
+      { error "the overlay, step $name: the $top_want window has to be on top there: ${seen:-nothing seen}"; bad=1 }
+    if (( colored )) && [[ $seen != *" pixel=$pixel_want "* ]]; then
+      error "the overlay, step $name: the color has to be the $pixel_want window's: $seen"; bad=1
+    fi
+    clicks_want='own=0 lower=1'
+    if [[ $hit_want == own ]]; then clicks_want='own=1 lower=0'; fi
+    if (( clicked )) && [[ $clicks != $clicks_want ]]; then
+      error "the overlay, step $name: clicks $clicks, not $clicks_want"; bad=1
+    fi
+  done
+  part overlay | grep -E ' policy=[12] front=0 ' >/dev/null ||
+    { error "the overlay: showing it gave its process a Dock tile or made it active"; bad=1 }
+  part transparent-off | grep -F ' policy=0 ' >/dev/null ||
+    { error "the overlay: its process has no Dock tile once the window takes clicks"; bad=1 }
+  return $bad
+}
+
 # jdrly/gw2-on-mac#422: fullscreen.exe's popup covering the monitor (GW2's Windowed Fullscreen)
 # and, since #435, the same window borderless and maximized (GW2's Fullscreen as I take it), then
 # made see-through with UpdateLayeredWindow, then three maximized windows that must not qualify,
@@ -300,7 +368,8 @@ side app_icon app_icon
 side app_identity app_identity
 side layered layered
 collect || true
-# alone: it has to be the active application
+# alone, both: the overlay needs its place on the screen, and fullscreen has to be the active application
+step overlay overlay
 step fullscreen fullscreen
 
 (( failed == 0 ))
