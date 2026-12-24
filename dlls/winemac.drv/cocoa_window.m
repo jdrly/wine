@@ -1428,6 +1428,9 @@ static inline BOOL stage_manager_enabled(void)
         else
             level = NSNormalWindowLevel;
 
+        if (self.floating && self.clickThrough) /* GW2 on Mac (jdrly/gw2-on-mac#610) */
+            level = [self overlayDropped] ? NSNormalWindowLevel : NSFloatingWindowLevel;
+
         /* GW2 on Mac (jdrly/gw2-on-mac#422): the normal level in the Space */
         if (native_fullscreen && [self nfsOwnsFrame])
             return NSNormalWindowLevel;

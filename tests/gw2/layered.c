@@ -10,7 +10,9 @@
  * instead (jdrly/gw2-on-mac#592): a layered and transparent window with a Metal view, over a green
  * window of a second process of this program. It changes the styles step by step. In each step
  * app_overlay looks at the screen from outside Wine and clicks once, and the program prints how
- * many clicks each window got. tests/gw2/winemac.zsh compares all that with the driver's trace.
+ * many clicks each window got. The second process is the frontmost application, brought there by
+ * GW2_TEST_ACTIVATE, a Unix path to native/activate. In between Finder is, and the overlay must not
+ * float (jdrly/gw2-on-mac#610). tests/gw2/winemac.zsh compares all that with the driver's trace.
  *
  * Prints "gw2 test layered: passed" and exits 0 when every call succeeded, or names what failed
  * and exits 1. */
@@ -48,12 +50,21 @@ static void (*p_ReleaseMetalView)( UINT64 view );
 #define LOWER_CLASS L"gw2 test lower"
 #define LOWER_WIDTH 333 /* app_overlay knows the lower window by it */
 #define WM_CLICKS (WM_APP + 1)
+#define WM_ACTIVATE_APP (WM_APP + 2)
 #define OVERLAY_STYLE (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
 
 static LONG (WINAPI *p__wine_unix_spawnvp)( char *const argv[], int wait );
 static char *look_argv[5];
-static LONG look_status;
+static LONG spawn_status;
 static int clicks;
+
+static BOOL run_native( char **argv );
+
+static BOOL find_spawnvp( void )
+{
+    p__wine_unix_spawnvp = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "__wine_unix_spawnvp" );
+    return p__wine_unix_spawnvp != NULL;
+}
 
 /* both processes' windows: counts the clicks, and never comes to the front for one */
 static LRESULT CALLBACK click_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
@@ -62,6 +73,12 @@ static LRESULT CALLBACK click_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
     {
     case WM_LBUTTONDOWN: return ++clicks;
     case WM_CLICKS: return clicks;
+    case WM_ACTIVATE_APP:
+    {
+        char *argv[] = { getenv( "GW2_TEST_ACTIVATE" ), NULL };
+
+        return argv[0] && run_native( argv );
+    }
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     }
     return DefWindowProcW( hwnd, msg, wp, lp );
@@ -92,6 +109,7 @@ static int lower( void )
     HWND hwnd;
     MSG msg;
 
+    if (!find_spawnvp()) return fail( "finding __wine_unix_spawnvp" );
     if (!register_class( LOWER_CLASS, RGB( 0, 255, 0 ) )) return fail( "RegisterClass for the lower window" );
     if (!(hwnd = CreateWindowExW( WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, LOWER_CLASS, L"gw2 test lower",
                                   WS_POPUP, 300, 300, LOWER_WIDTH, 240, NULL, NULL, GetModuleHandleW( NULL ), NULL )))
@@ -101,10 +119,22 @@ static int lower( void )
     return 0;
 }
 
-static DWORD WINAPI look_thread( void *arg )
+static DWORD WINAPI spawn_thread( void *arg )
 {
-    look_status = p__wine_unix_spawnvp( look_argv, 1 );
+    spawn_status = p__wine_unix_spawnvp( arg, 1 );
     return 0;
+}
+
+/* runs a program outside Wine while this thread takes the window's messages, and returns whether it
+   exited with 0 */
+static BOOL run_native( char **argv )
+{
+    HANDLE thread = CreateThread( NULL, 0, spawn_thread, argv, 0, NULL );
+
+    if (!thread) return FALSE;
+    while (WaitForSingleObject( thread, 0 ) == WAIT_TIMEOUT) pump_for( 10 );
+    CloseHandle( thread );
+    return !spawn_status;
 }
 
 /* ends a step: app_overlay looks and clicks while this thread takes the window's messages, then the
@@ -112,14 +142,10 @@ static DWORD WINAPI look_thread( void *arg )
 static BOOL look( HWND lower_hwnd )
 {
     static int before, lower_before;
-    HANDLE thread;
     int now;
 
     pump_for( 700 );
-    if (!(thread = CreateThread( NULL, 0, look_thread, NULL, 0, NULL ))) return FALSE;
-    while (WaitForSingleObject( thread, 0 ) == WAIT_TIMEOUT) pump_for( 10 );
-    CloseHandle( thread );
-    if (look_status) return FALSE;
+    if (!run_native( look_argv )) return FALSE;
     pump_for( 500 );
     now = SendMessageW( lower_hwnd, WM_CLICKS, 0, 0 );
     printf( "gw2 test layered: overlay: clicks own=%d lower=%d\n", clicks - before, now - lower_before );
@@ -158,6 +184,7 @@ static UINT64 create_metal_view( HWND hwnd )
 
 static int overlay_steps( HWND lower_hwnd )
 {
+    char *native_argv[] = { look_argv[0], look_argv[1], look_argv[2], (char *)"native", NULL };
     HMODULE winemetal = LoadLibraryW( L"winemetal.dll" );
     UINT64 view;
     HWND hwnd;
@@ -167,6 +194,7 @@ static int overlay_steps( HWND lower_hwnd )
         return fail( "loading winemetal.dll" );
     if (!register_class( L"gw2 test overlay", RGB( 0, 0, 255 ) )) return fail( "RegisterClass for the overlay" );
 
+    if (!SendMessageW( lower_hwnd, WM_ACTIVATE_APP, 0, 0 )) return fail( "bringing the lower window's process to the front" );
     step( "lower" );
     if (!look( lower_hwnd )) return fail( "app_overlay" );
 
@@ -179,6 +207,13 @@ static int overlay_steps( HWND lower_hwnd )
     pump_for( 300 );
     if (!(view = create_metal_view( hwnd ))) return fail( "the overlay's Metal view" );
     raise_window( hwnd );
+    if (!look( lower_hwnd )) return fail( "app_overlay" );
+    raise_window( hwnd );
+
+    step( "native" );
+    if (!run_native( native_argv )) return fail( "app_overlay with a native window" );
+    step( "back" );
+    if (!SendMessageW( lower_hwnd, WM_ACTIVATE_APP, 0, 0 )) return fail( "bringing the lower window's process back" );
     if (!look( lower_hwnd )) return fail( "app_overlay" );
     raise_window( hwnd );
 
@@ -237,8 +272,7 @@ static int overlay( char *path )
     int i, ret;
 
     setvbuf( stdout, NULL, _IONBF, 0 ); /* the driver's trace goes to the same log */
-    if (!(p__wine_unix_spawnvp = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "__wine_unix_spawnvp" )))
-        return fail( "finding __wine_unix_spawnvp" );
+    if (!find_spawnvp()) return fail( "finding __wine_unix_spawnvp" );
     look_argv[0] = path;
     look_argv[1] = (char *)"450"; /* a point in both windows */
     look_argv[2] = (char *)"400";

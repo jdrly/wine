@@ -200,16 +200,21 @@ layered() {
 # isOpaque and the Metal view's, -1 without one. native/app_overlay gets the hit from macOS, since the
 # wineserver hands a click on to the window below even without the driver. The overlay's process must
 # not have a Dock tile (activation policy 0) or be active until its window is an ordinary one, which
-# gives it the tile. Without a tile its policy is 1, or 2, which it has on GitHub's runner. The first
-# step has nothing over the lower window. Where its click or its color can't be had at all, the runner
-# doesn't allow it, and I warn and leave that column out.
+# gives it the tile. Without a tile its policy is 1, or 2, which it has on GitHub's runner. The lower
+# window's process is the frontmost application, brought there by native/activate, or the overlay
+# wouldn't float (jdrly/gw2-on-mac#610). In step native Finder is, and the overlay has to be at the
+# normal level below a Mac window. In step back it has to float again, behind the lower window, which
+# has the same level. The first step has nothing over the lower window. Where its click or its color
+# can't be had at all, the runner doesn't allow it, and I warn and leave that column out.
 overlay() {
   local log=$work/overlay.log name line_want hit_want pixel_want top_want line seen clicks clicks_want
   integer bad=0 clicked=0 colored=0
   clang -O2 -Wall -Werror -Wno-error=deprecated-declarations -o "$work/app_overlay" "$native/app_overlay.m" -framework AppKit
-  GW2_TEST_OVERLAY=$work/app_overlay GW2_TEST_WINEDEBUG=-all,trace+macdrv \
+  clang -O2 -Wall -Werror -Wno-error=deprecated-declarations -o "$work/activate" "$native/activate.m" \
+    -framework AppKit -framework CoreServices
+  GW2_TEST_OVERLAY=$work/app_overlay GW2_TEST_ACTIVATE=$work/activate GW2_TEST_WINEDEBUG=-all,trace+macdrv \
     "$run" "$wine" "$work/overlay" "$exes/layered.exe" || bad=1
-  tr -d '\r' <"$work/overlay/layered.log" | grep -E 'gw2 test layered:|overlay win 0x' >"$log" || true
+  tr -d '\r' <"$work/overlay/layered.log" | grep -E 'gw2 test layered:|gw2 test fullscreen: activate:|overlay (win 0x|front )' >"$log" || true
   { print '### the overlay (#592)'; print '```'; cat "$log"; print '```' } | summary
   (( bad == 0 )) || { error "layered.exe failed as an overlay"; return 1 }
 
@@ -225,6 +230,7 @@ overlay() {
   for name line_want hit_want pixel_want in \
     lower none lower lower \
     overlay '1 1 1 0 0' lower lower \
+    back none lower lower \
     transparent-off '0 0 0 1 1' own other \
     transparent-on '1 1 1 0 0' lower lower \
     layered-off '0 0 0 1 1' own other \
@@ -240,7 +246,7 @@ overlay() {
     [[ $seen == *" hit=$hit_want "* ]] ||
       { error "the overlay, step $name: a mouse-down there has to hit the $hit_want window: ${seen:-nothing seen}"; bad=1 }
     top_want=own
-    if [[ $name == lower ]]; then top_want=lower; fi
+    if [[ $name == (lower|back) ]]; then top_want=lower; fi
     [[ $seen == *" top=$top_want "* ]] ||
       { error "the overlay, step $name: the $top_want window has to be on top there: ${seen:-nothing seen}"; bad=1 }
     if (( colored )) && [[ $seen != *" pixel=$pixel_want "* ]]; then
@@ -254,6 +260,12 @@ overlay() {
   done
   part overlay | grep -E ' policy=[12] front=0 ' >/dev/null ||
     { error "the overlay: showing it gave its process a Dock tile or made it active"; bad=1 }
+  for name in overlay back; do
+    [[ $(part $name) == *' level='<3->' '* ]] ||
+      { error "the overlay, step $name: it doesn't float while a Wine process is frontmost"; bad=1 }
+  done
+  part native | grep -F 'overlay: native: front=finder own=below level=0' >/dev/null ||
+    { error "the overlay: it has to be at level 0 below a Mac window while Finder is frontmost"; bad=1 }
   part transparent-off | grep -F ' policy=0 ' >/dev/null ||
     { error "the overlay: its process has no Dock tile once the window takes clicks"; bad=1 }
   return $bad
