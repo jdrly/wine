@@ -32,6 +32,7 @@
 WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
 
 #include "app_identity.h"  /* GW2 on Mac (jdrly/gw2-on-mac#564), needs the channel */
+#include "physical_keyboard.h"  /* GW2 on Mac (docs/gw2/adr/0034), needs the channel */
 
 static NSString* const WineAppWaitQueryResponseMode = @"WineAppWaitQueryResponseMode";
 
@@ -2846,6 +2847,8 @@ void macdrv_get_input_source_info(CFDataRef* uchr, CGEventSourceKeyboardType* ke
         TISInputSourceRef inputSourceLayout;
 
         inputSourceLayout = TISCopyCurrentKeyboardLayoutInputSource();
+        if (test_keyboard_layout) /* GW2 on Mac (docs/gw2/adr/0034) */
+            physical_use_test_layout(&inputSourceLayout);
         if (inputSourceLayout)
         {
             CFDataRef data = TISGetInputSourceProperty(inputSourceLayout,

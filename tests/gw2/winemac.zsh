@@ -111,6 +111,26 @@ app_identity() {
   return $bad
 }
 
+# docs/gw2/adr/0034: window.exe checks the keys of the Czech and the French layout, with
+# PhysicalKeyboard unset, where they are athei's, and on, where they are a US keyboard's by position
+# but type the same. The runner's own input source stays. The line it prints has to be there, since
+# window.exe passes without a look at the keys when it doesn't get the variable.
+physical_keyboard() {
+  local layout mode prefix
+  integer bad=0
+  for layout in Czech French; do
+    export WINE_MACDRV_TEST_KEYBOARD_LAYOUT=com.apple.keylayout.$layout
+    for mode in off on; do
+      prefix=$work/keyboard-$layout-$mode
+      GW2_TEST_KEYBOARD=$layout,$mode GW2_TEST_WINEDEBUG=-all,err+macdrv \
+        "$run" "$wine" "$prefix" "$exes/window.exe" || bad=1
+      tr -d '\r' <"$prefix/window.log" | grep -xF "gw2 test window: keyboard $layout,$mode: 0 wrong" | summary ||
+        { error "PhysicalKeyboard $mode: the keys of the $layout layout are wrong"; bad=1 }
+    done
+  done
+  return $bad
+}
+
 # test 12 of jdrly/gw2-on-mac#57: layered.exe's 600 frames, every third new, with the macsurface
 # channel on. The driver's line at the 600th flush has to say 400 skipped with
 # WINE_MACDRV_SURFACE=copy,skip, and 0 with copy and unset.
@@ -363,9 +383,10 @@ if ! grep -F 'gw2 test window: the Mac driver started' "$work/window.txt" >/dev/
   error "the Mac driver doesn't start here, and the other tests need it"
   exit 1
 fi
-# none of these three asks for the front, and each run has a prefix of its own
+# none of these four asks for the front, and each run has a prefix of its own
 side app_icon app_icon
 side app_identity app_identity
+side physical_keyboard physical_keyboard
 side layered layered
 collect || true
 # alone, both: the overlay needs its place on the screen, and fullscreen has to be the active application
