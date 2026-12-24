@@ -69,7 +69,8 @@ static void sync_window_overlay(struct macdrv_win_data *data)
         CALayer* layer = [self layer];
         BOOL clear = ((WineWindow*)[self window]).overlay;
 
-        if (clear == !layer.backgroundColor) return;
+        /* AppKit may have made a clear layer opaque again */
+        if (!clear && layer.backgroundColor) return;
         layer.backgroundColor = clear ? NULL : CGColorGetConstantColor(kCGColorBlack);
         layer.opaque = !clear;
     }
@@ -149,11 +150,16 @@ static WineMetalView* overlay_update_metal_views(NSView* view)
         [self updateOverlay:changed];
     }
 
-    /* A Metal view or a client view came, went, or was hidden or shown. */
+    /* A Metal view or a client view came, went, or was hidden or shown.  This is called while AppKit
+       is still adding or removing the view, when the view may have no window yet and its layer isn't
+       settled, so the update waits until AppKit is done. */
     - (void) overlayViewsChanged
     {
-        if (self.overlay && !self.closing)
-            [self updateOverlay:NO];
+        if (!self.overlay) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.overlay && !self.closing)
+                [self updateOverlay:NO];
+        });
     }
 
     /* orderBelow:orAbove:activate: returns whether the window is click-through, which must neither

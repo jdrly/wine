@@ -133,15 +133,17 @@ layered() {
 # jdrly/gw2-on-mac#592: layered.exe as an overlay such as Blish HUD's, over another process's window
 # (tests/gw2/layered.c). For each step the table has the driver's last overlay line, where a ? takes
 # any value and "none" means no line, the window a mouse-down hits, and whether the color there is the
-# lower window's green or another, the overlay's own content or its Metal view's black. The line has
-# what Cocoa answers after the change: click_through, clear, ignoresMouseEvents, the window's isOpaque
-# and the Metal view's, -1 without one. native/app_overlay gets the hit from macOS, since the
+# lower window's green or another, the overlay's own content or its Metal view's black. In every step
+# but the first the overlay's window has to be on top, or a hit on the lower one says nothing. The
+# line has what Cocoa answers after the change: click_through, clear, ignoresMouseEvents, the window's
+# isOpaque and the Metal view's, -1 without one. native/app_overlay gets the hit from macOS, since the
 # wineserver hands a click on to the window below even without the driver. The overlay's process must
-# not have a Dock tile (activation policy 1) or be active until its window is an ordinary one, which
-# gives it the tile (policy 0). The first step has nothing over the lower window. Where its click or
-# its color can't be had at all, the runner doesn't allow it, and I warn and leave that column out.
+# not have a Dock tile (activation policy 0) or be active until its window is an ordinary one, which
+# gives it the tile. Without a tile its policy is 1, or 2, which it has on GitHub's runner. The first
+# step has nothing over the lower window. Where its click or its color can't be had at all, the runner
+# doesn't allow it, and I warn and leave that column out.
 overlay() {
-  local log=$work/overlay.log name line_want hit_want pixel_want line seen clicks clicks_want
+  local log=$work/overlay.log name line_want hit_want pixel_want top_want line seen clicks clicks_want
   integer bad=0 clicked=0 colored=0
   clang -O2 -Wall -Werror -Wno-error=deprecated-declarations -o "$work/app_overlay" "$native/app_overlay.m" -framework AppKit
   GW2_TEST_OVERLAY=$work/app_overlay GW2_TEST_WINEDEBUG=-all,trace+macdrv \
@@ -176,6 +178,10 @@ overlay() {
       { error "the overlay, step $name: the driver has \"${line:-none}\", not \"$line_want\""; bad=1 }
     [[ $seen == *" hit=$hit_want "* ]] ||
       { error "the overlay, step $name: a mouse-down there has to hit the $hit_want window: ${seen:-nothing seen}"; bad=1 }
+    top_want=own
+    if [[ $name == lower ]]; then top_want=lower; fi
+    [[ $seen == *" top=$top_want "* ]] ||
+      { error "the overlay, step $name: the $top_want window has to be on top there: ${seen:-nothing seen}"; bad=1 }
     if (( colored )) && [[ $seen != *" pixel=$pixel_want "* ]]; then
       error "the overlay, step $name: the color has to be the $pixel_want window's: $seen"; bad=1
     fi
@@ -185,7 +191,7 @@ overlay() {
       error "the overlay, step $name: clicks $clicks, not $clicks_want"; bad=1
     fi
   done
-  part overlay | grep -F ' policy=1 front=0 ' >/dev/null ||
+  part overlay | grep -E ' policy=[12] front=0 ' >/dev/null ||
     { error "the overlay: showing it gave its process a Dock tile or made it active"; bad=1 }
   part transparent-off | grep -F ' policy=0 ' >/dev/null ||
     { error "the overlay: its process has no Dock tile once the window takes clicks"; bad=1 }

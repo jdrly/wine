@@ -133,7 +133,8 @@ static void step( const char *name )
     printf( "gw2 test layered: overlay: step %s\n", name );
 }
 
-/* orders the window in again, above the lower one, which a click may have brought up */
+/* orders the window in again, above the lower one: a click may have brought that up, and the driver
+   puts a new topmost window behind the other topmost ones */
 static void raise_window( HWND hwnd )
 {
     step( "raise" );
@@ -177,6 +178,7 @@ static int overlay_steps( HWND lower_hwnd )
     if (!SetLayeredWindowAttributes( hwnd, 0, 255, LWA_ALPHA )) return fail( "SetLayeredWindowAttributes" );
     pump_for( 300 );
     if (!(view = create_metal_view( hwnd ))) return fail( "the overlay's Metal view" );
+    raise_window( hwnd );
     if (!look( lower_hwnd )) return fail( "app_overlay" );
     raise_window( hwnd );
 
@@ -203,6 +205,7 @@ static int overlay_steps( HWND lower_hwnd )
 
     step( "attributes" );
     if (!SetLayeredWindowAttributes( hwnd, 0, 255, LWA_ALPHA )) return fail( "SetLayeredWindowAttributes again" );
+    raise_window( hwnd );
     if (!look( lower_hwnd )) return fail( "app_overlay" );
     raise_window( hwnd );
 
@@ -218,6 +221,7 @@ static int overlay_steps( HWND lower_hwnd )
     ShowWindow( hwnd, SW_SHOWNOACTIVATE );
     pump_for( 300 );
     if (!(view = create_metal_view( hwnd ))) return fail( "the normal window's Metal view" );
+    raise_window( hwnd );
     if (!look( lower_hwnd )) return fail( "app_overlay" );
     p_ReleaseMetalView( view );
     if (!DestroyWindow( hwnd )) return fail( "DestroyWindow for the normal window" );

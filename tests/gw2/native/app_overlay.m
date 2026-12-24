@@ -5,14 +5,16 @@
  *
  * The wineserver sends a mouse message for a click-through window on to the window below it, even
  * without the driver's part, so what a program receives doesn't show which window macOS hit. This
- * asks macOS from outside Wine: which window a mouse-down at the point would hit, the parent's
- * activation policy and whether it is frontmost, and the color on the screen. Then it clicks there.
+ * asks macOS from outside Wine: which window a mouse-down at the point would hit, which one is on top
+ * there, the parent's activation policy and whether it is frontmost, and the color on the screen. Then
+ * it clicks there. A window that lets clicks through and is clear looks like none at all, so only the
+ * one on top shows that it is on the screen.
  * A system may refuse a process without its privacy permission the click or the color. layered.exe's
  * first step, with nothing over the lower window, tells tests/gw2/winemac.zsh whether this one does.
  *
- * Prints one line: "gw2 test layered: overlay: hit=own|lower|other|none policy=<NSApplication's
- * number, or -1> front=0|1 pixel=lower|other|unknown click=posted|refused". Exits 0 unless it can't
- * ask at all. */
+ * Prints one line: "gw2 test layered: overlay: hit=own|lower|other|none top=own|lower|none
+ * policy=<NSApplication's number, or -1> front=0|1 pixel=lower|other|unknown click=posted|refused".
+ * Exits 0 unless it can't ask at all. */
 #import <AppKit/AppKit.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +37,25 @@ static const char *hit( CGPoint point, int lower_width )
         return "lower";
     printf( "gw2 test layered: overlay: hit %s\n", [[info description] UTF8String] );
     return "other";
+}
+
+/* the first of the two windows in macOS's list of those on the screen, which goes from front to back */
+static const char *top( CGPoint point, int lower_width )
+{
+    NSArray *windows = [(NSArray *)CGWindowListCopyWindowInfo( kCGWindowListOptionOnScreenOnly, kCGNullWindowID )
+                        autorelease];
+
+    for (NSDictionary *info in windows)
+    {
+        CGRect bounds;
+
+        if (!CGRectMakeWithDictionaryRepresentation( (CFDictionaryRef)info[(NSString *)kCGWindowBounds], &bounds ) ||
+            !CGRectContainsPoint( bounds, point ))
+            continue;
+        if ([info[(NSString *)kCGWindowOwnerPID] intValue] == getppid()) return "own";
+        if (bounds.size.width == lower_width) return "lower";
+    }
+    return "none";
 }
 
 /* the lower window is green, the overlay's own content and the Metal view's background aren't */
@@ -83,7 +104,7 @@ int main( int argc, char **argv )
     {
         NSRunningApplication *parent;
         CGPoint point;
-        const char *hit_window, *color;
+        const char *hit_window, *top_window, *color;
         int policy, front;
 
         if (argc != 4) return 2;
@@ -95,9 +116,10 @@ int main( int argc, char **argv )
         policy = parent ? (int)parent.activationPolicy : -1;
         front = parent.active;
         hit_window = hit( point, atoi( argv[3] ) );
+        top_window = top( point, atoi( argv[3] ) );
         color = pixel( point );
-        printf( "gw2 test layered: overlay: hit=%s policy=%d front=%d pixel=%s click=%s\n", hit_window,
-                policy, front, color, click( point ) );
+        printf( "gw2 test layered: overlay: hit=%s top=%s policy=%d front=%d pixel=%s click=%s\n",
+                hit_window, top_window, policy, front, color, click( point ) );
         return 0;
     }
 }

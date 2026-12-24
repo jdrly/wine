@@ -24,6 +24,8 @@ So the driver treats a top-level window by its two styles, and by nothing else:
 - **It follows the window.** Clearing a style, or losing the last Metal view, puts back the opaque
   window and views and the window surface. A window that takes clicks again gets its process a Dock
   tile, without activating it.
+- **A Metal view that comes or goes counts one turn of the main queue later.** The driver hears of it
+  while AppKit is still at work on the view, and on GitHub's runner a new view then said it was opaque.
 - **I never take a Dock tile away.** A process that already had one keeps it, since other windows
   of it may need it.
 - **Without the Dock tile the process still gets the driver's activity against App Nap**, which
@@ -51,10 +53,10 @@ So the driver treats a top-level window by its two styles, and by nothing else:
   jdrly/gw2-on-mac#593 keeps my app from offering the two together.
 - `tests/gw2/layered.c` puts such an overlay over a window of a second process and changes the
   styles step by step. `tests/gw2/native/app_overlay.m` asks macOS which window a click would hit
-  there, clicks, and reads the color. The Metal view comes from the call DXMT uses, without a GPU,
-  since the engine's Vulkan finds no device on GitHub's runner. Nothing presents to it, so the test
-  covers the views and not a renderer's alpha. How Blish HUD looks over the game is a check on my
-  Mac.
+  there and which one is on top, clicks, and reads the color. The Metal view comes from the call DXMT
+  uses, without a GPU, since the engine's Vulkan finds no device on GitHub's runner. Nothing presents
+  to it, so the test covers the views and not a renderer's alpha. How Blish HUD looks over the game is
+  a check on my Mac.
 
 ## Alternatives I rejected
 
