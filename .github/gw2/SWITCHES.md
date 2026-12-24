@@ -17,7 +17,7 @@ switch its file doesn't have. Issue numbers are in jdrly/gw2-on-mac.
 Lint holds this table to the sources: a `getenv` of a `WINE_HEAT_*`, `WINE_MACDRV_*` or
 `WINE_MAC_*` name without a row fails it, and so does a row whose name nothing reads.
 
-Two options of mine are registry values and no variables. The first is `NativeFullscreen` under
+Three options of mine are registry values and no variables. The first is `NativeFullscreen` under
 `HKCU\Software\Wine\AppDefaults\<exe>\Mac Driver` or `HKCU\Software\Wine\Mac Driver`, `y`, `t` or
 `1` for on, off unless set. The Mac driver reads it once in `setup_options()`, and with it on moves
 the game's borderless window that covers a screen into a fullscreen Space of its own
@@ -29,6 +29,11 @@ unless set and read at the same place. It holds for the whole prefix, so I don't
 `AppDefaults` key. With it on, the monitor of a display with a camera housing starts below the
 housing, where a fullscreen Space starts, and its modes are that much shorter (`nativefs_display.h`,
 #548, ADR 0029). A display without a housing stays as it is.
+
+The third is `PhysicalKeyboard`, with the same keys and values as `NativeFullscreen`, off unless set
+and read at the same place. With it on, a key has the virtual-key code and the name of its position
+on a US keyboard, and still types what the current layout has there (`physical_keyboard.h`, ADR
+0034). SWTOR on Mac writes it for `swtor.exe`. GW2 on Mac doesn't write it.
 
 `WINE_MACDRV_VIEW`, `WINE_MACDRV_CLIP`, `WINE_MACDRV_CALL`, `WINE_MACDRV_DRAIN` (#62),
 `WINE_WIN32U_SETCURSOR` and `WINE_WIN32U_PEEK_YIELD` (#61) are gone since 2026-11-27, with my
@@ -57,6 +62,7 @@ housing, where a fullscreen Space starts, and its modes are that much shorter (`
 | `WINE_MACDRV_SURFACE` | `macdrv_main.c`, `surface.c` | `copy`, `copy,skip` | off | `copy` uses Mach9's own double-buffered IOSurface copy. `copy,skip` also skips handing over an identical frame when the shape is unchanged | #57, #503 |
 | `WINE_MACDRV_MOUSE_SCALE` | `macdrv_main.c`, `cocoa_gcmouse.m` | a number above 0 and up to 100, digits and a point | `1` | A factor on a GameController mouse's counts, for the game's mouse-look | #59 |
 | `WINE_MACDRV_FAKE_HOUSING` | `macdrv_main.c`, `nativefs_display.h` | a whole number from 1 to 200 | off | Only the tests set it. With `MonitorBelowHousing` on, every screen counts as one with a camera housing and a safe area inset of that many points. Without that option it does nothing | #548 |
+| `WINE_MACDRV_TEST_KEYBOARD_LAYOUT` | `macdrv_main.c`, `physical_keyboard.h` | the input source ID of an installed keyboard layout, `com.apple.keylayout.Czech` for instance | off, the current layout | Only the tests set it. A thread starts with that layout, and the system's input source stays. If no such layout is installed, I log it and use the current one | ADR 0034 |
 | `WINE_MAC_APP_ICON` | `app_icon.h`, `window.c`, `app_icon_file.h` | `bundle`, or an absolute path to an `.icns` or another image | the exe's Windows icon | The process's icon in the Dock and Cmd+Tab. `bundle` keeps the one of the bundle it runs from, a path takes that file's image. If the file has no image I can read, I log it and use the exe's. It acts in every process that has it (ADR 0030) | #559 |
 | `WINE_MAC_APP_NAME` | `app_identity.h`, `cocoa_app.m` | a name in UTF-8 | the loader's | The process's display name in LaunchServices, which Cmd+Tab shows, and the name in the Hide and Quit items of the application menu. The Dock doesn't take it from here but from `WINE_MAC_APP_BUNDLE`. It acts in every process that has it, as the next two do (ADR 0031) | #564 |
 | `WINE_MAC_APP_BUNDLE` | `app_identity.h` | an absolute path to an `.app` folder I can read and search | the loader's | The process's bundle in LaunchServices, set before the activation policy. The Dock shows the folder's name without `.app`. I log any other path and ignore it together with `WINE_MAC_APP_BUNDLE_ID` (ADR 0031) | #564 |

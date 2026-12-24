@@ -300,6 +300,8 @@ static const struct {
     { 0x02DD,                   "DOUBLE ACUTE ACCENT" },
 };
 
+#include "physical_keyboard.h"  /* GW2 on Mac (docs/gw2/adr/0034), needs default_map */
+
 
 static Boolean char_matches_string(WCHAR wchar, UniChar *string, CollatorRef collatorRef)
 {
@@ -698,6 +700,12 @@ void macdrv_compute_keyboard_layout(struct macdrv_thread_data *thread_data)
         DWORD temp = thread_data->keyc2scan[kVK_ANSI_Grave];
         thread_data->keyc2scan[kVK_ANSI_Grave] = thread_data->keyc2scan[kVK_ISO_Section];
         thread_data->keyc2scan[kVK_ISO_Section] = temp;
+    }
+
+    if (physical_keyboard) /* GW2 on Mac (docs/gw2/adr/0034) */
+    {
+        physical_map_vkeys(thread_data);
+        return;
     }
 
     uchr = (const UCKeyboardLayout*)CFDataGetBytePtr(thread_data->keyboard_layout_uchr);
@@ -1188,6 +1196,10 @@ INT macdrv_GetKeyNameText(LONG lparam, LPWSTR buffer, INT size)
             unsigned int vkey;
             int i;
 
+            if (physical_keyboard && /* GW2 on Mac (docs/gw2/adr/0034) */
+                (len = physical_key_name(thread_data->keyc2vkey[keyc], buffer, size)))
+                return len;
+
             uchr = (const UCKeyboardLayout*)CFDataGetBytePtr(thread_data->keyboard_layout_uchr);
             status = UCKeyTranslate(uchr, keyc, kUCKeyActionDisplay, 0, thread_data->keyboard_type,
                                     0, &deadKeyState, size - 1, &len, (UniChar*)buffer);
@@ -1391,6 +1403,9 @@ UINT macdrv_MapVirtualKeyEx(UINT wCode, UINT wMapType, HKL hkl)
             if (!wCode ||
                 (VK_PRIOR <= wCode && wCode <= VK_HELP) ||
                 (VK_F1 <= wCode && wCode <= VK_F24))
+                break;
+
+            if (physical_keyboard && (ret = physical_key_char(wCode))) /* GW2 on Mac (docs/gw2/adr/0034) */
                 break;
 
             if (!thread_data || !thread_data->keyboard_layout_uchr)

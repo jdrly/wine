@@ -8,8 +8,17 @@
  *
  * Prints whether it did. Without the driver that is all, and it passes. With it, the window has to
  * be made, shown and destroyed. Prints "gw2 test window: passed", or names what failed and exits 1.
- * The answer decides whether the Mac driver's window tests run on GitHub's runner or on my Mac. */
+ * The answer decides whether the Mac driver's window tests run on GitHub's runner or on my Mac.
+ *
+ * With GW2_TEST_KEYBOARD=<layout>,<on or off> it also checks the keys of that Mac layout, Czech or
+ * French, with the Mac driver's PhysicalKeyboard option on or unset (docs/gw2/adr/0034). The driver
+ * has to have the layout from WINE_MACDRV_TEST_KEYBOARD_LAYOUT. on writes PhysicalKeyboard=y under
+ * HKCU\Software\Wine\AppDefaults\window.exe\Mac Driver before anything loads the driver, which reads it
+ * once. The tables below have each key's virtual-key code and name for both. What it types is the
+ * layout's either way. */
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <windows.h>
 
 static int fail( const char *what )
@@ -18,12 +27,165 @@ static int fail( const char *what )
     return 1;
 }
 
+struct key
+{
+    UINT scan;
+    UINT vkey[2];         /* with the option unset and on, 0 for one I don't check */
+    const WCHAR *name[2]; /* the same */
+    WCHAR plain, shifted; /* what it types, 0 for a dead key */
+    WCHAR with_e;         /* a dead key's letter with an e after it, 0 for any other key */
+};
+
+/* Czech is QWERTZ, and its number row types digits only with Shift */
+static const struct key czech[] =
+{
+    { 0x02, { '1', '1' }, { L"+", L"1" }, '+', '1' },
+    { 0x03, { '2', '2' }, { L"\x011b", L"2" }, 0x011b, '2' },
+    { 0x0b, { '0', '0' }, { L"\x00e9", L"0" }, 0x00e9, '0' },
+    { 0x0d, { 0, VK_OEM_PLUS }, { NULL, L"=" }, 0, 0, 0x00e9 },
+    { 0x10, { 'Q', 'Q' }, { L"Q", L"Q" }, 'q', 'Q' },
+    { 0x15, { 'Z', 'Y' }, { L"Z", L"Y" }, 'z', 'Z' },
+    { 0x2c, { 'Y', 'Z' }, { L"Y", L"Z" }, 'y', 'Y' },
+    { 0 }
+};
+
+/* French is AZERTY, with M where a US keyboard has the semicolon */
+static const struct key french[] =
+{
+    { 0x02, { '1', '1' }, { L"&", L"1" }, '&', '1' },
+    { 0x03, { '2', '2' }, { L"\x00e9", L"2" }, 0x00e9, '2' },
+    { 0x10, { 'A', 'Q' }, { L"A", L"Q" }, 'a', 'A' },
+    { 0x11, { 'Z', 'W' }, { L"Z", L"W" }, 'z', 'Z' },
+    { 0x1a, { 0, VK_OEM_4 }, { NULL, L"[" }, 0, 0, 0x00ea },
+    { 0x1e, { 'Q', 'A' }, { L"Q", L"A" }, 'q', 'Q' },
+    { 0x27, { 'M', VK_OEM_1 }, { L"M", L";" }, 'm', 'M' },
+    { 0 }
+};
+
+/* what the key types, negative for a dead key */
+static int type_key( UINT vkey, UINT scan, BOOL shift, WCHAR *typed )
+{
+    BYTE state[256] = { 0 };
+    WCHAR buffer[8] = { 0 };
+    int len;
+
+    if (shift) state[VK_SHIFT] = state[VK_LSHIFT] = 0x80;
+    len = ToUnicode( vkey, scan, state, buffer, ARRAYSIZE(buffer), 0 );
+    *typed = buffer[0];
+    return len;
+}
+
+static int check( const char *what, UINT scan, UINT got, UINT want )
+{
+    if (got == want) return 0;
+    printf( "gw2 test window: scan code %#x: %s is %#x, not %#x\n", scan, what, got, want );
+    return 1;
+}
+
+static int check_name( UINT scan, const WCHAR *want )
+{
+    WCHAR name[32] = { 0 };
+    int len = GetKeyNameTextW( scan << 16, name, ARRAYSIZE(name) );
+
+    if (len == lstrlenW( want ) && !lstrcmpW( name, want )) return 0;
+    printf( "gw2 test window: scan code %#x: the name has %d characters and starts with %#x, not %d and %#x\n",
+            scan, len, name[0], lstrlenW( want ), want[0] );
+    return 1;
+}
+
+/* Before the window is shown and takes messages: one of them could be the driver's own about the
+   system's layout, which would replace the tests'. */
+static int check_keys( const struct key *keys, BOOL on )
+{
+    const struct key *key;
+    int bad = 0;
+
+    for (key = keys; key->scan; key++)
+    {
+        UINT scan = key->scan, vkey = MapVirtualKeyW( scan, MAPVK_VSC_TO_VK ), label;
+        WCHAR typed;
+        int len;
+
+        if (key->vkey[on]) bad += check( "the virtual-key code", scan, vkey, key->vkey[on] );
+        bad += check( "the scan code back", scan, MapVirtualKeyW( vkey, MAPVK_VK_TO_VSC ), scan );
+        if (key->name[on]) bad += check_name( scan, key->name[on] );
+
+        label = MapVirtualKeyW( vkey, MAPVK_VK_TO_CHAR );
+        if (on) bad += check( "the label", scan, label, key->name[1][0] );
+        else if (!key->with_e)
+            bad += check( "the label", scan, label, LOWORD(CharUpperW( (WCHAR *)(ULONG_PTR)key->plain )) );
+
+        len = type_key( vkey, scan, FALSE, &typed );
+        bad += check( "the typed length", scan, len, key->with_e ? -1 : 1 );
+        if (key->with_e)
+        {
+            len = type_key( 'E', 0x12, FALSE, &typed );
+            bad += check( "the typed length with an e", scan, len, 1 );
+            bad += check( "the typed character with an e", scan, typed, key->with_e );
+            continue;
+        }
+        bad += check( "the typed character", scan, typed, key->plain );
+        len = type_key( vkey, scan, TRUE, &typed );
+        bad += check( "the length with Shift", scan, len, 1 );
+        bad += check( "the character with Shift", scan, typed, key->shifted );
+        bad += check( "VkKeyScan", scan, (WORD)VkKeyScanW( key->plain ), vkey );
+        bad += check( "VkKeyScan with Shift", scan, (WORD)VkKeyScanW( key->shifted ), vkey | 0x100 );
+    }
+
+    /* the same in any layout: two keys that aren't character keys, and with the option on the
+       two keys whose Mac key codes an ISO keyboard swaps */
+    bad += check( "Return", 0x1c, MapVirtualKeyW( 0x1c, MAPVK_VSC_TO_VK ), VK_RETURN );
+    bad += check_name( 0x1c, L"Return" );
+    bad += check( "F1", 0x3b, MapVirtualKeyW( 0x3b, MAPVK_VSC_TO_VK ), VK_F1 );
+    bad += check_name( 0x3b, L"F1" );
+    if (on)
+    {
+        bad += check( "the key left of 1", 0x29, MapVirtualKeyW( 0x29, MAPVK_VSC_TO_VK ), VK_OEM_3 );
+        bad += check_name( 0x29, L"`" );
+        bad += check( "the extra ISO key", 0x56, MapVirtualKeyW( 0x56, MAPVK_VSC_TO_VK ), VK_OEM_102 );
+        bad += check_name( 0x56, L"\\" );
+    }
+    return bad;
+}
+
+static int set_physical_keyboard( void )
+{
+    HKEY key;
+    LONG err = RegCreateKeyExW( HKEY_CURRENT_USER, L"Software\\Wine\\AppDefaults\\window.exe\\Mac Driver", 0,
+                                NULL, 0, KEY_SET_VALUE, NULL, &key, NULL );
+
+    if (!err)
+    {
+        err = RegSetValueExW( key, L"PhysicalKeyboard", 0, REG_SZ, (const BYTE *)L"y", sizeof(L"y") );
+        RegCloseKey( key );
+    }
+    if (!err) return 0;
+    SetLastError( err );
+    return fail( "writing PhysicalKeyboard" );
+}
+
 int main( void )
 {
+    const char *keyboard = getenv( "GW2_TEST_KEYBOARD" );
+    const struct key *keys = NULL;
+    BOOL on = FALSE;
     WNDCLASSW cls = { .lpfnWndProc = DefWindowProcW, .lpszClassName = L"gw2 test window" };
     DWORD start;
     HWND hwnd;
     MSG msg;
+
+    if (keyboard)
+    {
+        if (!strncmp( keyboard, "Czech,", 6 )) keys = czech;
+        else if (!strncmp( keyboard, "French,", 7 )) keys = french;
+        on = keys && !strcmp( strchr( keyboard, ',' ), ",on" );
+        if (!keys || (!on && strcmp( strchr( keyboard, ',' ), ",off" )))
+        {
+            printf( "gw2 test window: I don't know GW2_TEST_KEYBOARD=%s\n", keyboard );
+            return 1;
+        }
+        if (on && set_physical_keyboard()) return 1;
+    }
 
     cls.hInstance = GetModuleHandleW( NULL );
     if (!RegisterClassW( &cls )) return fail( "RegisterClass" );
@@ -38,6 +200,13 @@ int main( void )
     }
     printf( "gw2 test window: the Mac driver started\n" );
     if (!hwnd) return fail( "CreateWindowEx" );
+    if (keys)
+    {
+        int bad = check_keys( keys, on );
+
+        printf( "gw2 test window: keyboard %s: %d wrong\n", keyboard, bad );
+        if (bad) return 1;
+    }
     ShowWindow( hwnd, SW_SHOWNORMAL );
     if (!UpdateWindow( hwnd )) return fail( "UpdateWindow" );
     for (start = GetTickCount(); GetTickCount() - start < 250;)

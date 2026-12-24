@@ -61,6 +61,8 @@ double gcmouse_scale = 1;  /* WINE_MACDRV_MOUSE_SCALE, see setup_options */
 bool native_fullscreen = false;  /* NativeFullscreen, see setup_options */
 bool monitor_below_housing = false;  /* MonitorBelowHousing, see setup_options */
 int fake_housing = 0;  /* WINE_MACDRV_FAKE_HOUSING, see setup_options */
+bool physical_keyboard = false;  /* PhysicalKeyboard, see setup_options */
+const char *test_keyboard_layout = NULL;  /* WINE_MACDRV_TEST_KEYBOARD_LAYOUT, see setup_options */
 /* Where the input method window goes, in client coordinates of the focus
    window, for a program that never places it; unset by default. */
 bool ime_fallback_position_set = false;
@@ -387,6 +389,12 @@ static void setup_options(void)
        a fullscreen Space of its own (nativefs.h). My app writes it for Gw2-64.exe. */
     if (!get_config_key(hkey, appkey, "NativeFullscreen", buffer, sizeof(buffer)))
         native_fullscreen = IS_OPTION_TRUE(buffer[0]);
+
+    /* GW2 on Mac (docs/gw2/adr/0034): a key has the virtual-key code and the name of its position
+       on a US keyboard (physical_keyboard.h). SWTOR on Mac writes it for swtor.exe. */
+    if (!get_config_key(hkey, appkey, "PhysicalKeyboard", buffer, sizeof(buffer)))
+        physical_keyboard = IS_OPTION_TRUE(buffer[0]);
+    test_keyboard_layout = getenv("WINE_MACDRV_TEST_KEYBOARD_LAYOUT");
 
     /* "x,y" */
     if (!get_config_key(hkey, appkey, "IMEFallbackPosition", buffer, sizeof(buffer)))
