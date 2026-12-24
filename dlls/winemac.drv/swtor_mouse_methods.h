@@ -85,8 +85,15 @@
 
     - (void) swtorMouseUpdate
     {
-        BOOL want = [self swtorMouseWantsRelative];
+        BOOL want;
 
+        /* A warp brings the pointer over a window without a mouse move, so the program can hide the
+           cursor before the driver knows the window. */
+        if (!lastTargetWindow && clientWantsCursorHidden && [NSApp isActive] &&
+            (lastTargetWindow = [self wineWindowUnderPoint:[NSEvent mouseLocation]]))
+            [self updateCursorLocationAssistance];
+
+        want = [self swtorMouseWantsRelative];
         if (want && !swtor_mouse_relative) [self swtorMouseBegin];
         else if (!want) [self swtorMouseEnd];
     }
@@ -120,7 +127,8 @@
         for (NSNotificationName name in @[NSWindowWillCloseNotification, NSWindowWillMiniaturizeNotification,
                                           NSWindowDidMiniaturizeNotification])
             [nc addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note){
-                if ([note object] == lastTargetWindow) [self swtorMouseEnd];
+                /* the driver's own observer may have cleared lastTargetWindow by now */
+                if (!lastTargetWindow || [note object] == lastTargetWindow) [self swtorMouseEnd];
             }];
         [[[NSWorkspace sharedWorkspace] notificationCenter]
             addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil queue:nil
@@ -224,8 +232,14 @@
 
         __atomic_add_fetch(&swtor_mouse_queued, 1, __ATOMIC_SEQ_CST);
         OnMainThreadAsync(^{
-            [[WineApplicationController sharedController] setCursorPosition:cgpoint_mac_from_win(pos)];
-            __atomic_sub_fetch(&swtor_mouse_queued, 1, __ATOMIC_SEQ_CST);
+            @try
+            {
+                [[WineApplicationController sharedController] setCursorPosition:cgpoint_mac_from_win(pos)];
+            }
+            @finally
+            {
+                __atomic_sub_fetch(&swtor_mouse_queued, 1, __ATOMIC_SEQ_CST);
+            }
         });
         return TRUE;
     }

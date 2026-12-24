@@ -17,7 +17,7 @@ switch its file doesn't have. Issue numbers are in jdrly/gw2-on-mac.
 Lint holds this table to the sources: a `getenv` of a `WINE_HEAT_*`, `WINE_MACDRV_*` or
 `WINE_MAC_*` name without a row fails it, and so does a row whose name nothing reads.
 
-Three options of mine are registry values and no variables. The first is `NativeFullscreen` under
+Four options of mine are registry values and no variables. The first is `NativeFullscreen` under
 `HKCU\Software\Wine\AppDefaults\<exe>\Mac Driver` or `HKCU\Software\Wine\Mac Driver`, `y`, `t` or
 `1` for on, off unless set. The Mac driver reads it once in `setup_options()`, and with it on moves
 the game's borderless window that covers a screen into a fullscreen Space of its own
