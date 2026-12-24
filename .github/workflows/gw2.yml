@@ -85,6 +85,9 @@
 #   tests/gw2/native/app_icon.zsh tests WINE_MAC_APP_ICON natively, the choice in window.c and the
 #   Cocoa side with AppKit, and window.exe under the engine with my winemac.so has the driver read
 #   the exe's icon only when the variable is unset or names no image (jdrly/gw2-on-mac#559).
+#   tests/gw2/native/app_identity.zsh tests WINE_MAC_APP_NAME, _BUNDLE and _BUNDLE_ID natively on
+#   the driver's own transformProcessToForeground:, and window.exe under the engine has the driver
+#   complain about a missing bundle and not about a good one (jdrly/gw2-on-mac#564).
 #   leftover.exe leaves a process behind, and tests/gw2/run.zsh has to fail its run, name the
 #   process and end it (jdrly/gw2-on-mac#128). rundll.exe has rundll32 call the entry point of a
 #   stand-in for arcdps's d3d11.dll: it has to fail with Wine's default order and pass with the app's
@@ -1200,6 +1203,44 @@ jobs:
             if (( (reads > 0) != exe || (errors > 0) != err )); then
               echo "::error::WINE_MAC_APP_ICON $mode: the exe's icon has to be $( ((exe)) && echo read || echo "left alone"), with $( ((err)) && echo a || echo no) complaint"
               cat "$RUNNER_TEMP/app-icon-$mode.log"
+              status=1
+            fi
+          done
+          exit "$status"
+      # jdrly/gw2-on-mac#564: WINE_MAC_APP_NAME, WINE_MAC_APP_BUNDLE and WINE_MAC_APP_BUNDLE_ID,
+      # natively: transformProcessToForeground: cut out of cocoa_app.m, with stand-ins for NSApp and
+      # LaunchServices, and once on the runner's LaunchServices. It leaves "Guild Wars 2.app" for
+      # the next step
+      - name: The app's name and bundle, natively
+        if: matrix.lane == 'window' && env.RUN_WINEMAC == '1'
+        run: tests/gw2/native/app_identity.zsh "$RUNNER_TEMP/app-identity"
+      # and under the engine with my winemac.so: window.exe with all three set, where the driver
+      # has nothing to complain about, and with a missing bundle, which it has to name. What the
+      # Dock, Cmd+Tab and the menu bar show is a check on my Mac.
+      - name: The app's name and bundle
+        if: matrix.lane == 'window' && env.RUN_WINEMAC == '1'
+        run: |
+          if ! grep -qF 'gw2 test window: the Mac driver started' "$RUNNER_TEMP/window.txt"; then
+            echo "::error::the Mac driver doesn't start on this runner, and this step needs it"
+            exit 1
+          fi
+          export WINE_MAC_APP_NAME="Guild Wars 2" WINE_MAC_APP_BUNDLE_ID=org.example.gw2-test
+          status=0
+          for mode in good missing; do
+            case $mode in
+              good) export WINE_MAC_APP_BUNDLE="$RUNNER_TEMP/app-identity/Guild Wars 2.app"; err=0 ;;
+              missing) export WINE_MAC_APP_BUNDLE=$RUNNER_TEMP/app-identity/missing.app; err=1 ;;
+            esac
+            prefix=$RUNNER_TEMP/app-identity-$mode
+            GW2_TEST_WINEDEBUG=-all,err+macdrv tests/gw2/run.zsh "$RUNNER_TEMP/macdrv/wine" "$prefix" \
+              "$RUNNER_TEMP/tests/window.exe"
+            tr -d '\r' <"$prefix/window.log" >"$RUNNER_TEMP/app-identity-$mode.log"
+            errors=$(grep -cE 'err:macdrv:(macdrv_set_)?app_identity' "$RUNNER_TEMP/app-identity-$mode.log" || true)
+            named=$(grep -cE 'err:macdrv:.*WINE_MAC_APP_BUNDLE=' "$RUNNER_TEMP/app-identity-$mode.log" || true)
+            echo "WINE_MAC_APP_BUNDLE $mode: $errors complaints, $named about the bundle" | tee -a "$GITHUB_STEP_SUMMARY"
+            if (( (errors > 0) != err || (named > 0) != err )); then
+              echo "::error::WINE_MAC_APP_BUNDLE $mode: the driver has to $( ((err)) && echo "complain about the bundle" || echo "have no complaint")"
+              cat "$RUNNER_TEMP/app-identity-$mode.log"
               status=1
             fi
           done

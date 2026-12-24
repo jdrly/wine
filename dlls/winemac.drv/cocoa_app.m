@@ -31,6 +31,8 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
 
+#include "app_identity.h"  /* GW2 on Mac (jdrly/gw2-on-mac#564), needs the channel */
+
 static NSString* const WineAppWaitQueryResponseMode = @"WineAppWaitQueryResponseMode";
 
 // Posted in this process by winecoreaudio.drv around the system prompt for
@@ -253,6 +255,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
             NSString* bundleName;
             NSString* title;
             NSMenuItem* item;
+            /* GW2 on Mac (jdrly/gw2-on-mac#564): before the policy, or the Dock doesn't take it */
+            NSString* appName = macdrv_set_app_identity();
 
             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 
@@ -270,6 +274,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
             // Application menu
             submenu = [[[NSMenu alloc] initWithTitle:WineLocalizedString(STRING_MENU_WINE)] autorelease];
             bundleName = [[NSBundle mainBundle] objectForInfoDictionaryKey:(NSString*)kCFBundleNameKey];
+            if (appName) bundleName = appName;  /* GW2 on Mac (jdrly/gw2-on-mac#564) */
 
             if ([bundleName length])
                 title = [NSString stringWithFormat:WineLocalizedString(STRING_MENU_ITEM_HIDE_APPNAME), bundleName];
