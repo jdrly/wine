@@ -132,7 +132,8 @@ layered() {
 
 # jdrly/gw2-on-mac#592: layered.exe as an overlay such as Blish HUD's, over another process's window
 # (tests/gw2/layered.c). For each step the table has the driver's last overlay line, where a ? takes
-# any value and "none" means no line, the window a mouse-down hits, and the color there. The line has
+# any value and "none" means no line, the window a mouse-down hits, and whether the color there is the
+# lower window's green or another, the overlay's own content or its Metal view's black. The line has
 # what Cocoa answers after the change: click_through, clear, ignoresMouseEvents, the window's isOpaque
 # and the Metal view's, -1 without one. native/app_overlay gets the hit from macOS, since the
 # wineserver hands a click on to the window below even without the driver. The overlay's process must
@@ -140,7 +141,7 @@ layered() {
 # gives it the tile (policy 0). The first step has nothing over the lower window. Where its click or
 # its color can't be had at all, the runner doesn't allow it, and I warn and leave that column out.
 overlay() {
-  local log=$work/overlay.log name line_want hit_want line seen clicks clicks_want
+  local log=$work/overlay.log name line_want hit_want pixel_want line seen clicks clicks_want
   integer bad=0 clicked=0 colored=0
   clang -O2 -Wall -Werror -Wno-error=deprecated-declarations -o "$work/app_overlay" "$native/app_overlay.m" -framework AppKit
   GW2_TEST_OVERLAY=$work/app_overlay GW2_TEST_WINEDEBUG=-all,trace+macdrv \
@@ -158,16 +159,16 @@ overlay() {
   if ! part lower | grep -F 'pixel=unknown' >/dev/null; then colored=1; else
     print "::warning::the overlay: the screen's colors can't be read here, so they are a check on my Mac" | summary
   fi
-  for name line_want hit_want in \
-    lower none lower \
-    overlay '1 1 1 0 0' lower \
-    transparent-off '0 0 0 1 1' own \
-    transparent-on '1 1 1 0 0' lower \
-    layered-off '0 0 0 1 1' own \
-    layered-on '1 0 1 ? 1' lower \
-    attributes '1 1 1 0 0' lower \
-    destroyed '1 0 1 1 -1' lower \
-    normal none own; do
+  for name line_want hit_want pixel_want in \
+    lower none lower lower \
+    overlay '1 1 1 0 0' lower lower \
+    transparent-off '0 0 0 1 1' own other \
+    transparent-on '1 1 1 0 0' lower lower \
+    layered-off '0 0 0 1 1' own other \
+    layered-on '1 0 1 ? 1' lower other \
+    attributes '1 1 1 0 0' lower lower \
+    metal-off '1 0 1 1 -1' lower other \
+    normal none own other; do
     line=$(part $name | sed -nE 's/.*overlay win .* click_through=(.*) clear=(.*) ignores_mouse=(.*) opaque=(.*) metal_opaque=(.*)$/\1 \2 \3 \4 \5/p' | tail -n 1)
     seen=$(part $name | grep -F 'overlay: hit=' || true)
     clicks=$(part $name | sed -n 's/.*overlay: clicks //p')
@@ -175,9 +176,8 @@ overlay() {
       { error "the overlay, step $name: the driver has \"${line:-none}\", not \"$line_want\""; bad=1 }
     [[ $seen == *" hit=$hit_want "* ]] ||
       { error "the overlay, step $name: a mouse-down there has to hit the $hit_want window: ${seen:-nothing seen}"; bad=1 }
-    if (( colored )) && [[ $hit_want == lower && $name != layered-on && $seen != *' pixel=lower '* ||
-                           $hit_want == own && $seen != *' pixel=other '* ]]; then
-      error "the overlay, step $name: the wrong window shows: $seen"; bad=1
+    if (( colored )) && [[ $seen != *" pixel=$pixel_want "* ]]; then
+      error "the overlay, step $name: the color has to be the $pixel_want window's: $seen"; bad=1
     fi
     clicks_want='own=0 lower=1'
     if [[ $hit_want == own ]]; then clicks_want='own=1 lower=0'; fi

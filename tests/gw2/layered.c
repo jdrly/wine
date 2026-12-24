@@ -40,28 +40,10 @@ static void pump( void )
     }
 }
 
-/* the part of vulkan.h that a surface takes: mingw doesn't have the header */
-struct vk_instance_info
-{
-    int type;
-    const void *next;
-    UINT flags;
-    const void *app;
-    UINT layer_count;
-    const char *const *layers;
-    UINT extension_count;
-    const char *const *extensions;
-};
-struct vk_win32_surface_info
-{
-    int type;
-    const void *next;
-    UINT flags;
-    HINSTANCE instance;
-    HWND hwnd;
-};
-static int (WINAPI *p_vkCreateInstance)( const struct vk_instance_info *, const void *, void ** );
-static int (WINAPI *p_vkCreateWin32SurfaceKHR)( void *, const struct vk_win32_surface_info *, const void *, UINT64 * );
+/* DXMT's calls for a window's Metal view, from the engine's winemetal.dll. Neither needs a GPU, and
+   Vulkan does: the engine's has no device on GitHub's runner. */
+static UINT64 (*p_CreateMetalViewFromHWND)( INT_PTR hwnd, UINT64 device, UINT64 *layer );
+static void (*p_ReleaseMetalView)( UINT64 view );
 
 #define LOWER_CLASS L"gw2 test lower"
 #define LOWER_WIDTH 333 /* app_overlay knows the lower window by it */
@@ -165,34 +147,23 @@ static BOOL set_ex_style( HWND hwnd, DWORD style )
     return SetWindowLongW( hwnd, GWL_EXSTYLE, style ) != 0;
 }
 
-/* a VkSurfaceKHR gives the window its Metal view; what it shows stays clear, as nothing presents */
-static BOOL create_metal_view( void *instance, HWND hwnd )
+/* what the Metal view shows stays clear, as nothing presents to it */
+static UINT64 create_metal_view( HWND hwnd )
 {
-    struct vk_win32_surface_info info = { 1000009000, NULL, 0, GetModuleHandleW( NULL ), hwnd };
-    UINT64 surface;
-    int res = p_vkCreateWin32SurfaceKHR( instance, &info, NULL, &surface );
+    UINT64 layer = 0, view = p_CreateMetalViewFromHWND( (INT_PTR)hwnd, 0, &layer );
 
-    if (res) printf( "gw2 test layered: vkCreateWin32SurfaceKHR returned %d\n", res );
-    return !res;
+    return layer ? view : 0;
 }
 
 static int overlay_steps( HWND lower_hwnd )
 {
-    static const char *const extensions[] = { "VK_KHR_surface", "VK_KHR_win32_surface" };
-    struct vk_instance_info info = { 1, NULL, 0, NULL, 0, NULL, 2, extensions };
-    HMODULE vulkan = LoadLibraryW( L"vulkan-1.dll" );
-    void *instance;
+    HMODULE winemetal = LoadLibraryW( L"winemetal.dll" );
+    UINT64 view;
     HWND hwnd;
-    int res;
 
-    if (!vulkan || !(p_vkCreateInstance = (void *)GetProcAddress( vulkan, "vkCreateInstance" )) ||
-        !(p_vkCreateWin32SurfaceKHR = (void *)GetProcAddress( vulkan, "vkCreateWin32SurfaceKHR" )))
-        return fail( "loading vulkan-1.dll" );
-    if ((res = p_vkCreateInstance( &info, NULL, &instance )))
-    {
-        printf( "gw2 test layered: vkCreateInstance returned %d\n", res );
-        return fail( "vkCreateInstance" );
-    }
+    if (!winemetal || !(p_CreateMetalViewFromHWND = (void *)GetProcAddress( winemetal, "CreateMetalViewFromHWND" )) ||
+        !(p_ReleaseMetalView = (void *)GetProcAddress( winemetal, "ReleaseMetalView" )))
+        return fail( "loading winemetal.dll" );
     if (!register_class( L"gw2 test overlay", RGB( 0, 0, 255 ) )) return fail( "RegisterClass for the overlay" );
 
     step( "lower" );
@@ -205,7 +176,7 @@ static int overlay_steps( HWND lower_hwnd )
     ShowWindow( hwnd, SW_SHOWNOACTIVATE );
     if (!SetLayeredWindowAttributes( hwnd, 0, 255, LWA_ALPHA )) return fail( "SetLayeredWindowAttributes" );
     pump_for( 300 );
-    if (!create_metal_view( instance, hwnd )) return fail( "the overlay's Metal view" );
+    if (!(view = create_metal_view( hwnd ))) return fail( "the overlay's Metal view" );
     if (!look( lower_hwnd )) return fail( "app_overlay" );
     raise_window( hwnd );
 
@@ -233,11 +204,12 @@ static int overlay_steps( HWND lower_hwnd )
     step( "attributes" );
     if (!SetLayeredWindowAttributes( hwnd, 0, 255, LWA_ALPHA )) return fail( "SetLayeredWindowAttributes again" );
     if (!look( lower_hwnd )) return fail( "app_overlay" );
+    raise_window( hwnd );
 
-    /* the Metal view goes before its window does */
-    step( "destroyed" );
-    if (!DestroyWindow( hwnd )) return fail( "DestroyWindow for the overlay" );
+    step( "metal-off" );
+    p_ReleaseMetalView( view );
     if (!look( lower_hwnd )) return fail( "app_overlay" );
+    if (!DestroyWindow( hwnd )) return fail( "DestroyWindow for the overlay" );
 
     step( "normal" );
     if (!(hwnd = CreateWindowExW( WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"gw2 test overlay", L"gw2 test normal",
@@ -245,10 +217,10 @@ static int overlay_steps( HWND lower_hwnd )
         return fail( "CreateWindowEx for the normal window" );
     ShowWindow( hwnd, SW_SHOWNOACTIVATE );
     pump_for( 300 );
-    if (!create_metal_view( instance, hwnd )) return fail( "the normal window's Metal view" );
+    if (!(view = create_metal_view( hwnd ))) return fail( "the normal window's Metal view" );
     if (!look( lower_hwnd )) return fail( "app_overlay" );
+    p_ReleaseMetalView( view );
     if (!DestroyWindow( hwnd )) return fail( "DestroyWindow for the normal window" );
-    step( "end" );
     return 0;
 }
 

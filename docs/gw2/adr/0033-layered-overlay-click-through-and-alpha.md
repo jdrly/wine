@@ -51,9 +51,10 @@ So the driver treats a top-level window by its two styles, and by nothing else:
   jdrly/gw2-on-mac#593 keeps my app from offering the two together.
 - `tests/gw2/layered.c` puts such an overlay over a window of a second process and changes the
   styles step by step. `tests/gw2/native/app_overlay.m` asks macOS which window a click would hit
-  there, clicks, and reads the color. The Metal view is a Vulkan surface nothing presents to, so
-  the test covers the views and not a renderer's alpha. How Blish HUD looks over the game is a
-  check on my Mac.
+  there, clicks, and reads the color. The Metal view comes from the call DXMT uses, without a GPU,
+  since the engine's Vulkan finds no device on GitHub's runner. Nothing presents to it, so the test
+  covers the views and not a renderer's alpha. How Blish HUD looks over the game is a check on my
+  Mac.
 
 ## Alternatives I rejected
 
