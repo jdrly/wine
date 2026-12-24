@@ -14,12 +14,16 @@ source "${0:A:h}/lib.zsh"
 
 # d3dx9_effect.exe counts what an effect uploads for the values set in it. Under the engine with my
 # d3dx9_43.dll every check has to pass. Under the engine's own only the last has to fail, since that
-# file uploads a value again that the parameter held already, so the test sees it.
+# file uploads a value again that the parameter held already, so the test sees it. With a scale my file
+# has to give three parameters the size of d9mt's scene instead.
+#   effect <tree> [<scale>]
 effect() {
-  local tree=$1 expect= who="my d3dx9_43.dll" log=$work/effect-$1.txt
+  local tree=$1 scale=${2:-} expect= who="my d3dx9_43.dll" run_name=effect-$1${2:+-scaled}
+  local log=$work/$run_name.txt
   integer rc=0
+  if [[ -n $scale ]]; then export D9MT_SCENE_SCALE=$scale; who+=" with D9MT_SCENE_SCALE=$scale"; else unset D9MT_SCENE_SCALE; fi
   if [[ $tree == engine ]]; then expect=programs who="the engine's d3dx9_43.dll"; fi
-  GW2_TEST_EXPECT_FAIL=$expect "$run" "$work/$tree/wine" "$work/effect-$tree" "$exes/d3dx9_effect.exe" >"$log" || rc=$?
+  GW2_TEST_EXPECT_FAIL=$expect "$run" "$work/$tree/wine" "$work/$run_name" "$exes/d3dx9_effect.exe" >"$log" || rc=$?
   { print "### d3dx9_effect.exe under $who"; print '```'; cat "$log"; print '```' } | summary
   if [[ $tree == d3dx9 ]]; then
     (( rc == 0 )) || { error "d3dx9_effect.exe failed under $who"; return 1 }
@@ -32,6 +36,7 @@ effect() {
     { error "under $who: d3dx9_effect.exe didn't fail on the value the parameter held"; return 1 }
 }
 side effect-d3dx9 effect d3dx9
+side effect-scaled effect d3dx9 0.6666667
 side effect-engine effect engine
 collect || true
 

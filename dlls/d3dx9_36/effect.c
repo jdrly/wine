@@ -200,6 +200,8 @@ struct d3dx_effect
     char *source;
     SIZE_T source_size;
     char *skip_constants_string;
+
+    struct d3dx_scene scene; /* gw2, docs/gw2/adr/0036 */
 };
 
 #define INITIAL_SHARED_DATA_SIZE 4
@@ -1360,10 +1362,15 @@ static void *param_get_data_and_dirtify(struct d3dx_effect *effect, struct d3dx_
 
 /* gw2 (docs/gw2/adr/0036): a setter's new value, copied over the first bytes of the parameter's.
  * Bytes equal to those held leave the parameter clean, as SetFloat() and SetInt() do for a scalar,
- * so the next commit doesn't upload them again. A parameter block records them either way. */
+ * so the next commit doesn't upload them again. A parameter block records them either way.
+ * With D9MT_SCENE_SCALE three parameters get the scene's values, but not in a parameter block. */
 static void param_set_data(struct d3dx_effect *effect, struct d3dx_parameter *param,
         const void *data, unsigned int bytes)
 {
+    D3DXVECTOR4 value;
+
+    if (effect->scene.scale && bytes == sizeof(value) && !effect->current_parameter_block)
+        data = d3dx_scene_value(&effect->scene, effect->device, param, data, &value);
     if (!effect->current_parameter_block && bytes <= D3DX_EQUAL_MAX_BYTES
             && d3dx_equal(param->data, data, bytes))
         return;
@@ -4212,6 +4219,7 @@ static HRESULT WINAPI d3dx_effect_OnLostDevice(ID3DXEffect *iface)
 
     TRACE("iface %p.\n", iface);
 
+    InterlockedIncrement(d3dx_scene_generation()); /* gw2, docs/gw2/adr/0036 */
     for (i = 0; i < effect->params.count; ++i)
         walk_parameter_tree(&effect->params.parameters[i].param, param_on_lost_device, NULL);
 
@@ -4222,6 +4230,7 @@ static HRESULT WINAPI d3dx_effect_OnResetDevice(ID3DXEffect *iface)
 {
     struct d3dx_effect *This = impl_from_ID3DXEffect(iface);
 
+    InterlockedIncrement(d3dx_scene_generation()); /* gw2, docs/gw2/adr/0036 */
     FIXME("(%p)->(): stub\n", This);
 
     return E_NOTIMPL;
@@ -6693,6 +6702,7 @@ static HRESULT d3dx9_effect_init_from_binary(struct d3dx_effect *effect,
         effect->active_pass = NULL;
     }
 
+    d3dx_scene_init(&effect->scene, &effect->params); /* gw2, docs/gw2/adr/0036 */
     return D3D_OK;
 
 fail:
