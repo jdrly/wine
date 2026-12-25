@@ -424,6 +424,7 @@ static enum steam_reason load_library( const struct steam_trust *trust )
     sigset_t old;
     Dl_info info;
 
+    if (!steam_trust_images( trust )) return REASON_unexpected_image;
     if (!steam_trust_unchanged( trust )) return REASON_changed_during_check;
 
     /* Steam takes the app from the environment when it didn't start the program itself */
@@ -464,7 +465,7 @@ static enum steam_reason load(void)
 
     if (published) return REASON_ok;
     if (!(trust = calloc( 1, sizeof(*trust) ))) return REASON_no_memory;
-    if (!(reason = steam_trust_check( trust )) && !(reason = steam_running_check( trust )))
+    if (!(reason = steam_trust_check( trust, steam_overlay_loaded() )) && !(reason = steam_running_check( trust )))
         reason = load_library( trust );
     free( trust );
     return reason;

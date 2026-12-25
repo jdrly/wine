@@ -5,7 +5,8 @@ as athei's does. I read `WINE_HEAT_NO_AVX` once at prefix boot, before compatdb.
 every process sharing that page (ADR 0027). I read the other `WINE_HEAT_*` switches once in `heat_init()` at process start,
 right after compatdb, so that a compatdb rule's `env=` can set them. I read the Mac driver's once in
 `setup_options()` when the driver loads, except the `WINE_MAC_*` ones. I read `WINE_MAC_APP_ICON` once in
-`set_app_icon()`, when the process first asks for the desktop window, and the other three in
+`set_app_icon()`, when the process first asks for the desktop window, `WINE_MAC_STEAM_OVERLAY` in
+`steam_overlay_check()`, right before the driver starts Cocoa, and the other three in
 `transformProcessToForeground:`, when it gets its Dock tile. A value a switch doesn't know counts as unset, and
 the Mac driver logs it. The lists
 (`WINE_HEAT_WAKE`, `WINE_HEAT_SPIN`, `WINE_HEAT_PROF_THREADS`) skip an entry they don't know and
@@ -73,3 +74,4 @@ factor on that movement too. SWTOR on Mac writes it for `swtor.exe`. GW2 on Mac 
 | `WINE_MAC_APP_NAME` | `app_identity.h`, `cocoa_app.m` | a name in UTF-8 | the loader's | The process's display name in LaunchServices, which Cmd+Tab shows, and the name in the Hide and Quit items of the application menu. The Dock doesn't take it from here but from `WINE_MAC_APP_BUNDLE`. It acts in every process that has it, as the next two do (ADR 0031) | #564 |
 | `WINE_MAC_APP_BUNDLE` | `app_identity.h` | an absolute path to an `.app` folder I can read and search | the loader's | The process's bundle in LaunchServices, set before the activation policy. The Dock shows the folder's name without `.app`. I log any other path and ignore it together with `WINE_MAC_APP_BUNDLE_ID` (ADR 0031) | #564 |
 | `WINE_MAC_APP_BUNDLE_ID` | `app_identity.h` | that bundle's identifier | the loader's | The process's bundle identifier in LaunchServices. Without a `WINE_MAC_APP_BUNDLE` I can use I log it and ignore it (ADR 0031) | #564 |
+| `WINE_MAC_STEAM_OVERLAY` | `steam_overlay.c`, `cocoa_main.m` | `1` | off, and I look at nothing of Steam's | Loads `gameoverlayrenderer.dylib` of the player's own running Steam before there is an `NSApplication`, after a check of Valve's signature, and starts the overlay. If a check fails, I log one word and go on without it. The start takes longer by `codesign`'s look at Steam.app. It acts in every process that has it and starts the driver (ADR 0038) | #636 |

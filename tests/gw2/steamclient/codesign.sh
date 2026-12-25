@@ -3,6 +3,7 @@
 # next to it says what is wrong with the made-up Steam. The reports have codesign's own words.
 root=${0%/*}
 tree=$(cat "$root/tree")
+: >"$root/asked"
 strict="" code_only="" all="" arm="" requirement=""
 while [ $# -gt 1 ]; do
   case $1 in
@@ -37,6 +38,10 @@ if [ "$name" = Steam.app ]; then
 fi
 [ -n "$arm" ] || exit 2
 if [ "$name" = libaudio.dylib ] && [ "$tree" = sibling_bad ]; then
+  printf '%s: invalid signature (code or signature have been modified)\nIn architecture: arm64\n' "$file" >&2
+  exit 1
+fi
+if [ "$name" = gameoverlayrenderer.dylib ] && [ "$tree" = renderer_bad ]; then
   printf '%s: invalid signature (code or signature have been modified)\nIn architecture: arm64\n' "$file" >&2
   exit 1
 fi

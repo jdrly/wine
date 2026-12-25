@@ -2,6 +2,9 @@
 
 Decided 2026-12-25. Status: accepted.
 
+Changed on 2026-12-25 by ADR 0038: the Mac driver can load Steam's overlay, with the checks of this
+module's `trust.c`, and `gw2steamclient` accepts that library after a check of its own.
+
 GW2's own Steam library loads the DLL that `SteamClientDll64` under
 `HKCU\Software\Valve\Steam\ActiveProcess` names. With a Windows Steam in the prefix that is Valve's.
 I want a player who has Steam on the Mac to log in with that one, without a second Steam under Wine
@@ -73,5 +76,5 @@ app's to write.
 ## What I left out
 
 - **Steam's overlay.** It has to be in the process before the first Metal device, which is the Mac
-  driver's part and a change of its own.
+  driver's part and a change of its own (ADR 0038).
 - **The rest of Steam's interfaces.** GW2 asks whether it knows them and doesn't call them.
