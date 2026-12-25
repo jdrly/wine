@@ -48,6 +48,9 @@ the three tiers, the compares, the lanes and what Publish asks for are as they w
 - The compares' reports now count functions whose bytes differ from the engine's, if Depot's toolchain
   makes any.
 - The lanes' timing checks were written on a runner with 3 CPUs and now run on 8.
+- Every job gets a fresh machine, where the overlay test's first look at the screen (ADR 0033) brings up
+  a dialog of macOS's `UserNotificationCenter`. It takes the front, and the overlay rightly stops
+  floating. So `layered.c` brings its Wine process to the front again after that look.
 
 ## Alternatives I rejected
 
@@ -65,6 +68,8 @@ the three tiers, the compares, the lanes and what Publish asks for are as they w
 - Run 51776481992, attempts 1 to 3, their build jobs without a step.
 - Depot run `h2n0rc2hw2` on `22f1db89ea0`, the probe of the runner, and `vtphjt1k7g`, this workflow's
   Lint.
+- Depot run `b29gr1p24x`, whose two attempts failed in the overlay test alone. Runs `pb2tc00g0n`, which
+  logged the frontmost application there, and `mxj0kgkkcg`, the same with the fix.
 - Depot's documents: "Depot CI compatibility with GitHub Actions" and "GitHub checks", read on
   2026-12-25.
 - `scope.py --self-test` and `tested.py --self-test`, which Lint runs.
