@@ -5,10 +5,10 @@ newer engine, so a rebase starts here, and so does `MOVING.md`. A change that ad
 line of mine in an upstream file changes its row in this file.
 
 My own files (`dlls/ntdll/unix/heat*`, `dlls/winemac.drv/gcmouse_scale.h`, `surface_frame.h`,
-`nativefs*.h`, `app_icon*.h`, `app_identity.h`, `overlay_window.h`, `physical_keyboard.h`, `swtor_mouse*.h`, `dlls/mmdevapi/sessionnotify.h`, `dlls/d3dx9_36/swtor_d3dx9.h`) aren't listed. Issue numbers are in jdrly/gw2-on-mac. To list the hunks:
+`nativefs*.h`, `app_icon*.h`, `app_identity.h`, `overlay_window.h`, `physical_keyboard.h`, `swtor_mouse*.h`, `dlls/mmdevapi/sessionnotify.h`, `dlls/d3dx9_36/swtor_d3dx9.h`, `dlls/gw2steamclient/`) aren't listed. Issue numbers are in jdrly/gw2-on-mac. To list the hunks:
 
 ```zsh
-git diff ba2c1c0c41e HEAD -U0 -- dlls server include | grep -E '^(diff --git|@@)'
+git diff ba2c1c0c41e HEAD -U0 -- dlls server include configure configure.ac | grep -E '^(diff --git|@@)'
 ```
 
 ## Hooks
@@ -94,6 +94,7 @@ without its `WINE_HEAT_`, `WINE_MACDRV_` or `WINE_MAC_` prefix.
 | `dlls/d3dx9_36/effect.c` | `struct d3dx_effect`, `param_set_data` (mine), `d3dx_effect_OnLostDevice`, `d3dx_effect_OnResetDevice`, `d3dx9_effect_init_from_binary` | Keep the scene's size per effect, ask for the backbuffer again after a reset, and give `renderTargetSize`, `screenSize` and `shadowDitherCinematicMutiplier` the values of d9mt's scaled scene (`swtor_d3dx9.h`, ADR 0036) | `D9MT_SCENE_SCALE`, d9mt's variable | none |
 | `dlls/d3dx9_36/effect.c` | includes, `set_matrix`, `set_value`, `param_set_data` (mine, after `param_get_data_and_dirtify`), `d3dx_effect_SetValue`, `d3dx_effect_SetBool`, `d3dx_effect_SetFloatArray`, `d3dx_effect_SetVector`, `d3dx_effect_SetVectorArray`, `d3dx_effect_SetMatrix` | Copy and compare values through `swtor_d3dx9.h`, without a switch (the second table) | none | none |
 | `dlls/d3dx9_36/preshader.c` | includes, `regstore_set_values`, `d3dx_param_eval_set_shader_constants` | Copy constants through `swtor_d3dx9.h`, and return before the walk over a constant table without a newer input, without a switch (the second table) | none | none |
+| `configure.ac`, `configure` | the list of makefiles, and in `configure` the `enable_` names | One line in the first and two in the second for `dlls/gw2steamclient`, in alphabetical order. After a rebase that changes `configure`, write its two again by hand or with athei's autoconf (ADR 0037) | none | #627 |
 
 ## Fixes without a switch
 

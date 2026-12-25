@@ -1,7 +1,7 @@
-# gw2 (jdrly/gw2-on-mac#569): what winemac.zsh, mmdevapi.zsh, d3dx9.zsh and ntdll.zsh share. They source it
-# with the work folder in $work, as .github/gw2/trees.zsh and programs.zsh leave it: a folder for
-# each engine tree (engine/, mine/, macdrv/, mmdevapi/, d3dx9/, each with its wine/), the test programs in
-# tests/, and the booted prefixes in templates/, which run.zsh clones.
+# gw2 (jdrly/gw2-on-mac#569): what winemac.zsh, mmdevapi.zsh, d3dx9.zsh, steamclient.zsh and
+# ntdll.zsh share. They source it with the work folder in $work, as .github/gw2/trees.zsh and
+# programs.zsh leave it: a folder for each engine tree (engine/, mine/, macdrv/, mmdevapi/, d3dx9/,
+# steamclient/, each with its wine/), the test programs in tests/, and the booted prefixes in templates/, which run.zsh clones.
 gw2=${${(%):-%x}:A:h}
 src=${gw2:h:h} run=$gw2/run.zsh exes=$work/tests
 export GW2_TEST_TEMPLATES=$work/templates

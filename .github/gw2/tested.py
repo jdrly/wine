@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True
 import scope  # noqa: E402
 
-BUILD = "Build ntdll.so, winemac.so, mmdevapi.dll and d3dx9_43.dll"
+BUILD = "Build ntdll.so, winemac.so, mmdevapi.dll, d3dx9_43.dll and gw2steamclient"
 TEST = "Tests on the engine ("
 LANES = {f"{TEST}{lane})" for lane in scope.FULL_LANES}
 
