@@ -1,121 +1,17 @@
-# gw2 (jdrly/gw2-on-mac#40, #57, #61, #124, #374, #387, #501): my ntdll.so, winemac.so, mmdevapi.dll
-# and d3dx9_43.dll for Mach9 $MACH9_VERSION's engine, built on GitHub's runner the way Mach9's CI built
-# the engine's, and checked against the engine's files. Nothing here runs on my Mac.
+# gw2: my CI moved to Depot on 2026-12-25, to .depot/workflows/gw2.yml (docs/gw2/adr/0040). This is the
+# same workflow on GitHub's runners, for the day Depot can't run it. It starts by hand only, so the two
+# never run for the same push or pull request:
 #
-# The toolchain and the gate (jdrly/gw2-on-mac#124). The build job, which runs the tests too, is on
-# $RUNNER with Xcode $XCODE_VERSION. With the engine's own, $ENGINE_RUNNER and Xcode
-# $ENGINE_XCODE_VERSION, my build of the engine's commit is held to the strict gate, byte for byte;
-# with any other it is held to the structural gate: the engine's exports and where each points, imports, libraries, install
-# name, rpaths, minos, segments, sections and functions by name, with the functions and sections
-# whose bytes differ only a report (.github/gw2/compare.py). Going back is one edit: RUNNER and
-# XCODE_VERSION below to the engine's values. Why my build runs on another runner than the
-# engine's, and what that costs the gate, is in .github/gw2/MOVING.md. The flags stay the
-# engine's: Mach9 builds its unix side with -g -O2, and my build's compile commands are those of
-# Mach9's release run (-O0 was the CrossOver engine's).
+#   gh workflow run gw2.yml --repo jdrly/wine --ref <branch>
 #
-# Three tiers (jdrly/gw2-on-mac#569, docs/gw2/adr/0032). A pull request that reaches one of my four
-# files builds and tests that one. One that reaches two, a shared file or a file I don't know, a push
-# and the nightly run do everything. What a new test needs is in tests/gw2, not here:
-# winemac.zsh, ntdll.zsh, mmdevapi.zsh and d3dx9.zsh hold each file's tests, and .github/gw2/scope.py's
-# table says which of the four a path belongs to.
-#
-# changes: what the run owes, from the changed files (.github/gw2/scope.py). Its outputs:
-#   scope: docs (only *.md and docs/: no build), winemac, mmdevapi, d3dx9, steamclient, ntdll or full. libs: the
-#   files the build makes in place of the engine's. steamclient: whether it makes gw2steamclient.
-#   lanes: the lanes the build job runs. engine_bugs: whether mutexall's and putback's runs under the
-#   engine's ntdll.so are owed, which have to lose a race to pass (jdrly/gw2-on-mac#324,
-#   docs/gw2/adr/0009). selftest: whether the two broken builds are. The reasons are in the run's
-#   summary.
-# build: one Wine tree configured as Mach9 configures its own (.github/gw2/wine.zsh), in the
-#   engine's paths, with Xcode $XCODE_VERSION, macOS $MACOSX_DEPLOYMENT_TARGET, llvm-mingw
-#   $LLVM_MINGW_VERSION and Homebrew's FreeType headers, compiled through ccache (#501). It makes
-#   dlls/ntdll/ntdll.so, dlls/winemac.drv/winemac.so with the dlls/win32u/win32u.so it links against,
-#   which nothing compares or ships since jdrly/gw2-on-mac#374, and the ARM64X
-#   dlls/mmdevapi/aarch64-windows/mmdevapi.dll (jdrly/gw2-on-mac#387) and
-#   dlls/d3dx9_43/aarch64-windows/d3dx9_43.dll, for SWTOR on Mac (docs/gw2/adr/0036), or on a pull
-#   request with one scope only that file. compare.py reads Mach-O only, so .github/gw2/pe.zsh checks
-#   my two PE files: stripped as Mach9 strips the engine's, my build of the engine's commit has the
-#   engine file's machine, sections, exports and imports, with its bytes a report (the link stamps
-#   each build), and this commit's has the same shape, with no PE object differing from the base
-#   build's but those whose source it changes, under dlls/mmdevapi or, for d3dx9_43.dll,
-#   dlls/d3dx9_36. On a pull request whose merge commit
-#   has another tree than its head, as it has when the head is behind gw2-on-mac, the job stops before
-#   it builds anything (jdrly/gw2-on-mac#228). In the tree, one after the other:
-#   - $BASE_COMMIT, the commit the engine was built from, each file compared with the engine's by
-#     .github/gw2/compare.py baseline with the gate above. The strict one wants the same exports
-#     and imports, and the header, every section, the load commands and the link edit data byte
-#     for byte. A pull request takes this build from the cache a push left when it has one of the same
-#     toolchain, scripts and commit, and holds it to the engine's file again.
-#   - the same with one line of NtYieldExecution changed, and then with one line of an
-#     Objective-C method of the Mac driver changed: the strict gate has to fail on the file and name
-#     the function. It holds the broken file to the engine's with the strict gate, and to my base
-#     build of the engine's commit with the structural one, so it runs whatever the toolchain. A pull
-#     request runs the two only when it changes compare.py, wine.zsh or this file, which has the
-#     engine's pins (jdrly/gw2-on-mac#323, #569).
-#   - this commit, compared by compare.py patched: each object none of whose inputs (makedep's rule
-#     for it: its .c or .m and every header it includes) the commit changes is the base build's, by its
-#     compile command, code, data, relocations and symbols, and the summary lists the other objects'
-#     changed functions and the changed inputs that touched them
-#   A push and the nightly run compile every object themselves: they start from an empty ccache and
-#   build with CCACHE_RECACHE=1. They don't use WINE_NO_CCACHE=1, since without ccache the source
-#   paths in the files aren't the engine's (wine.zsh) and the strict gate fails. Only a push to
-#   gw2-on-mac fills the caches of compiled objects and of the base build, once its compares are green.
-#   The per-function listing with masked addresses that follows a failed byte gate only names
-#   what differs; it is not the gate and never passes or fails a build.
-#   Artifacts ntdll-arm64-<commit>, macdrv-arm64-<commit>, mmdevapi-arm64-<commit> and
-#   d3dx9-arm64-<commit>, for the files the run built: ntdll.so, winemac.so, mmdevapi.dll or
-#   d3dx9_43.dll, VERSION, COPYING.LIB, LICENSE, kept 7 days.
-#   VERSION's line "baseline: <file> <gate>" says which gate held, and its toolchain line names the
-#   runner. Its line "switches: …" names every WINE_HEAT_* (ntdll.so) or WINE_MACDRV_* and WINE_MAC_*
-#   (winemac.so) variable the file reads, from the sources, and the step fails unless those are exactly
-#   that kind of string in each file (.github/gw2/switches.zsh).
-#   gw2steamclient.dll and .so (docs/gw2/adr/0037) replace nothing of the engine's, so no compare
-#   holds them. "Stage gw2steamclient" checks their shape, and they are the artifact
-#   gw2steamclient-arm64-<commit>.
-#   The job then runs the tests itself, on the same runner, so a run waits for one $RUNNER and not
-#   for four (docs/gw2/adr/0039). With the scope winemac, mmdevapi, d3dx9 or steamclient it tests its
-#   file with tests/gw2/winemac.zsh, mmdevapi.zsh, d3dx9.zsh or steamclient.zsh. Otherwise it runs the
-#   lanes the changes job names, one step each, one after the other, under the engine from the release
-#   tarball with my files in it. .github/gw2/trees.zsh makes the trees and boots one prefix for each.
-#   - ntdll-core and ntdll-heat, on a pull request that reaches only my ntdll.so: tests/gw2/ntdll.zsh
-#     with matrix.zsh's short runs. Heat stays out when only core's tests changed.
-#   - full-window, winemac.zsh, mmdevapi.zsh, d3dx9.zsh and steamclient.zsh, and full-core and
-#     full-heat, ntdll.zsh at full length, on every full run whose tree tested didn't find green.
-#     tested.py looks for these three steps by name.
-#   No lane starts unless everything before it passed. A red lane doesn't stop the next one, and the
-#   job is red after it. Each lane has a folder of its own with its trees, prefixes and programs, and
-#   the lane before leaves none. A run that has to fail prints "expected", not "FAIL", so a green
-#   run's log has no line that starts with FAIL.
-# tested: on a push I check the merged pull request's tree, ancestry and jobs
-#   (.github/gw2/tested.py, jdrly/gw2-on-mac#531, docs/gw2/adr/0028). I need one run with Lint and a
-#   successful build job that ran all three full lanes. A reduced run has none of those lanes, so
-#   after it the push runs them. A change to the workflow, a CI script, run.zsh, lib.zsh or
-#   actionlint's config always runs the push tests. A missing answer costs another test run. The build
-#   waits for this check, which takes seconds beside the changes job.
-# lint: actionlint (.github/actionlint.yaml names the xcode-27 label), the Python scripts compile,
-#   scope.py's and tested.py's offline checks, gw2steamclient's fixtures
-#   (tests/gw2/steamclient), compare.py's self-test on the engine's files (every address-bearing
-#   instruction changed in turn), .github/gw2/SWITCHES.md names exactly the switches the sources
-#   read, and heatreq.h's request list is enum request's (.github/gw2/heatreq.py).
-# publish: only on a push to gw2-on-mac. I need a green build, Lint and tested, and either all
-#   three full lanes green in the build or the skip that tested approved. I pack
-#   ntdll-arm64-<commit>.tar.xz, macdrv-arm64-<commit>.tar.xz,
-#   mmdevapi-arm64-<commit>.tar.xz, d3dx9-arm64-<commit>.tar.xz and gw2steamclient-arm64-<commit>.tar.xz,
-#   print their sha256 and add the five
-#   to the pre-release arm64-builds, the one release this workflow makes, never marked latest, which keeps the 30 newest of
-#   each kind. The pre-release this workflow filled before jdrly/gw2-on-mac#121 keeps the archives of
-#   earlier commits under the names they had, and gets nothing more.
+# A run from here builds and tests everything, with the engine's own runner and so the strict gate, and
+# publishes nothing: Publish wants a push. The header of .depot/workflows/gw2.yml says what each job
+# does. From permissions: on the two files are the same but for the runners' names, and Lint fails when
+# they aren't, so I edit both.
 name: GW2
 
 on:
-  pull_request:
-    branches: [gw2-on-mac]
-  push:
-    branches: [gw2-on-mac]
-  # the nightly run (docs/gw2/adr/0032), off the full hour, when GitHub's queue is longest. GitHub runs
-  # it on the default branch, and turns this whole workflow off after 60 days without activity
-  schedule:
-    - cron: '23 3 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -137,9 +33,9 @@ env:
   BASE_COMMIT: ba2c1c0c41e0c9d615c69dd25456b592c42849b7
   # The runner and Xcode my build and tests use. The job's runs-on is an alias of RUNNER's anchor,
   # since runs-on can't read env. With the engine's two below, my build of the engine's commit gets
-  # the strict gate; with any other, the structural one. xcode-27 has Xcode 27.0 and 27.1 (macOS SDK 27.0) and 27.2 (SDK
-  # 27.2; actions/runner-images, images/macos/xcode-27-arm64-Readme.md). 27.2 is the one my app and
-  # my DXMT fork build with.
+  # the strict gate; with any other, the structural one. Depot's depot-macos-27 and GitHub's xcode-27
+  # both have Xcode 27.2, and neither selects it by itself. It is the one my app and my DXMT fork
+  # build with.
   RUNNER: &runner xcode-27
   XCODE_VERSION: "27.2"
   # I matched Mach9 v0.8.1's release run 49889494065 (xcode-27-arm64 20261123.0387.2,
@@ -247,16 +143,19 @@ jobs:
       # first, so a missing Xcode stops the job within a minute
       - name: Select Xcode
         run: |
+          # GitHub names its image in these two. Depot sets neither, so there it is the runner and macOS
+          IMAGE="${ImageOS:-$RUNNER} ${ImageVersion:-$(sw_vers -productVersion)-$(sw_vers -buildVersion)}"
+          echo "IMAGE=$IMAGE" >>"$GITHUB_ENV"
           {
             echo "### Runner"
             echo '```'
-            echo "image $ImageOS $ImageVersion, macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
+            echo "image $IMAGE, macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
             ls -d /Applications/Xcode_*.app
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
           app=/Applications/Xcode_$XCODE_VERSION.app
           if [[ ! -d $app ]]; then
-            echo "::error::Xcode $XCODE_VERSION isn't on this runner's image ($ImageOS $ImageVersion). Pick one it has in XCODE_VERSION, or the engine's $ENGINE_XCODE_VERSION on $ENGINE_RUNNER."
+            echo "::error::Xcode $XCODE_VERSION isn't on this runner's image ($IMAGE). Pick one it has in XCODE_VERSION, or the engine's $ENGINE_XCODE_VERSION on $ENGINE_RUNNER."
             exit 1
           fi
           sudo xcode-select -s "$app"
@@ -338,26 +237,30 @@ jobs:
           "$GW2/trees.zsh" unpack toolchains/mach9.tar.xz "$RUNNER_TEMP"
           echo "ENGINE=$RUNNER_TEMP/engine/wine/lib/wine" >>"$GITHUB_ENV"
 
+      # the tarball and not the unpacked folder, so every run checks it: Depot doesn't promise that a
+      # push can't get a cache a pull request wrote (docs/gw2/adr/0040)
       - name: Restore llvm-mingw
         id: mingw
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}
-          path: toolchains/llvm-mingw
+          key: llvm-mingw-tarball-${{ env.LLVM_MINGW_VERSION }}
+          path: toolchains/llvm-mingw.tar.xz
       - name: Download llvm-mingw
         if: steps.mingw.outputs.cache-hit != 'true'
         run: |
-          f="llvm-mingw-$LLVM_MINGW_VERSION-ucrt-macos-universal.tar.xz"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$f" "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/$f"
-          echo "$LLVM_MINGW_SHA256  $RUNNER_TEMP/$f" | shasum -a 256 -c
-          mkdir -p toolchains/llvm-mingw
-          tar -xf "$RUNNER_TEMP/$f" -C toolchains/llvm-mingw --strip-components 1
+          curl -fsSL --retry 3 -o toolchains/llvm-mingw.tar.xz \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/llvm-mingw-$LLVM_MINGW_VERSION-ucrt-macos-universal.tar.xz"
+      - name: Unpack llvm-mingw
+        run: |
+          echo "$LLVM_MINGW_SHA256  toolchains/llvm-mingw.tar.xz" | shasum -a 256 -c
+          mkdir "$MINGW_DIR"
+          tar -xf toolchains/llvm-mingw.tar.xz -C "$MINGW_DIR" --strip-components 1
       - name: Save llvm-mingw
         if: steps.mingw.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: llvm-mingw-${{ env.LLVM_MINGW_VERSION }}
-          path: toolchains/llvm-mingw
+          key: llvm-mingw-tarball-${{ env.LLVM_MINGW_VERSION }}
+          path: toolchains/llvm-mingw.tar.xz
 
       # Mach9's pins/brew-formulae, as far as Wine's configure looks for them, plus ccache (#501)
       - name: Install Homebrew's bison, freetype, gnutls, SDL and ccache
@@ -372,9 +275,9 @@ jobs:
       # kept under a key that names everything they depend on: the image, Xcode and its SDK,
       # Homebrew's packages, llvm-mingw, the deployment target, the engine's commit and wine.zsh.
       # A pull request's configure starts from them and skips its compile checks. A push never
-      # does: its configure asks everything again, its answers have to be the kept ones, and a
-      # push is what fills the cache: a pull request can read the branch's entries, and never
-      # another pull request's.
+      # does: its configure asks everything again, and its answers have to be the kept ones. Only a
+      # push to gw2-on-mac fills the cache, since another pull request could read what a pull request
+      # or a patched checkout left there (docs/gw2/adr/0040).
       - name: The key of configure's answers
         run: |
           # each input on its own line at the top level, so a probe that fails stops the step
@@ -382,7 +285,7 @@ jobs:
           inputs=$RUNNER_TEMP/configure-key.txt
           macos=$(sw_vers -buildVersion)
           {
-            echo "$ImageOS $ImageVersion $macos"
+            echo "$IMAGE $macos"
             xcodebuild -version
             xcrun -sdk macosx --show-sdk-version
             clang --version
@@ -403,7 +306,7 @@ jobs:
       # of it, as a push to gw2-on-mac left it. The key names what it depends on: the macOS build, Xcode
       # and its SDK, the compilers, Homebrew's packages, the deployment target, the engine and its
       # commit, the gate and the scripts. The commit at its end only lets each push leave a fresh one,
-      # since GitHub never replaces a cache. A pull request reads it and never writes one. It builds the
+      # since a cache is never replaced. A pull request reads it and never writes one. It builds the
       # engine's commit itself without one, and when it owes the broken builds, which start from that
       # build's tree.
       - name: The key of the base build
@@ -473,7 +376,7 @@ jobs:
           fi
           [[ -f $kept ]] || cp "$BUILD/config.cache" "$kept"
       - name: Save configure's answers
-        if: steps.answers.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/gw2-on-mac' && steps.answers.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: ${{ env.CONFIG_KEY }}
@@ -801,7 +704,7 @@ jobs:
               if [[ $name == *.dll ]]; then
                 echo "toolchain: llvm-mingw $LLVM_MINGW_VERSION, stripped with its llvm-strip --strip-all as Mach9 strips the engine's PE files"
               else
-                echo "toolchain: $RUNNER ($ImageOS $ImageVersion), Xcode $(xcodebuild -version | sed -n 's/^Xcode //p') (macOS SDK $(xcrun -sdk macosx --show-sdk-version)), $(clang --version | sed -n 1p), llvm-mingw $LLVM_MINGW_VERSION, macOS $MACOSX_DEPLOYMENT_TARGET, Homebrew's FreeType $FREETYPE_VERSION"
+                echo "toolchain: $RUNNER ($IMAGE), Xcode $(xcodebuild -version | sed -n 's/^Xcode //p') (macOS SDK $(xcrun -sdk macosx --show-sdk-version)), $(clang --version | sed -n 1p), llvm-mingw $LLVM_MINGW_VERSION, macOS $MACOSX_DEPLOYMENT_TARGET, Homebrew's FreeType $FREETYPE_VERSION"
               fi
               echo "$name: sha256 $(shasum -a 256 "$dir/$name" | cut -d' ' -f1)"
               echo
@@ -838,7 +741,7 @@ jobs:
             echo "commit: $COMMIT"
             echo "files: lib/wine/aarch64-windows/gw2steamclient.dll (ARM64X) and lib/wine/aarch64-unix/gw2steamclient.so (arm64), which the engine doesn't have"
             echo "engine: Mach9 $MACH9_VERSION (wine-$MACH9_VERSION-macos-arm64.tar.xz, sha256 $MACH9_SHA256)"
-            echo "toolchain: $RUNNER ($ImageOS $ImageVersion), Xcode $XCODE_VERSION, llvm-mingw $LLVM_MINGW_VERSION, macOS $MACOSX_DEPLOYMENT_TARGET"
+            echo "toolchain: $RUNNER ($IMAGE), Xcode $XCODE_VERSION, llvm-mingw $LLVM_MINGW_VERSION, macOS $MACOSX_DEPLOYMENT_TARGET"
             (cd "$dir" && shasum -a 256 gw2steamclient.dll gw2steamclient.so)
           } >"$dir/VERSION"
           tee -a "$GITHUB_STEP_SUMMARY" <"$dir/VERSION"
@@ -983,6 +886,7 @@ jobs:
         with:
           ref: ${{ env.COMMIT }}
           sparse-checkout: |
+            .depot
             .github
             include
             dlls/ntdll/unix
@@ -999,7 +903,14 @@ jobs:
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/$f" "https://github.com/rhysd/actionlint/releases/download/v$ACTIONLINT_VERSION/$f"
           echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/$f" | sha256sum -c
           tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP" actionlint
-          "$RUNNER_TEMP/actionlint" -color .github/workflows/gw2.yml
+          "$RUNNER_TEMP/actionlint" -color .depot/workflows/gw2.yml .github/workflows/gw2.yml
+      # docs/gw2/adr/0040: from permissions: on, GitHub's fallback is Depot's workflow but for the
+      # runners' names
+      - name: The two workflows agree
+        run: |
+          body() { sed -n '/^permissions:$/,$p' "$1/workflows/gw2.yml" | sed -E 's/^(  RUNNER: &runner ).*/\1/; s/^(    runs-on: )depot-/\1/'; }
+          [[ $(body .depot | wc -l) -gt 500 ]]
+          diff <(body .depot) <(body .github)
       - name: Python
         run: |
           python3 -I -m py_compile .github/gw2/*.py
@@ -1108,7 +1019,7 @@ jobs:
         run: |
           if ! gh release view "$RELEASE" >/dev/null 2>&1; then
             gh release create "$RELEASE" --prerelease --latest=false --target "$COMMIT" --title "arm64 builds of my ntdll.so, winemac.so, mmdevapi.dll, d3dx9_43.dll and gw2steamclient" \
-              --notes "CI output for GW2 on Mac's arm64 line, not a release of Wine: my ntdll.so, winemac.so, mmdevapi.dll, d3dx9_43.dll and gw2steamclient for Mach9 $MACH9_VERSION's engine, built and checked by .github/workflows/gw2.yml for each push to gw2-on-mac. One asset of each kind per commit, ntdll-arm64-<full sha>.tar.xz, macdrv-arm64-<full sha>.tar.xz, mmdevapi-arm64-<full sha>.tar.xz, d3dx9-arm64-<full sha>.tar.xz and gw2steamclient-arm64-<full sha>.tar.xz; the 30 newest of each kind stay."
+              --notes "CI output for GW2 on Mac's arm64 line, not a release of Wine: my ntdll.so, winemac.so, mmdevapi.dll, d3dx9_43.dll and gw2steamclient for Mach9 $MACH9_VERSION's engine, built and checked by .depot/workflows/gw2.yml for each push to gw2-on-mac. One asset of each kind per commit, ntdll-arm64-<full sha>.tar.xz, macdrv-arm64-<full sha>.tar.xz, mmdevapi-arm64-<full sha>.tar.xz, d3dx9-arm64-<full sha>.tar.xz and gw2steamclient-arm64-<full sha>.tar.xz; the 30 newest of each kind stay."
           fi
           id=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE" -q .id)
           for kind in ntdll macdrv mmdevapi d3dx9 gw2steamclient; do

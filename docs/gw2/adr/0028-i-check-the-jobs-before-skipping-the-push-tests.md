@@ -2,6 +2,9 @@
 
 Decided 2026-12-16. Status: accepted. Replaces #323's rule for pushes in ADR 0013.
 
+Changed on 2026-12-25 by ADR 0040: my pull requests run on Depot, whose checks don't show a job's steps,
+so I find no proof and every push runs its tests.
+
 Changed on 2026-12-25 by ADR 0039: the three `full-*` lanes are steps of the build job, and I read them
 there. The build waits for this check.
 

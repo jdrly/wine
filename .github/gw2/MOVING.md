@@ -39,12 +39,14 @@ the "Upstream has it" column for the rest.
 Rebase my commits onto the new commit (which ones, since the move to 0.4.0: section 3b), with the
 first table of `UPSTREAM.md` as the list of hooks to carry over. Then each of these, with where its new value comes from:
 
-- `BASE_COMMIT` in `.github/workflows/gw2.yml`'s `env:`: the commit of step 1, and its comment's
+- `BASE_COMMIT` in the `env:` of `.depot/workflows/gw2.yml`, and the same in its copy for GitHub's
+  runners, `.github/workflows/gw2.yml` (Lint fails when the two differ): the commit of step 1, and its comment's
   `wine-<version>-<n>-g<sha>`.
 - `ENGINE_RUNNER` and `ENGINE_XCODE_VERSION` in the same block, with the comment above them: the
   image and Xcode of Mach9's release run for the new tag (its run log names both).
-- `RUNNER` and `XCODE_VERSION`: the engine's two if GitHub assigns that runner, for the strict
-  gate, otherwise the newest Xcode image my app builds with. See the last section.
+- `RUNNER` and `XCODE_VERSION`: Depot's image with the engine's Xcode if it has one, otherwise the
+  newest Xcode my app builds with. In GitHub's copy the engine's two, for the strict gate. See the
+  last section.
 - `LLVM_MINGW_VERSION` and `LLVM_MINGW_SHA256`: Mach9's `pins/redist.env` at the new tag.
 - `MACH9_VERSION` and `MACH9_SHA256`: the new tag, and the sha256 of its
   `wine-<tag>-macos-arm64.tar.xz`, computed from the download.
@@ -145,7 +147,10 @@ decision first.
 
 ## The runner
 
-For 0.8.1 I stay on the engine's toolchain, xcode-27 with Xcode 27.2. The strict gate applies.
+Since 2026-12-25 it is Depot's `depot-macos-27` with Xcode 27.2, and the structural gate applies, since
+GitHub had no xcode-27 runner for me ([ADR 0040](../../docs/gw2/adr/0040-ci-runs-on-depot-macos-27.md)).
+A run of GitHub's copy, `gh workflow run gw2.yml --repo jdrly/wine --ref <branch>`, is on 0.8.1's own
+toolchain, xcode-27 with Xcode 27.2, and gets the strict gate.
 
 Until 2026-11-12 it ran on macos-26 with Xcode 26.6, and my build of the engine's commit was the
 engine's ntdll.so and winemac.so byte for byte in the header, every section of every loaded

@@ -3,6 +3,9 @@
 Decided 2026-12-25. Status: accepted. Replaces the one job per lane of ADR 0016, and changes where
 ADR 0028 looks for the lanes.
 
+Changed on 2026-12-25 by ADR 0040: the one runner is Depot's `depot-macos-27`, not `xcode-27`, and
+`tested.py` finds no pull request run there, so every push runs its lanes.
+
 GitHub often has no `xcode-27` runner for me. A job that gets none is cancelled after about 15 minutes
 without having run a step. A full run asked for four, one for the build and one for each lane, and a
 pull request that reaches only my `ntdll.so` asked for three. Each was another chance to wait, and one

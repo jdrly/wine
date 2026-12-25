@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# gw2 (jdrly/gw2-on-mac#569, docs/gw2/adr/0032): what a run of .github/workflows/gw2.yml owes, from
+# gw2 (jdrly/gw2-on-mac#569, docs/gw2/adr/0032): what a run of .depot/workflows/gw2.yml owes, from
 # the files the change touches. The workflow's first job runs it, and tested.py imports it, so the
 # two can't disagree about a file.
 #
@@ -27,7 +27,7 @@ LIBS = [NTDLL, WINEMAC, MMDEVAPI, D3DX9]
 
 # The first row that matches a path decides, and * matches a / as well. A path without a row is
 # FULL: include/, server/ and tools/ reach more than one file, dlls/win32u is linked into
-# winemac.so, and .github/ and the tests' shared scripts decide what a green run means.
+# winemac.so, and .depot/, .github/ and the tests' shared scripts decide what a green run means.
 # A row that is too narrow costs minutes. One that is too wide skips a test without a sound.
 TABLE = [(pattern, kind) for kind, patterns in (
     # the Mac driver's steam_overlay.c has them in it (docs/gw2/adr/0038)
@@ -57,12 +57,13 @@ CORE_ONLY = ("tests/gw2/addon/*", "tests/gw2/avx.c", "tests/gw2/dlsuspend.c", "t
 # run when MACH9_VERSION changes
 ENGINE_BUGS = ("dlls/ntdll/unix/msync.c", "tests/gw2/mutexall.c", "tests/gw2/putback.c",
                "tests/gw2/matrix.zsh", "tests/gw2/run.zsh")
-WORKFLOW = ".github/workflows/gw2.yml"
+# GitHub's copy of it (docs/gw2/adr/0040) has the same pins, and Lint holds the two together
+WORKFLOW = ".depot/workflows/gw2.yml"
 # What the two broken builds test. MACH9_VERSION and the rest of the engine's pins are in WORKFLOW.
 GATE = (".github/gw2/compare.py", ".github/gw2/wine.zsh", WORKFLOW)
 # What decides whether a test runs and what its result means. A push that changes one of these
 # tests itself, whatever its pull request ran.
-HARNESS = (".github/*", "tests/gw2/lib.zsh", "tests/gw2/run.zsh")
+HARNESS = (".depot/*", ".github/*", "tests/gw2/lib.zsh", "tests/gw2/run.zsh")
 
 # The full run's lanes have names of their own, and only they run everything at full length.
 # tested.py looks for all three, so no reduced run can stand in for a full one.
@@ -209,7 +210,7 @@ def self_test():
             "tests/gw2/matrix.zsh", "tests/gw2/wakes.c", "tests/gw2/spin.c", "tests/gw2/evpool.c",
             "tests/gw2/arm64/apflg.c", "tests/gw2/native/sem_one.c", "tests/gw2/native/fexstats.c"]
     docs = ["AGENTS.md", ".github/gw2/SWITCHES.md", "docs/gw2/adr/README.md", "docs/notes", "tests/gw2/NOTES.md"]
-    shared = [WORKFLOW, ".github/actionlint.yaml", "tests/gw2/run.zsh", "tests/gw2/lib.zsh"] + [
+    shared = [WORKFLOW, ".depot/workflows/new.yml", ".github/workflows/gw2.yml", ".github/actionlint.yaml", "tests/gw2/run.zsh", "tests/gw2/lib.zsh"] + [
         f".github/gw2/{f}" for f in ("wine.zsh", "compare.py", "tested.py", "scope.py", "trees.zsh", "programs.zsh",
                                      "pe.zsh", "switches.zsh", "heatreq.py")]
     unknown = ["dlls/gw2steamclient/trust.c", "dlls/gw2steamclient/session.h", "dlls/gw2steamclient/unixlib.h",

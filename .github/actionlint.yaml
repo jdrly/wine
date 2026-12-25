@@ -1,5 +1,8 @@
-# xcode-27 is GitHub's Xcode 27 image (GitHub-hosted, not a self-hosted runner), which actionlint
-# doesn't know yet
+# The macOS runners actionlint doesn't know yet, neither of them self-hosted: depot-macos-27 is Depot's,
+# for .depot/workflows, and xcode-27 is GitHub's Xcode 27 image, for the copy in .github/workflows.
+# depot-ubuntu-24.04 is Depot's too.
 self-hosted-runner:
   labels:
+    - depot-macos-27
+    - depot-ubuntu-24.04
     - xcode-27
