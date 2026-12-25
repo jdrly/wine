@@ -2,6 +2,9 @@
 
 Decided 2026-12-16. Status: accepted. Replaces #323's rule for pushes in ADR 0013.
 
+Changed on 2026-12-25 by ADR 0039: the three `full-*` lanes are steps of the build job, and I read them
+there. The build waits for this check.
+
 Changed on 2026-12-24 by ADR 0032: the one run needs the build, Lint and all three `full-*` lanes,
 whatever paths changed. A pull request that built and tested one file has none of those lanes, so the
 push after it runs them. The paths that always cost the push its tests are `scope.py`'s harness paths:

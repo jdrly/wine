@@ -1,5 +1,5 @@
 #!/bin/zsh
-# gw2 (jdrly/gw2-on-mac#229, #569): the test programs, built once for every job of a run. Every
+# gw2 (jdrly/gw2-on-mac#229, #569): the test programs, built once for every lane of a run. Every
 # tests/gw2/*.c is found here, so a new one needs no line in the workflow.
 #
 #   programs.zsh <source dir> <out dir>

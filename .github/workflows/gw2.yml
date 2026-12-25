@@ -2,10 +2,10 @@
 # and d3dx9_43.dll for Mach9 $MACH9_VERSION's engine, built on GitHub's runner the way Mach9's CI built
 # the engine's, and checked against the engine's files. Nothing here runs on my Mac.
 #
-# The toolchain and the gate (jdrly/gw2-on-mac#124). The build and test jobs run on $RUNNER with
-# Xcode $XCODE_VERSION. With the engine's own, $ENGINE_RUNNER and Xcode $ENGINE_XCODE_VERSION, my
-# build of the engine's commit is held to the strict gate, byte for byte; with any other it is held
-# to the structural gate: the engine's exports and where each points, imports, libraries, install
+# The toolchain and the gate (jdrly/gw2-on-mac#124). The build job, which runs the tests too, is on
+# $RUNNER with Xcode $XCODE_VERSION. With the engine's own, $ENGINE_RUNNER and Xcode
+# $ENGINE_XCODE_VERSION, my build of the engine's commit is held to the strict gate, byte for byte;
+# with any other it is held to the structural gate: the engine's exports and where each points, imports, libraries, install
 # name, rpaths, minos, segments, sections and functions by name, with the functions and sections
 # whose bytes differ only a report (.github/gw2/compare.py). Going back is one edit: RUNNER and
 # XCODE_VERSION below to the engine's values. Why my build runs on another runner than the
@@ -22,7 +22,7 @@
 # changes: what the run owes, from the changed files (.github/gw2/scope.py). Its outputs:
 #   scope: docs (only *.md and docs/: no build), winemac, mmdevapi, d3dx9, steamclient, ntdll or full. libs: the
 #   files the build makes in place of the engine's. steamclient: whether it makes gw2steamclient.
-#   lanes: the tests job's lanes. engine_bugs: whether mutexall's and putback's runs under the
+#   lanes: the lanes the build job runs. engine_bugs: whether mutexall's and putback's runs under the
 #   engine's ntdll.so are owed, which have to lose a race to pass (jdrly/gw2-on-mac#324,
 #   docs/gw2/adr/0009). selftest: whether the two broken builds are. The reasons are in the run's
 #   summary.
@@ -72,29 +72,34 @@
 #   gw2steamclient.dll and .so (docs/gw2/adr/0037) replace nothing of the engine's, so no compare
 #   holds them. "Stage gw2steamclient" checks their shape, and they are the artifact
 #   gw2steamclient-arm64-<commit>.
-#   With the scope winemac, mmdevapi, d3dx9 or steamclient the job then tests its file itself, on
-#   the same runner, with tests/gw2/winemac.zsh, mmdevapi.zsh, d3dx9.zsh or steamclient.zsh.
-# tested: on a push I check the merged pull request's tree, ancestry and individual jobs
-#   (.github/gw2/tested.py, jdrly/gw2-on-mac#531, docs/gw2/adr/0028). I need one run with a successful
-#   build, Lint and all three full lanes. A reduced run has none of those lanes, so after it the push
-#   runs them. A change to the workflow, a CI script, run.zsh, lib.zsh or actionlint's config always
-#   runs the push tests. A missing answer costs another test run. The build starts without waiting for
-#   this check.
-# tests: the lanes, one job each, side by side (docs/gw2/adr/0016), under the engine from the release
+#   The job then runs the tests itself, on the same runner, so a run waits for one $RUNNER and not
+#   for four (docs/gw2/adr/0039). With the scope winemac, mmdevapi, d3dx9 or steamclient it tests its
+#   file with tests/gw2/winemac.zsh, mmdevapi.zsh, d3dx9.zsh or steamclient.zsh. Otherwise it runs the
+#   lanes the changes job names, one step each, one after the other, under the engine from the release
 #   tarball with my files in it. .github/gw2/trees.zsh makes the trees and boots one prefix for each.
 #   - ntdll-core and ntdll-heat, on a pull request that reaches only my ntdll.so: tests/gw2/ntdll.zsh
 #     with matrix.zsh's short runs. Heat stays out when only core's tests changed.
 #   - full-window, winemac.zsh, mmdevapi.zsh, d3dx9.zsh and steamclient.zsh, and full-core and
-#     full-heat, ntdll.zsh at full length, on every full run. tested.py looks for these three names.
-#   A run that has to fail prints "expected", not "FAIL", so a green run's log has no line that starts
-#   with FAIL.
+#     full-heat, ntdll.zsh at full length, on every full run whose tree tested didn't find green.
+#     tested.py looks for these three steps by name.
+#   No lane starts unless everything before it passed. A red lane doesn't stop the next one, and the
+#   job is red after it. Each lane has a folder of its own with its trees, prefixes and programs, and
+#   the lane before leaves none. A run that has to fail prints "expected", not "FAIL", so a green
+#   run's log has no line that starts with FAIL.
+# tested: on a push I check the merged pull request's tree, ancestry and jobs
+#   (.github/gw2/tested.py, jdrly/gw2-on-mac#531, docs/gw2/adr/0028). I need one run with Lint and a
+#   successful build job that ran all three full lanes. A reduced run has none of those lanes, so
+#   after it the push runs them. A change to the workflow, a CI script, run.zsh, lib.zsh or
+#   actionlint's config always runs the push tests. A missing answer costs another test run. The build
+#   waits for this check, which takes seconds beside the changes job.
 # lint: actionlint (.github/actionlint.yaml names the xcode-27 label), the Python scripts compile,
 #   scope.py's and tested.py's offline checks, gw2steamclient's fixtures
 #   (tests/gw2/steamclient), compare.py's self-test on the engine's files (every address-bearing
 #   instruction changed in turn), .github/gw2/SWITCHES.md names exactly the switches the sources
 #   read, and heatreq.h's request list is enum request's (.github/gw2/heatreq.py).
-# publish: only on a push to gw2-on-mac. I need a green build and Lint, and either green tests or the
-#   skip that tested approved. I pack ntdll-arm64-<commit>.tar.xz, macdrv-arm64-<commit>.tar.xz,
+# publish: only on a push to gw2-on-mac. I need a green build, Lint and tested, and either all
+#   three full lanes green in the build or the skip that tested approved. I pack
+#   ntdll-arm64-<commit>.tar.xz, macdrv-arm64-<commit>.tar.xz,
 #   mmdevapi-arm64-<commit>.tar.xz, d3dx9-arm64-<commit>.tar.xz and gw2steamclient-arm64-<commit>.tar.xz,
 #   print their sha256 and add the five
 #   to the pre-release arm64-builds, the one release this workflow makes, never marked latest, which keeps the 30 newest of
@@ -130,9 +135,9 @@ env:
   GW2: ${{ github.workspace }}/gw2-ci/.github/gw2
   # athei/wine's commit Mach9 0.8.1 was built from (wine-12.0-rc2-99-gba2c1c0c41e), where gw2-on-mac starts
   BASE_COMMIT: ba2c1c0c41e0c9d615c69dd25456b592c42849b7
-  # The runner and Xcode my build and tests use; their runs-on read the anchor, since runs-on can't
-  # read env. With the engine's two below, my build of the engine's commit gets the strict gate; with
-  # any other, the structural one. xcode-27 has Xcode 27.0 and 27.1 (macOS SDK 27.0) and 27.2 (SDK
+  # The runner and Xcode my build and tests use. The job's runs-on is an alias of RUNNER's anchor,
+  # since runs-on can't read env. With the engine's two below, my build of the engine's commit gets
+  # the strict gate; with any other, the structural one. xcode-27 has Xcode 27.0 and 27.1 (macOS SDK 27.0) and 27.2 (SDK
   # 27.2; actions/runner-images, images/macos/xcode-27-arm64-Readme.md). 27.2 is the one my app and
   # my DXMT fork build with.
   RUNNER: &runner xcode-27
@@ -214,12 +219,15 @@ jobs:
 
   build:
     name: Build ntdll.so, winemac.so, mmdevapi.dll, d3dx9_43.dll and gw2steamclient
-    needs: changes
+    needs: [changes, tested]
     if: needs.changes.outputs.scope != 'docs'
     runs-on: *runner
     timeout-minutes: 60
     permissions:
       contents: read
+    outputs:
+      # what publish asks for when tested found no green run of this tree
+      full: ${{ steps.window.outcome == 'success' && steps.core.outcome == 'success' && steps.heat.outcome == 'success' }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "27.0"
       SCOPE: ${{ needs.changes.outputs.scope }}
@@ -228,6 +236,7 @@ jobs:
       # 1 to build gw2steamclient.dll and .so too (docs/gw2/adr/0037). They are in no loop over
       # GW2_LIBS, since the engine and its commit have nothing to compare them with
       STEAMCLIENT: ${{ needs.changes.outputs.steamclient }}
+      ENGINE_BUGS: ${{ needs.changes.outputs.engine_bugs }}
       SRC: /Users/runner/work/mach9/mach9/src
       BUILD: /Users/runner/work/mach9/mach9/build/wine
       MINGW_DIR: ${{ github.workspace }}/toolchains/llvm-mingw
@@ -751,7 +760,7 @@ jobs:
           key: ${{ steps.basekey.outputs.prefix }}${{ env.COMMIT }}
           path: ${{ runner.temp }}/baseline
 
-      # built once for every job of the run, from this commit's tree, which "Build this commit" left
+      # built once for every lane of the run, from this commit's tree, which "Build this commit" left
       # in $SRC
       - name: Build the test programs
         run: |
@@ -868,16 +877,9 @@ jobs:
           path: dist/d3dx9
           retention-days: 7
           if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: env.SCOPE == 'ntdll' || env.SCOPE == 'full'
-        with:
-          name: programs-${{ env.COMMIT }}
-          path: ${{ runner.temp }}/tests
-          retention-days: 1
-          if-no-files-found: error
 
       # jdrly/gw2-on-mac#569: a pull request that reaches only my winemac.so, only my mmdevapi.dll or
-      # only my d3dx9_43.dll is tested here, so it needs one runner and waits for none after the build
+      # only my d3dx9_43.dll is tested here with its script alone
       - name: Test my winemac.so
         if: env.SCOPE == 'winemac'
         run: |
@@ -901,108 +903,77 @@ jobs:
             steamclient=dist/steamclient/gw2steamclient.so
           "$SRC/tests/gw2/steamclient.zsh" "$RUNNER_TEMP"
 
-  tests:
-    name: Tests on the engine (${{ matrix.lane }})
-    needs: [changes, tested, build]
-    if: needs.tested.outputs.green != '1' && needs.changes.outputs.lanes != '[]'
-    runs-on: *runner
-    # One job per lane the changes job names, side by side (docs/gw2/adr/0016). A red lane doesn't
-    # stop the others.
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        lane: ${{ fromJSON(needs.changes.outputs.lanes) }}
-    env:
-      ENGINE_BUGS: ${{ needs.changes.outputs.engine_bugs }}
-      LANE: ${{ matrix.lane }}
-    steps:
-      # the Xcode the build used, for the native tests' clang
-      - name: Select Xcode
+      # docs/gw2/adr/0039: the lanes. This step runs only when every step above passed and tested didn't
+      # find this tree green, and no lane runs without it.
+      - name: The engine tests are owed
+        id: owed
+        if: needs.tested.outputs.green != '1' && needs.changes.outputs.lanes != '[]'
+        env:
+          LANES: ${{ needs.changes.outputs.lanes }}
         run: |
-          app=/Applications/Xcode_$XCODE_VERSION.app
-          [[ -d $app ]] || { echo "::error::Xcode $XCODE_VERSION isn't on this runner's image ($ImageOS $ImageVersion)"; exit 1; }
-          sudo xcode-select -s "$app"
           {
-            echo "### Toolchain"
-            echo '```'
-            echo "$RUNNER, image $ImageOS $ImageVersion, macOS $(sw_vers -productVersion)"
-            echo "$(sysctl -n hw.ncpu) CPUs, $(( $(sysctl -n hw.memsize) / 1073741824 )) GB of memory"
-            xcodebuild -version | sed -n 1p
-            echo "macOS SDK $(xcrun -sdk macosx --show-sdk-version)"
-            clang --version | sed -n 1p
-            echo '```'
+            echo "### Engine tests"
+            echo "$LANES on $(sysctl -n hw.ncpu) CPUs with $(( $(sysctl -n hw.memsize) / 1073741824 )) GB of memory"
           } | tee -a "$GITHUB_STEP_SUMMARY"
-      # only the scripts and the tests, not the whole Wine tree; the Mac driver's sources for the
-      # headers tests/gw2/native/*.c build, ntdll's unix side for fexstats.c's, and win32u for
-      # ratio.c's make_ratio() with the server's ratio fields
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ env.COMMIT }}
-          sparse-checkout: |
-            .github/gw2
-            tests/gw2
-            dlls/winemac.drv
-            dlls/ntdll/unix
-            dlls/win32u
-            server
-          persist-credentials: false
-
-      - name: Restore Mach9
-        id: mach9
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: mach9-tarball-${{ env.MACH9_VERSION }}
-          path: toolchains/mach9.tar.xz
-      - name: Download Mach9
-        if: steps.mach9.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p toolchains
-          curl -fsSL --retry 3 -o toolchains/mach9.tar.xz \
-            "https://github.com/athei/mach9/releases/download/$MACH9_VERSION/wine-$MACH9_VERSION-macos-arm64.tar.xz"
-      # each file the run built, in a folder of its artifact's name
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: '*-arm64-${{ env.COMMIT }}'
-          path: ${{ runner.temp }}/dist
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: programs-${{ env.COMMIT }}
-          path: ${{ runner.temp }}/tests
-
-      # what each lane runs is in the scripts it names
-      - name: The engine trees
-        run: |
+          df -h "$RUNNER_TEMP"
+      # One step a lane, all with the first one's script. What a lane runs is in the scripts it calls.
+      # tested.py reads the names, and its self-test holds them to these lines.
+      - name: Tests on the engine (full-window)
+        id: window
+        if: ${{ !cancelled() && steps.owed.outcome == 'success' && contains(fromJSON(needs.changes.outputs.lanes), 'full-window') }}
+        timeout-minutes: 20
+        env:
+          LANE: full-window
+        run: &lane |
+          # the lane before leaves nothing: no tree, prefix, log or program
+          rm -rf "$RUNNER_TEMP"/lane-*
+          work=$RUNNER_TEMP/lane-$LANE
+          mkdir "$work"
+          cp -Rc "$RUNNER_TEMP/tests" "$work/tests"
           case $LANE in
             full-window)
-              trees=("macdrv=$RUNNER_TEMP/dist/macdrv-arm64-$COMMIT/winemac.so" "mmdevapi=$RUNNER_TEMP/dist/mmdevapi-arm64-$COMMIT/mmdevapi.dll"
-                "d3dx9=$RUNNER_TEMP/dist/d3dx9-arm64-$COMMIT/d3dx9_43.dll"
-                "steamclient=$RUNNER_TEMP/dist/gw2steamclient-arm64-$COMMIT/gw2steamclient.dll"
-                "steamclient=$RUNNER_TEMP/dist/gw2steamclient-arm64-$COMMIT/gw2steamclient.so")
+              trees=(macdrv=dist/macdrv/winemac.so mmdevapi=dist/mmdevapi/mmdevapi.dll d3dx9=dist/d3dx9/d3dx9_43.dll
+                steamclient=dist/steamclient/gw2steamclient.dll steamclient=dist/steamclient/gw2steamclient.so)
               boot=(macdrv) ;;
-            *)
-              # download-artifact leaves out the artifact's folder when its pattern matches only one, as
-              # on a pull request that builds ntdll.so alone
-              ntdll=$RUNNER_TEMP/dist/ntdll-arm64-$COMMIT/ntdll.so
-              [[ -f $ntdll ]] || ntdll=$RUNNER_TEMP/dist/ntdll.so
-              trees=("mine=$ntdll") boot=(engine mine) ;;
+            *) trees=(mine=dist/ntdll/ntdll.so) boot=(engine mine) ;;
           esac
-          .github/gw2/trees.zsh unpack toolchains/mach9.tar.xz "$RUNNER_TEMP" "${trees[@]}"
-          .github/gw2/trees.zsh boot "$RUNNER_TEMP" "$RUNNER_TEMP/tests/smoke.exe" "${boot[@]}"
-      - name: Run them
-        run: |
+          "$GW2/trees.zsh" unpack toolchains/mach9.tar.xz "$work" "${trees[@]}"
+          "$GW2/trees.zsh" boot "$work" "$work/tests/smoke.exe" "${boot[@]}"
           status=0
           case $LANE in
             full-window)
-              tests/gw2/winemac.zsh "$RUNNER_TEMP" || status=1
-              tests/gw2/mmdevapi.zsh "$RUNNER_TEMP" || status=1
-              tests/gw2/d3dx9.zsh "$RUNNER_TEMP" || status=1
-              tests/gw2/steamclient.zsh "$RUNNER_TEMP" || status=1 ;;
-            full-core | full-heat) GW2_FULL=1 tests/gw2/ntdll.zsh "${LANE#full-}" "$RUNNER_TEMP" || status=1 ;;
-            ntdll-core | ntdll-heat) GW2_FULL=0 tests/gw2/ntdll.zsh "${LANE#ntdll-}" "$RUNNER_TEMP" || status=1 ;;
+              for f in winemac mmdevapi d3dx9 steamclient; do "$SRC/tests/gw2/$f.zsh" "$work" || status=1; done ;;
+            full-core | full-heat) GW2_FULL=1 "$SRC/tests/gw2/ntdll.zsh" "${LANE#full-}" "$work" || status=1 ;;
+            ntdll-core | ntdll-heat) GW2_FULL=0 "$SRC/tests/gw2/ntdll.zsh" "${LANE#ntdll-}" "$work" || status=1 ;;
             *) echo "::error::nothing runs the lane $LANE"; exit 1 ;;
           esac
           exit "$status"
+      - name: Tests on the engine (full-core)
+        id: core
+        if: ${{ !cancelled() && steps.owed.outcome == 'success' && contains(fromJSON(needs.changes.outputs.lanes), 'full-core') }}
+        timeout-minutes: 20
+        env:
+          LANE: full-core
+        run: *lane
+      - name: Tests on the engine (full-heat)
+        id: heat
+        if: ${{ !cancelled() && steps.owed.outcome == 'success' && contains(fromJSON(needs.changes.outputs.lanes), 'full-heat') }}
+        timeout-minutes: 20
+        env:
+          LANE: full-heat
+        run: *lane
+      - name: Tests on the engine (ntdll-core)
+        if: ${{ !cancelled() && steps.owed.outcome == 'success' && contains(fromJSON(needs.changes.outputs.lanes), 'ntdll-core') }}
+        timeout-minutes: 20
+        env:
+          LANE: ntdll-core
+        run: *lane
+      - name: Tests on the engine (ntdll-heat)
+        if: ${{ !cancelled() && steps.owed.outcome == 'success' && contains(fromJSON(needs.changes.outputs.lanes), 'ntdll-heat') }}
+        timeout-minutes: 20
+        env:
+          LANE: ntdll-heat
+        run: *lane
 
   lint:
     name: Lint
@@ -1075,12 +1046,11 @@ jobs:
 
   publish:
     name: Publish
-    needs: [tested, build, tests, lint]
+    needs: [tested, build, lint]
     if: >-
       ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/gw2-on-mac' &&
-      needs.build.result == 'success' && needs.lint.result == 'success' &&
-      (needs.tests.result == 'success' ||
-      (needs.tests.result == 'skipped' && needs.tested.outputs.green == '1')) }}
+      needs.tested.result == 'success' && needs.build.result == 'success' && needs.lint.result == 'success' &&
+      (needs.tested.outputs.green == '1' || needs.build.outputs.full == 'true') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write

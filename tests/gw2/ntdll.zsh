@@ -1,6 +1,6 @@
 #!/bin/zsh
-# gw2 (jdrly/gw2-on-mac#569, docs/gw2/adr/0032): the tests of my ntdll.so, in two lanes that run side
-# by side, one runner each. A new test of it goes here or in matrix.zsh, and
+# gw2 (jdrly/gw2-on-mac#569, docs/gw2/adr/0032): the tests of my ntdll.so, in two lanes that run one
+# after the other in the build job (docs/gw2/adr/0039). A new test of it goes here or in matrix.zsh, and
 # .github/workflows/gw2.yml stays as it is.
 #
 #   ntdll.zsh core <work>    rundll.exe, and matrix.zsh's blocks 1, 2, 3, 3b and 8
