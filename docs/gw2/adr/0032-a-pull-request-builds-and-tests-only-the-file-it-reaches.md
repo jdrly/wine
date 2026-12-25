@@ -3,6 +3,9 @@
 Decided 2026-12-24. Status: accepted. Replaces the selection of ADR 0012 and the lanes of ADR 0016,
 reverses 0012's "no cached base build", and changes what ADR 0028 asks of a pull request's run.
 
+Changed on 2026-12-25 by ADR 0040: the workflow is `.depot/workflows/gw2.yml` and runs on Depot, on
+`depot-macos-27`. The tiers are as below, but no push skips its lanes, also not after a full run.
+
 Changed on 2026-12-25 by ADR 0039: every lane runs in the build job, on the same runner, as the tests of
 `winemac.so` do. The lanes and what they run are as below.
 

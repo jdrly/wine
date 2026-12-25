@@ -2,8 +2,6 @@
 
 Decided 2026-11-17. Status: accepted.
 
-Changed on 2026-11-27 by ADR 0024: block 7 is gone, so the window lane runs the window steps alone.
-
 Changed on 2026-12-25 by ADR 0039: the lanes are steps of the build job, one after the other on its
 runner, not a job each.
 
@@ -12,6 +10,8 @@ and `full-heat` (blocks 1b, 4, 5 and 6). A pull request that reaches only my `nt
 `ntdll-core` and `ntdll-heat` instead, with short runs, and one that reaches only my `winemac.so` or
 my `mmdevapi.dll` is tested in the build job. The smoke lane is gone. The lists of blocks are in
 `tests/gw2/ntdll.zsh`, and `.github/gw2/scope.py` names the lanes, not the two places below.
+
+Changed on 2026-11-27 by ADR 0024: block 7 is gone, so the window lane runs the window steps alone.
 
 Until now a pull request's run was one line of work: the build, then one tests job that ran the
 window steps and then the matrix. In run 44001124649 (pull request #42) the build took 4.0 minutes

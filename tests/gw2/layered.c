@@ -197,6 +197,8 @@ static int overlay_steps( HWND lower_hwnd )
     if (!SendMessageW( lower_hwnd, WM_ACTIVATE_APP, 0, 0 )) return fail( "bringing the lower window's process to the front" );
     step( "lower" );
     if (!look( lower_hwnd )) return fail( "app_overlay" );
+    /* on a fresh system macOS answers the first look with a dialog, which takes the front (ADR 0040) */
+    if (!SendMessageW( lower_hwnd, WM_ACTIVATE_APP, 0, 0 )) return fail( "keeping the lower window's process in front" );
 
     step( "overlay" );
     if (!(hwnd = CreateWindowExW( OVERLAY_STYLE, L"gw2 test overlay", L"gw2 test overlay", WS_POPUP, 320, 320, 293, 200,

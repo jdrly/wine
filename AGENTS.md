@@ -9,7 +9,7 @@ it builds a module the engine doesn't have, `gw2steamclient.dll` and `.so`, whic
 player's macOS Steam (`docs/gw2/adr/0037`). My app doesn't install it yet. Up to
 2026-11-27 there was a `win32u.so` as well (`docs/gw2/adr/0024`). The branch starts at athei/wine
 `ba2c1c0c41e` (wine-12.0-rc2-99), the commit Mach9 0.8.1's engine was built from, which
-`.github/workflows/gw2.yml` names as `BASE_COMMIT`. My earlier bases were `af7a71d3524`
+`.depot/workflows/gw2.yml` names as `BASE_COMMIT`. My earlier bases were `af7a71d3524`
 (Mach9 0.7.0), `501796b0ed1` (Mach9 0.4.0) and `53def89293a` (Mach9 0.3.1).
 
 - Nothing goes to athei's repositories or to WineHQ: no pull request, issue, comment or mail from
@@ -24,7 +24,12 @@ player's macOS Steam (`docs/gw2/adr/0037`). My app doesn't install it yet. Up to
   squashing (`.github/gw2/MOVING.md` §3b). Nobody pushes to `gw2-on-mac` directly. Commit
   subjects read `Area: What it does`, and the body names the issue as `Refs jdrly/gw2-on-mac#<issue>`.
 
-## Builds and tests run on GitHub's runner only
+## Builds and tests run on Depot's runner only
+
+Depot CI runs `.depot/workflows/gw2.yml` on `depot-macos-27` (`docs/gw2/adr/0040`), and a macOS minute
+there costs money. `.github/workflows/gw2.yml` is its copy for GitHub's runners and starts by hand only.
+A change to one goes into the other, or Lint fails. `depot ci run list --org jhrqfkmrdn --repo jdrly/wine`
+lists the runs.
 
 GitHub disabled this fork's workflows once for wasted compute. A pull request that reaches only one
 of my four files, or only gw2steamclient, builds and tests that one (`docs/gw2/adr/0032`). One that
@@ -76,7 +81,7 @@ A fix to athei's or Wine's code without a switch goes into `UPSTREAM.md`'s secon
 
 ## Read on
 
-- the header of `.github/workflows/gw2.yml`: what each job does and what the two gates mean
+- the header of `.depot/workflows/gw2.yml`: what each job does and what the two gates mean
 - the header of `tests/gw2/matrix.zsh`: the test matrix, and `tests/gw2/ntdll.zsh`'s: its two lanes
 - `.github/gw2/MOVING.md`: moving to another Mach9 release
 - the GW2 on Mac workspace's `AGENTS.md` and `docs/research/`: the project's rules and measurements

@@ -3,6 +3,11 @@
 # one pull request run passed Lint and a build job that ran all three full lanes on this tree
 # (docs/gw2/adr/0039: a lane is a step of the build job). A reduced run, one of my files or ntdll.so's
 # short lanes, skips the steps with a full lane's name, so it never counts. Lint runs --self-test.
+#
+# Since docs/gw2/adr/0040 my pull requests run on Depot, so this finds no run and answers 0, and every
+# push runs its lanes. Depot's checks on a commit are no proof to read in its place: they name the job
+# and not its steps, so a reduced build looks like a full one, and a run I start from a patched
+# checkout with "depot ci run" leaves the same checks on the commit.
 import json
 import os
 import re
@@ -218,7 +223,7 @@ def self_test():
         check(0, jobs=[j for j in full if j != job])
         for result in ("failure", "skipped", "cancelled"):
             check(0, jobs=[dict(j, conclusion=result) if j == job else j for j in full])
-    for path in (".github/workflows/gw2.yml", ".github/gw2/tested.py", ".github/gw2/scope.py",
+    for path in (".depot/workflows/gw2.yml", ".github/workflows/gw2.yml", ".github/gw2/tested.py", ".github/gw2/scope.py",
                  ".github/gw2/wine.zsh", ".github/gw2/compare.py", ".github/gw2/trees.zsh",
                  ".github/actionlint.yaml", "tests/gw2/run.zsh", "tests/gw2/lib.zsh"):
         check(0, [driver, path])
@@ -240,11 +245,11 @@ def self_test():
     paths = [f"include/{i}.h" for i in range(300)]
     check(1, paths[:299])
     check(0, paths)
-    check(0, paths[:100] + [".github/workflows/gw2.yml"])
+    check(0, paths[:100] + [scope.WORKFLOW])
 
     # the workflow's own lines: the build job's name, and one step for each lane, which runs the lane
     # it is named after
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../workflows/gw2.yml"), encoding="utf-8") as f:
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..", scope.WORKFLOW), encoding="utf-8") as f:
         workflow = f.read()
     steps = re.findall(r"^      - name: Tests on the engine \((.*)\)\n(?:        id: .*\n)?"
                        r"        if: .* contains\(fromJSON\(needs\.changes\.outputs\.lanes\), '\1'\) }}\n"
