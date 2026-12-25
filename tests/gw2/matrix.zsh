@@ -55,7 +55,9 @@
 #    FEX_PROFILESTATS=1, once, 8 seconds. Block 2 runs it for a second with the sampler unset and set
 #    for another program, where no file of the sampler's may appear either. (jdrly/gw2-on-mac#111)
 #    Then once more under a clone of my tree whose FEX has another build id (one byte of the engine's
-#    changed), named in WINE_HEAT_PROF_FEX: the sampler has to take it.
+#    changed), named in WINE_HEAT_PROF_FEX: the sampler has to take it. In between, prof.exe's named
+#    game thread and planted slow frames, with WINE_HEAT_PROF_HITCH and WINE_HEAT_PROF_GAME, and with
+#    neither (GW2_TEST_PROF_FRAMES in prof.c).
 # 6. (jdrly/gw2-on-mac#60) requests three runs under mine with counting, the first two with
 #    FEX_PROFILESTATS=1 (jdrly/gw2-on-mac#111). Beside it, (jdrly/gw2-on-mac#99) timers three runs
 #    under mine with counting, (jdrly/gw2-on-mac#111) prof under that clone with the sampler and
@@ -153,7 +155,7 @@ quiet() {
   shift 3
   [[ $wine == "$engine" ]] && programs=(${programs:#*/(${(~j:|:)engine_bugs}).exe})
   mkdir -p "$log"
-  env -u WINE_HEAT_SPIN_ISB -u WINE_HEAT_SEM_ONE_SPIN -u WINE_HEAT_ALERT_PARK -u WINE_HEAT_NO_AVX -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_GAME_PRIO -u WINE_HEAT_APFLG -u WINE_HEAT_EXE -u WINE_HEAT_LOG -u WINE_HEAT_DUMP_MS "$@" \
+  env -u WINE_HEAT_SPIN_ISB -u WINE_HEAT_SEM_ONE_SPIN -u WINE_HEAT_ALERT_PARK -u WINE_HEAT_NO_AVX -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_PROF_HITCH -u WINE_HEAT_PROF_GAME -u WINE_HEAT_GAME_PRIO -u WINE_HEAT_APFLG -u WINE_HEAT_EXE -u WINE_HEAT_LOG -u WINE_HEAT_DUMP_MS "$@" \
     GW2_TEST_AVX=visible GW2_TEST_GAMEPRIO=smoke GW2_TEST_APFLG=off GW2_TEST_COMPAT_TRAP=$compat_trap GW2_TEST_PRODUCER_SECONDS=$quiet_soak GW2_TEST_WAIT_ALLS=20000 GW2_TEST_SECONDS=300 \
     "$run" "$wine" "$work/prefix-$name" $programs
   left=("$log"/*(N) /tmp/heat-*(N))
@@ -225,7 +227,7 @@ if want 2; then
 side engine quiet engine "$engine" "$work/log-engine" WINE_HEAT_LOG=$work/log-engine
 side unset quiet unset "$mine" "$work/log-unset"
 side other quiet other "$mine" "$work/log-other" WINE_HEAT_EXE=other.exe WINE_HEAT_COUNT=1 \
-  WINE_HEAT_SPIN_ISB=1 WINE_HEAT_SEM_ONE_SPIN=40 WINE_HEAT_ALERT_PARK=1 WINE_HEAT_WAKE=one,skip WINE_HEAT_EVPOOL=1 WINE_HEAT_SPIN=lock=20,event=30,sem=5 WINE_HEAT_PROF=1 WINE_HEAT_GAME_PRIO=1 WINE_HEAT_APFLG=1 FEX_PROFILESTATS=1 \
+  WINE_HEAT_SPIN_ISB=1 WINE_HEAT_SEM_ONE_SPIN=40 WINE_HEAT_ALERT_PARK=1 WINE_HEAT_WAKE=one,skip WINE_HEAT_EVPOOL=1 WINE_HEAT_SPIN=lock=20,event=30,sem=5 WINE_HEAT_PROF=1 WINE_HEAT_PROF_HITCH=1 WINE_HEAT_PROF_GAME=gw2-game WINE_HEAT_GAME_PRIO=1 WINE_HEAT_APFLG=1 FEX_PROFILESTATS=1 \
   WINE_HEAT_LOG=$work/log-other WINE_HEAT_NO_AVX=0
 side no-avx env WINE_HEAT_NO_AVX=1 GW2_TEST_AVX=hidden "$run" "$mine" "$work/prefix-no-avx" "$exes/avx.exe"
 side startup env GW2_TEST_SECONDS=60 "$run" "$mine" "$work/prefix-startup" "$exes/startup.exe"
@@ -447,6 +449,40 @@ mkdir -p "$work/log-prof"
 side prof env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN WINE_HEAT_EXE=prof.exe \
   WINE_HEAT_PROF=1 FEX_PROFILESTATS=1 WINE_HEAT_LOG=$work/log-prof GW2_TEST_SECONDS=300 \
   "$run" "$mine" "$work/prefix-prof" "$exes/prof.exe"
+collect
+
+# A named game thread and planted slow frames. The unix library stands in for a graphics bridge:
+# prof.exe loads it by name after each frame, and Wine runs its __wine_unix_lib_init each time.
+clang -O2 -Wall -Werror -dynamiclib -o "$work/prof_bridge.so" -x c - <<'EOF'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <time.h>
+unsigned int __wine_unix_lib_init( void );
+unsigned int __wine_unix_lib_init( void )
+{
+    static void (*frame)( uint64_t begin_ns, uint64_t end_ns, uint32_t flags );
+    static uint64_t last;
+    uint64_t now = clock_gettime_nsec_np( CLOCK_UPTIME_RAW );
+
+    if (!frame && !(frame = dlsym( RTLD_DEFAULT, "heat_prof_frame" ))) return 0xc0000139; /* STATUS_ENTRYPOINT_NOT_FOUND */
+    frame( last ? last : now, now, 1 );
+    last = now;
+    return 0;
+}
+EOF
+# frames <hitch|off> <variable>=<value>...: one at a time, since they check whom the samples hit
+frames() {
+  local mode=$1 log=$work/log-prof-$1
+  shift
+  mkdir -p "$log"
+  env -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_PROF_HITCH -u WINE_HEAT_PROF_GAME \
+    "$@" WINE_HEAT_EXE=prof.exe WINE_HEAT_COUNT=1 WINE_HEAT_DUMP_MS=500 WINE_HEAT_LOG=$log \
+    GW2_TEST_PROF_FRAMES=$mode GW2_TEST_PROF_BRIDGE=$work/prof_bridge.so GW2_TEST_SECONDS=300 \
+    "$run" "$mine" "$work/prefix-prof-$mode" "$exes/prof.exe"
+}
+side prof-hitch frames hitch WINE_HEAT_PROF_HITCH=1 WINE_HEAT_PROF_GAME=gw2-game
+collect
+side prof-off frames off WINE_HEAT_PROF=1
 collect
 
 # jdrly/gw2-on-mac#111: a FEX the sampler doesn't know, in an APFS clone of my tree: the engine's,

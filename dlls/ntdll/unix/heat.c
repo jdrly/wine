@@ -38,6 +38,11 @@
  *   WINE_HEAT_SPIN_PAUSE=<n>  waits without a spin after 4 misses in a row (default 32)
  *   WINE_HEAT_PROF=1     the game thread's sampler under FEX (heatprof.c, jdrly/gw2-on-mac#43).
  *                         With FEX_PROFILESTATS=1 the log also gets the game thread's FEX counters.
+ *   WINE_HEAT_PROF_HITCH=1  the same sampler, keeping its samples in memory and writing those around
+ *                         a slow frame (heatprof.c, heathitch.h).
+ *   WINE_HEAT_PROF_GAME=<name>  the game thread, for the sampler and for the counters, is the one
+ *                         that gave itself exactly this name (SetThreadDescription). It doesn't
+ *                         change whom WINE_HEAT_GAME_PRIO raises.
  *   WINE_HEAT_GAME_PRIO=1 find the active game thread (the busiest unnamed non-ABOVE_NORMAL
  *                         thread started in the exe, or the initial thread in a single-thread
  *                         program), raise its Mach THREAD_PRECEDENCE_POLICY importance to 9
@@ -113,6 +118,13 @@
  * Epoch 0 means I fall back to the first row without sites. I pack the epoch above the low 40
  * count bits so a late update from the previous thread can't add to the new thread's count.
  *
+ * With WINE_HEAT_PROF_GAME the game epoch starts when a thread takes that name, and the last one to
+ * take it stays the game thread, also after it ended. The sites then include calls in the program's
+ * own DLLs, a renderer's for instance: every module outside the prefix's windows folder, HEAT_DLLS of
+ * them at most, which I look for at each dump. A line for each comes before the sites:
+ *
+ *   site_module <base> <size> <name>
+ *
  * In heat-requests (#484, #532) I group each interval's producer deltas by row at the dump (game,
  * workers as in heatreq.c, other). With plain WINE_HEAT_COUNT=1 I record a thread's first 64
  * sites of each kind and then sample heat_site() 1 in 31, and skip per-release/per-wake producer
@@ -156,6 +168,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -165,6 +178,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #ifdef __APPLE__
+#include <mach/mach_vm.h>
 #include <libproc.h>
 #endif
 
@@ -189,6 +203,7 @@
  * The rows, heat_row(), heat_add(), heat_now() and heat_time() are in heat_private.h, since
  * heatreq.c, heatwake.c, heatpool.c and heatspin.c count too.
  */
+char heat_game_name[64];  /* WINE_HEAT_PROF_GAME, empty for none */
 static char heat_spin_line[256];  /* the log's line for WINE_HEAT_SPIN, empty without it */
 /* jdrly/gw2-on-mac#453, #468: WINE_HEAT_GAME_PRIO
  *
@@ -347,7 +362,7 @@ static void heat_game_prio_clear_target_locked( mach_port_t *out_port )
 {
     *out_port = heat_game_port;
     heat_game_port = MACH_PORT_NULL;
-    if (heat_mode & HEAT_COUNT) __atomic_store_n( &heat_selection, 0, __ATOMIC_RELEASE );
+    if ((heat_mode & HEAT_COUNT) && !heat_game_name[0]) __atomic_store_n( &heat_selection, 0, __ATOMIC_RELEASE );
     __atomic_store_n( &heat_game_tid, 0, __ATOMIC_RELEASE );
     heat_game_entry = -1;
     heat_game_boosted = FALSE;
@@ -358,7 +373,7 @@ static void heat_game_prio_clear_target_locked( mach_port_t *out_port )
 static void heat_game_prio_clear_target_locked( unsigned int *out_port )
 {
     *out_port = 0;
-    if (heat_mode & HEAT_COUNT) __atomic_store_n( &heat_selection, 0, __ATOMIC_RELEASE );
+    if ((heat_mode & HEAT_COUNT) && !heat_game_name[0]) __atomic_store_n( &heat_selection, 0, __ATOMIC_RELEASE );
     __atomic_store_n( &heat_game_tid, 0, __ATOMIC_RELEASE );
     heat_game_entry = -1;
     heat_game_boosted = FALSE;
@@ -738,7 +753,7 @@ static void heat_game_prio_retarget(void)
             }
         }
     }
-    if ((heat_mode & HEAT_COUNT) && heat_game_entry != -1)
+    if ((heat_mode & HEAT_COUNT) && !heat_game_name[0] && heat_game_entry != -1)
     {
         unsigned int row = seen[pick != -1 ? pick : cur_idx].row;
         unsigned long long old = __atomic_load_n( &heat_selection, __ATOMIC_RELAXED );
@@ -985,6 +1000,153 @@ static BOOL heat_is_call( ULONG_PTR addr )
     return FALSE;
 }
 
+/***********************************************************************
+ *  call sites in the program's DLLs (WINE_HEAT_PROF_GAME)
+ *
+ * A site's 32 bits are an RVA of the image, whose top bit is 0, or HEAT_DLL_BIT, the DLL's index in
+ * heat_dlls and an RVA of its first 64 MB. An entry never changes once heat_ndlls counts it, but for
+ * live, so a site keeps its DLL when that is unloaded. All reads of a DLL's memory go through the
+ * kernel, since the program may unload it at any time.
+ */
+#define HEAT_DLLS     32
+#define HEAT_DLL_BIT  0x80000000u
+#define HEAT_DLL_RVA  26  /* bits */
+
+struct heat_dll
+{
+    ULONG_PTR    base;
+    unsigned int size;
+    unsigned int lo, hi;    /* the RVAs its executable sections span */
+    unsigned int live;      /* still loaded at the last dump */
+    char         name[64];
+};
+
+static struct heat_dll heat_dlls[HEAT_DLLS];
+static unsigned int heat_ndlls;
+
+static BOOL heat_read( void *dst, ULONG_PTR src, size_t size )
+{
+#ifdef __APPLE__
+    mach_vm_size_t got = 0;
+
+    return src && mach_vm_read_overwrite( mach_task_self(), src, size, (mach_vm_address_t)(ULONG_PTR)dst, &got ) == KERN_SUCCESS &&
+           got == size;
+#else
+    return FALSE;
+#endif
+}
+
+/* the site of <addr> when it lies in one of the DLLs right after a call, or 0 */
+static unsigned int heat_dll_site( ULONG_PTR addr )
+{
+    unsigned int i, n = __atomic_load_n( &heat_ndlls, __ATOMIC_ACQUIRE );
+    unsigned char code[7];
+
+    for (i = 0; i < n; i++)
+    {
+        const struct heat_dll *dll = &heat_dlls[i];
+
+        if (addr < dll->base + dll->lo + sizeof(code) || addr >= dll->base + dll->hi) continue;
+        if (!__atomic_load_n( &dll->live, __ATOMIC_RELAXED )) continue;
+        if (!heat_read( code, addr - sizeof(code), sizeof(code) )) return 0;
+        if (!heat_is_call_bytes( code + sizeof(code), sizeof(code) )) return 0;
+        return HEAT_DLL_BIT | i << HEAT_DLL_RVA | (unsigned int)(addr - dll->base);
+    }
+    return 0;
+}
+
+static ULONG_PTR heat_site_addr( unsigned int site )
+{
+    if (!(site & HEAT_DLL_BIT)) return heat_code_base + site;
+    return heat_dlls[(site & ~HEAT_DLL_BIT) >> HEAT_DLL_RVA].base + (site & ((1u << HEAT_DLL_RVA) - 1));
+}
+
+/* the RVAs <dll>'s executable sections span, FALSE if I can't tell or it has none */
+static BOOL heat_dll_code( struct heat_dll *dll )
+{
+    IMAGE_DOS_HEADER dos;
+    IMAGE_NT_HEADERS64 nt;
+    IMAGE_SECTION_HEADER sec;
+    ULONG_PTR at;
+    unsigned int i, end;
+
+    if (!heat_read( &dos, dll->base, sizeof(dos) ) || dos.e_magic != IMAGE_DOS_SIGNATURE) return FALSE;
+    at = dll->base + dos.e_lfanew;
+    if (!heat_read( &nt, at, sizeof(nt) ) || nt.Signature != IMAGE_NT_SIGNATURE) return FALSE;
+    at += offsetof( IMAGE_NT_HEADERS64, OptionalHeader ) + nt.FileHeader.SizeOfOptionalHeader;
+    dll->lo = dll->hi = 0;
+    for (i = 0; i < nt.FileHeader.NumberOfSections; i++, at += sizeof(sec))
+    {
+        if (!heat_read( &sec, at, sizeof(sec) )) return FALSE;
+        if (!(sec.Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        end = min( sec.VirtualAddress + sec.Misc.VirtualSize, min( dll->size, 1u << HEAT_DLL_RVA ) );
+        if (sec.VirtualAddress >= end) continue;
+        if (!dll->hi || sec.VirtualAddress < dll->lo) dll->lo = sec.VirtualAddress;
+        if (end > dll->hi) dll->hi = end;
+    }
+    return dll->hi != 0;
+}
+
+/* Under heat_dump_mutex: the DLLs loaded now. PE code changes the loader's list under a lock of its
+ * own, so a walk that finds the list broken ends there. */
+static void heat_dlls_find(void)
+{
+    BOOL seen[HEAT_DLLS] = { FALSE };
+    LDR_DATA_TABLE_ENTRY m;
+    PEB_LDR_DATA *ldr;
+    LIST_ENTRY link;
+    ULONG_PTR head, e;
+    unsigned int n, i, k, len;
+
+    if (!heat_read( &ldr, (ULONG_PTR)&peb->LdrData, sizeof(ldr) ) || !ldr) return;
+    head = (ULONG_PTR)&ldr->InLoadOrderModuleList;
+    if (!heat_read( &link, head, sizeof(link) )) return;
+    for (n = 0, e = (ULONG_PTR)link.Flink; e != head && n < 4096; n++, e = (ULONG_PTR)m.InLoadOrderLinks.Flink)
+    {
+        struct heat_dll dll = { 0 };
+        WCHAR path[260];
+        char pathA[260];
+
+        if (!heat_read( &m, e, offsetof(LDR_DATA_TABLE_ENTRY, Flags) )) return;
+        len = min( m.FullDllName.Length / sizeof(WCHAR), ARRAY_SIZE(path) - 1 );
+        if (!len || m.DllBase == peb->ImageBaseAddress) continue;
+        if (!heat_read( path, (ULONG_PTR)m.FullDllName.Buffer, len * sizeof(WCHAR) )) continue;
+        for (i = k = 0; i < len; i++)
+        {
+            pathA[i] = path[i] > ' ' && path[i] < 0x7f ? path[i] : '?';
+            if (path[i] == '\\') k = i + 1;
+        }
+        pathA[len] = 0;
+        if (len > 11 && !strncasecmp( pathA + 1, ":\\windows\\", 10 )) continue;
+        dll.base = (ULONG_PTR)m.DllBase;
+        dll.size = m.SizeOfImage;
+        dll.live = 1;
+        snprintf( dll.name, sizeof(dll.name), "%s", pathA + k );
+        for (i = 0; i < heat_ndlls; i++)
+            if (heat_dlls[i].base == dll.base && heat_dlls[i].size == dll.size && !strcmp( heat_dlls[i].name, dll.name )) break;
+        if (i == HEAT_DLLS) continue;
+        if (i == heat_ndlls)
+        {
+            if (!heat_dll_code( &dll )) continue;
+            heat_dlls[i] = dll;
+            __atomic_store_n( &heat_ndlls, i + 1, __ATOMIC_RELEASE );
+        }
+        seen[i] = TRUE;
+    }
+    for (i = 0; i < heat_ndlls; i++) __atomic_store_n( &heat_dlls[i].live, seen[i], __ATOMIC_RELAXED );
+}
+
+static int heat_dlls_print( char *buf, size_t size )
+{
+    unsigned int i;
+    int len = 0;
+
+    for (i = 0; i < heat_ndlls && len < size; i++)
+        len += snprintf( buf + len, size - len, "site_module %#lx %#x %s\n", (unsigned long)heat_dlls[i].base,
+                         heat_dlls[i].size, heat_dlls[i].name );
+    return len < size ? len : size - 1;
+}
+
 static void heat_site_add( struct heat_site *table, ULONG64 key, unsigned int h, unsigned int epoch )
 {
     ULONG64 seen;
@@ -1026,9 +1188,8 @@ static void heat_site( enum heat_site_kind kind )
     struct thread_data *data;
     const ULONG_PTR *sp, *top;
     const ULONG64 *frame;
-    ULONG_PTR addr = 0, caller = 0;
     ULONG64 key, x, selection;
-    unsigned int i, h;
+    unsigned int i, h, site, addr = 0, caller = 0;
 
     if (!(heat_mode & HEAT_COUNT_DETAIL))
     {
@@ -1055,13 +1216,13 @@ static void heat_site( enum heat_site_kind kind )
     if (sp < (const ULONG_PTR *)data->teb->Tib.StackLimit || sp >= top) return;
     for (i = 0; i < HEAT_SITE_WORDS && sp < top; i++, sp++)
     {
-        if (!heat_is_call( *sp )) continue;
-        if (!addr) addr = *sp;
-        else { caller = *sp; break; }
+        if (heat_is_call( *sp )) site = *sp - heat_code_base;
+        else if (!__atomic_load_n( &heat_ndlls, __ATOMIC_RELAXED ) || !(site = heat_dll_site( *sp ))) continue;
+        if (!addr) addr = site;
+        else { caller = site; break; }
     }
     if (!addr) return;
-    key = (ULONG64)(unsigned int)(addr - heat_code_base);
-    if (caller) key |= (ULONG64)(unsigned int)(caller - heat_code_base) << 32;
+    key = addr | (ULONG64)caller << 32;
     x = key;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
@@ -1097,8 +1258,8 @@ static int heat_sites_print( char *buf, size_t size, unsigned int epoch )
             for (best = HEAT_SITES, i = 0; i < HEAT_SITES; i++) if (n[i] && (best == HEAT_SITES || n[i] > n[best])) best = i;
             if (best == HEAT_SITES) break;
             key = __atomic_load_n( &heat_sites[kind][best].key, __ATOMIC_RELAXED );
-            addr = (unsigned long long)(heat_code_base + (unsigned int)key);
-            caller = (key >> 32) ? (unsigned long long)(heat_code_base + (unsigned int)(key >> 32)) : 0;
+            addr = heat_site_addr( key );
+            caller = (key >> 32) ? heat_site_addr( key >> 32 ) : 0;
             len += snprintf( buf + len, size - len, "%s %#llx %#llx %llu\n", names[kind], addr, caller, n[best] );
             n[best] = 0;
         }
@@ -1329,6 +1490,15 @@ void heat_named( const char *name )
     if (!row) return;
     for (i = 0; i < sizeof(row->name) - 1 && name[i]; i++) __atomic_store_n( &row->name[i], name[i], __ATOMIC_RELAXED );
     __atomic_store_n( &row->name[i], 0, __ATOMIC_RELAXED );
+    /* WINE_HEAT_PROF_GAME: this is the game thread now, and heat_game_prio_retarget() picks none */
+    if (heat_game_name[0] && !strcmp( name, heat_game_name ))
+    {
+        unsigned long long old = __atomic_load_n( &heat_selection, __ATOMIC_RELAXED );
+
+        if (!old || (unsigned int)old != row - heat_rows)
+            __atomic_store_n( &heat_selection, (unsigned long long)__atomic_add_fetch( &heat_epoch, 1, __ATOMIC_RELAXED ) << 32 |
+                              (row - heat_rows), __ATOMIC_RELEASE );
+    }
 }
 
 /* <row>'s name as one word of the log: _ for a space or a control character, - for no name */
@@ -1409,6 +1579,7 @@ static void heat_dump( const char *game_line, unsigned int epoch )
         len += snprintf( buf + len, sizeof(buf) - len, "\n" );
         /* jdrly/gw2-on-mac#365: before the threads, whose lines can fill the buffer */
         len += snprintf( buf + len, sizeof(buf) - len, "%s", game_line );
+        len += heat_dlls_print( buf + len, sizeof(buf) - len );
         len += heat_sites_print( buf + len, sizeof(buf) - len, epoch );
     }
     for (i = 0; i < n && len < sizeof(buf) - 1; i++)
@@ -1506,6 +1677,7 @@ static void heat_dump_locked(void)
     char game_line[64] = "";
 
     pthread_mutex_lock( &heat_dump_mutex );
+    if ((heat_mode & HEAT_COUNT) && heat_game_name[0]) heat_dlls_find();
     selection = __atomic_load_n( &heat_selection, __ATOMIC_ACQUIRE );
     if (heat_mode & HEAT_COUNT)
         snprintf( game_line, sizeof(game_line), "game tid %04x epoch %u\n",
@@ -1683,6 +1855,7 @@ void heat_init(void)
     const char *evpool = getenv( "WINE_HEAT_EVPOOL" );
     const char *exe = getenv( "WINE_HEAT_EXE" ), *dir = getenv( "WINE_HEAT_LOG" ), *p;
     unsigned int mode = 0;
+    BOOL hitch;
     sigset_t all, old;
     pthread_t thread;
 
@@ -1714,6 +1887,7 @@ void heat_init(void)
     }
     /* jdrly/gw2-on-mac#43 */
     if ((p = getenv( "WINE_HEAT_PROF" )) && !strcmp( p, "1" )) mode |= HEAT_PROF;
+    if ((hitch = (p = getenv( "WINE_HEAT_PROF_HITCH" )) && !strcmp( p, "1" ))) mode |= HEAT_PROF;
     /* jdrly/gw2-on-mac#453 */
     if ((p = getenv( "WINE_HEAT_GAME_PRIO" )) && !strcmp( p, "1" )) mode |= HEAT_GAME_PRIO;
     /* jdrly/gw2-on-mac#463 */
@@ -1723,6 +1897,9 @@ void heat_init(void)
     if (!exe || !*exe) exe = "Gw2-64.exe";
     if (!peb || !peb->ProcessParameters || !heat_is_exe( exe )) return;
 
+    /* a longer name than a thread can have names none */
+    if ((mode & (HEAT_COUNT | HEAT_PROF)) && (p = getenv( "WINE_HEAT_PROF_GAME" )) && strlen( p ) < sizeof(heat_game_name))
+        strcpy( heat_game_name, p );
     if (!(heat_handles = heat_map( HEAT_HANDLES ))) return;
     if ((mode & HEAT_WAKE_SKIP) && !(heat_waiters = heat_map( HEAT_SLOTS * sizeof(int) )))
         mode &= ~HEAT_WAKE_SKIP;
@@ -1780,7 +1957,7 @@ void heat_init(void)
     }
 #endif
     /* jdrly/gw2-on-mac#43: the sampler's thread; its handler comes once FEX is loaded and checked */
-    if ((mode & HEAT_PROF) && !heat_prof_init( dir && *dir ? dir : "/tmp" )) mode &= ~HEAT_PROF;
+    if ((mode & HEAT_PROF) && !heat_prof_init( dir && *dir ? dir : "/tmp", hitch )) mode &= ~HEAT_PROF;
     /* jdrly/gw2-on-mac#453, #468, #483: watcher thread that finds the active game thread
      * (for game_lock_site/game_wake_site under HEAT_COUNT, and Mach promotion under HEAT_GAME_PRIO) */
     heat_game_prio_boost = !!(mode & HEAT_GAME_PRIO);

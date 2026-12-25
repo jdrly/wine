@@ -980,7 +980,12 @@ jobs:
                 "steamclient=$RUNNER_TEMP/dist/gw2steamclient-arm64-$COMMIT/gw2steamclient.dll"
                 "steamclient=$RUNNER_TEMP/dist/gw2steamclient-arm64-$COMMIT/gw2steamclient.so")
               boot=(macdrv) ;;
-            *) trees=("mine=$RUNNER_TEMP/dist/ntdll-arm64-$COMMIT/ntdll.so") boot=(engine mine) ;;
+            *)
+              # download-artifact leaves out the artifact's folder when its pattern matches only one, as
+              # on a pull request that builds ntdll.so alone
+              ntdll=$RUNNER_TEMP/dist/ntdll-arm64-$COMMIT/ntdll.so
+              [[ -f $ntdll ]] || ntdll=$RUNNER_TEMP/dist/ntdll.so
+              trees=("mine=$ntdll") boot=(engine mine) ;;
           esac
           .github/gw2/trees.zsh unpack toolchains/mach9.tar.xz "$RUNNER_TEMP" "${trees[@]}"
           .github/gw2/trees.zsh boot "$RUNNER_TEMP" "$RUNNER_TEMP/tests/smoke.exe" "${boot[@]}"

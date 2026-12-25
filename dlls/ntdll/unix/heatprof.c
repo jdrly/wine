@@ -40,6 +40,22 @@
  * samples the full ring had no room for. late: a handler that found its thread was no longer a
  * target (process-wide). cpu_ms: the thread's CPU time over the last second.
  *
+ * With WINE_HEAT_PROF_GAME=<name> the game thread is the busiest thread that gave itself exactly that
+ * name, wherever it started, and I sample none in its place while there is none. The worker is then
+ * the busiest unnamed thread, wherever it started, and the L lines come again when any module changed.
+ *
+ * With WINE_HEAT_PROF_HITCH=1, which turns the sampler on by itself, I sample 500 times a second and
+ * keep each target's last 2,048 resolved samples in memory instead of writing heat-prof-<pid>.bin. The
+ * render thread is the one that calls heat_prof_frame(), and a hitch (heathitch.h) writes its window
+ * to heat-hitch-<pid>-<n>.bin, a file of the same format, through a .tmp and a rename. At most
+ * HEAT_HITCH_FILES files, then only the lines. The text file gets for each window:
+ *
+ *   H <s> <file or -> <frame|stall> from <s> to <s> frames <n> records <n> resolved <n> truncated <0|1> missed <n>
+ *   P <s> <ms> <flags>                                  n frames follow: when each began, and its length
+ *
+ * resolved: samples whose pc has an x86 address, is FEX's own work, or lies in a PE module or a unix
+ * image. truncated: the window began before the oldest sample in memory. missed: hitches lost so far.
+ *
  * A thread joins the list in spawn_thread() and leaves it in pthread_exit_wrapper(), under the
  * lock the sampler holds around pthread_kill(), so no signal goes to a thread that has exited.
  *
@@ -92,6 +108,7 @@
 #include "heat.h"
 #include "heatprof.h"
 #include "heatfex.h"
+#include "heathitch.h"
 
 #define HEAT_PROF_TARGETS 3     /* 0 game, 1 render, 2 worker */
 #define HEAT_PROF_RING    512   /* samples a target's ring holds */
@@ -99,6 +116,10 @@
 #define HEAT_PROF_NAMED   (1 << 16)  /* unix addresses named, open addressing */
 #define HEAT_PROF_REGIONS 256   /* code regions written */
 #define HEAT_PROF_CHUNK   512   /* bytes of RIP entries read at once */
+#define HEAT_PROF_MODULES 4096  /* PE modules read */
+#define HEAT_HITCH_RING   2048  /* resolved samples a target keeps with WINE_HEAT_PROF_HITCH, 4 s */
+#define HEAT_HITCH_HZ     500
+#define HEAT_HITCH_FILES  200   /* a window of two threads is about 2 MB */
 
 /* struct syscall_frame (signal_arm64.c:191-207), by 64-bit word: x[0-28], fp, lr, sp, pc */
 #define HEAT_SYSCALL_X23 23
@@ -148,6 +169,15 @@ static ULONG_PTR heat_prof_exe_lo, heat_prof_exe_hi;
 /* WINE_HEAT_PROF_FEX (jdrly/gw2-on-mac#111): the FEX of mine it names; size 0 for none */
 static unsigned char heat_prof_fex_guid[16];
 static unsigned int heat_prof_fex_age, heat_prof_fex_size;
+/* WINE_HEAT_PROF_HITCH */
+static BOOL heat_prof_hitch;
+static struct heat_hitch heat_prof_hitches;
+static struct thread_data *heat_prof_presenter;  /* heat_prof_frame()'s last caller */
+static struct heat_prof_rec *heat_prof_kept;     /* HEAT_HITCH_RING for each target */
+static unsigned int heat_prof_nkept[HEAT_PROF_TARGETS];
+static struct { ULONG_PTR lo, hi; } heat_prof_images[HEAT_PROF_MODULES];
+static unsigned int heat_prof_nimages;
+static char heat_prof_dir[1000];
 
 static double heat_prof_seconds(void)
 {
@@ -332,10 +362,16 @@ static int heat_prof_find( struct thread_data *data )
 
 void heat_prof_thread_gone( struct thread_data *data )
 {
+    /* read before the presenter: heat_prof_frame() takes no lock, and another thread that took over
+     * keeps its own open frame */
+    unsigned long long open = __atomic_load_n( &heat_prof_hitches.open, __ATOMIC_ACQUIRE );
+    struct thread_data *presenter = data;
     unsigned int k;
     int i;
 
     pthread_mutex_lock( &heat_prof_lock );
+    if (__atomic_compare_exchange_n( &heat_prof_presenter, &presenter, NULL, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
+        __atomic_compare_exchange_n( &heat_prof_hitches.open, &open, 0, FALSE, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED );
     if ((i = heat_prof_find( data )) != -1)
     {
         for (k = 0; k < HEAT_PROF_TARGETS; k++)
@@ -351,16 +387,58 @@ void heat_prof_thread_gone( struct thread_data *data )
     pthread_mutex_unlock( &heat_prof_lock );
 }
 
+/* with the lock: gives <t> another thread, or returns FALSE while a handler writes its ring */
+static BOOL heat_prof_take( struct heat_prof_target *t, int entry, DWORD tid, pthread_t thread )
+{
+    /* with busy, no handler writes the ring or the counts: a handler running now keeps the
+     * old target until the next second */
+    if (__atomic_exchange_n( &t->busy, 1, __ATOMIC_ACQUIRE )) return FALSE;
+    t->entry = entry;
+    t->tid = tid;
+    t->sent = t->skipped = t->recorded = t->dropped = 0;
+    __atomic_store_n( &t->pending, (pthread_t)0, __ATOMIC_RELEASE );
+    __atomic_store_n( &t->thread, thread, __ATOMIC_RELEASE );
+    __atomic_store_n( &t->busy, 0, __ATOMIC_RELEASE );
+    return TRUE;
+}
+
+/* WINE_HEAT_PROF_HITCH: the thread that presents becomes the render target, on the sampler's next
+ * turn. It isn't the game thread or the worker then, unless WINE_HEAT_PROF_GAME names it. */
+static void heat_prof_take_presenter(void)
+{
+    struct heat_prof_target *render = &heat_prof_targets[1];
+    struct thread_data *data;
+    unsigned int j;
+    int i;
+
+    if (!__atomic_load_n( &heat_prof_presenter, __ATOMIC_ACQUIRE )) return;
+    pthread_mutex_lock( &heat_prof_lock );
+    data = __atomic_load_n( &heat_prof_presenter, __ATOMIC_ACQUIRE );
+    if (!data || (render->entry != -1 && heat_prof_threads[render->entry].data == data)) goto done;
+    if ((i = heat_prof_find( data )) == -1 || !heat_prof_threads[i].thread) goto done;
+    for (j = 0; j < HEAT_PROF_TARGETS; j++)
+    {
+        if (heat_prof_targets[j].entry != i) continue;
+        if (!j && heat_game_name[0]) goto done;
+        if (!heat_prof_take( &heat_prof_targets[j], -1, 0, (pthread_t)0 )) goto done;
+    }
+    heat_prof_take( render, i, data->tid, heat_prof_threads[i].thread );
+done:
+    pthread_mutex_unlock( &heat_prof_lock );
+}
+
 /* Once a second: the busiest unnamed thread that started in the exe over the last second is the
  * game thread, the next of those the worker, the busiest "bgfx - renderer" the render thread. A
- * target with no candidate keeps its thread. */
+ * target with no candidate keeps its thread. WINE_HEAT_PROF_GAME and WINE_HEAT_PROF_HITCH change
+ * whom I look for, as the top of this file says. */
 static void heat_prof_retarget(void)
 {
-    enum { KIND_OTHER, KIND_RENDER, KIND_EXE };
+    enum { KIND_OTHER, KIND_RENDER, KIND_EXE, KIND_GAME, KIND_UNNAMED };
     static struct { int entry, kind; struct thread_data *data; pthread_t thread; unsigned long long utid, cpu, d; DWORD tid; }
         seen[HEAT_PROF_THREADS];
     unsigned long long best_d[HEAT_PROF_TARGETS] = { 0 };
     int best[HEAT_PROF_TARGETS] = { -1, -1, -1 };
+    struct thread_data *presenter;
     unsigned int n = 0, i, j, k;
 
     pthread_mutex_lock( &heat_prof_lock );
@@ -393,11 +471,14 @@ static void heat_prof_retarget(void)
             continue;
         }
         seen[i].cpu = pti.pth_user_time + pti.pth_system_time;
-        if (!strncmp( pti.pth_name, "bgfx - renderer", 15 )) seen[i].kind = KIND_RENDER;
+        if (heat_game_name[0] && !strcmp( pti.pth_name, heat_game_name )) seen[i].kind = KIND_GAME;
+        else if (!strncmp( pti.pth_name, "bgfx - renderer", 15 )) seen[i].kind = KIND_RENDER;
         else if (pti.pth_name[0]) seen[i].kind = KIND_OTHER;
+        else if (heat_game_name[0]) seen[i].kind = KIND_UNNAMED;
     }
 
     pthread_mutex_lock( &heat_prof_lock );
+    presenter = __atomic_load_n( &heat_prof_presenter, __ATOMIC_ACQUIRE );
     for (i = 0; i < n; i++)
     {
         struct heat_prof_thread *e;
@@ -410,7 +491,15 @@ static void heat_prof_retarget(void)
         if (e->data != seen[i].data || e->thread != seen[i].thread) continue;
         d = seen[i].d = seen[i].cpu - e->cpu;
         e->cpu = seen[i].cpu;
-        if (seen[i].kind == KIND_RENDER)
+        if (presenter && (seen[i].kind == KIND_RENDER ||
+                          (seen[i].data == presenter && seen[i].kind != KIND_GAME)))
+            continue;
+        if (seen[i].kind == KIND_GAME || seen[i].kind == KIND_UNNAMED)
+        {
+            k = seen[i].kind == KIND_GAME ? 0 : 2;
+            if (best[k] == -1 || d > best_d[k]) { best[k] = i; best_d[k] = d; }
+        }
+        else if (seen[i].kind == KIND_RENDER)
         {
             if (best[1] == -1 || d > best_d[1]) { best[1] = i; best_d[1] = d; }
         }
@@ -438,15 +527,7 @@ static void heat_prof_retarget(void)
          * own until it ends or a third thread leads */
         for (j = 0; j < HEAT_PROF_TARGETS; j++) if (heat_prof_targets[j].entry == seen[best[k]].entry) break;
         if (j < HEAT_PROF_TARGETS) continue;
-        /* with busy, no handler writes the ring or the counts: a handler running now keeps the
-         * old target until the next second */
-        if (__atomic_exchange_n( &t->busy, 1, __ATOMIC_ACQUIRE )) continue;
-        t->entry = seen[best[k]].entry;
-        t->tid = seen[best[k]].tid;
-        t->sent = t->skipped = t->recorded = t->dropped = 0;
-        __atomic_store_n( &t->pending, (pthread_t)0, __ATOMIC_RELEASE );
-        __atomic_store_n( &t->thread, seen[best[k]].thread, __ATOMIC_RELEASE );
-        __atomic_store_n( &t->busy, 0, __ATOMIC_RELEASE );
+        heat_prof_take( t, seen[best[k]].entry, seen[best[k]].tid, seen[best[k]].thread );
     }
     /* each target's own thread's CPU time, whether or not it changed thread */
     for (k = 0; k < HEAT_PROF_TARGETS; k++)
@@ -540,22 +621,23 @@ static BOOL heat_prof_name_is( const WCHAR *name, unsigned int len, const char *
 }
 
 /* The PE modules, through heat_prof_peek(), since PE code changes the list under its own lock.
- * Writes them when their number changed. Returns FEX's base, Mach9 installs it as xtajit64.dll,
- * the name Wine loads it by, and as libarm64ecfex.dll. */
+ * Writes them when their number changed, or with a named game thread or the hitches when any of them
+ * did. Returns FEX's base, Mach9 installs it as xtajit64.dll, the name Wine loads it by, and as
+ * libarm64ecfex.dll. */
 static ULONG_PTR heat_prof_modules(void)
 {
     static char buf[1 << 18];
-    static unsigned int last;
+    static unsigned int last, last_sum;
     LDR_DATA_TABLE_ENTRY m;
     LIST_ENTRY link;
     PEB_LDR_DATA *ldr;
     ULONG_PTR head, e, fex = 0;
-    unsigned int n, len = 0;
+    unsigned int n, len = 0, sum = 0;
 
     if (!heat_prof_peek( heat_prof_own, &ldr, (ULONG_PTR)&peb->LdrData, sizeof(ldr) ) || !ldr) return 0;
     head = (ULONG_PTR)&ldr->InLoadOrderModuleList;
     if (!heat_prof_peek( heat_prof_own, &link, head, sizeof(link) )) return 0;
-    for (n = 0, e = (ULONG_PTR)link.Flink; e && e != head && n < 4096; n++, e = (ULONG_PTR)m.InLoadOrderLinks.Flink)
+    for (n = 0, e = (ULONG_PTR)link.Flink; e && e != head && n < HEAT_PROF_MODULES; n++, e = (ULONG_PTR)m.InLoadOrderLinks.Flink)
     {
         WCHAR name[260];
         unsigned int k, chars;
@@ -565,6 +647,8 @@ static ULONG_PTR heat_prof_modules(void)
         if (chars && heat_prof_peek( heat_prof_own, name, (ULONG_PTR)m.BaseDllName.Buffer, chars * sizeof(WCHAR) ) &&
             (heat_prof_name_is( name, chars, "xtajit64.dll" ) || heat_prof_name_is( name, chars, HEAT_FEX_DLL )))
             fex = (ULONG_PTR)m.DllBase;
+        heat_prof_images[n].lo = (ULONG_PTR)m.DllBase;
+        heat_prof_images[n].hi = (ULONG_PTR)m.DllBase + m.SizeOfImage;
         chars = min( m.FullDllName.Length / sizeof(WCHAR), ARRAY_SIZE(name) );
         if (!chars || !heat_prof_peek( heat_prof_own, name, (ULONG_PTR)m.FullDllName.Buffer, chars * sizeof(WCHAR) ))
             chars = 0;
@@ -575,11 +659,18 @@ static ULONG_PTR heat_prof_modules(void)
             buf[len++] = '\n';
         }
     }
-    if (n != last && heat_prof_txt)
+    heat_prof_nimages = n;
+    if (heat_game_name[0] || heat_prof_hitch)
+    {
+        unsigned int k;
+        for (k = 0; k < len; k++) sum = (sum ^ (unsigned char)buf[k]) * 0x01000193;
+    }
+    if ((n != last || sum != last_sum) && heat_prof_txt)
     {
         fprintf( heat_prof_txt, "L %.3f %u\n", heat_prof_seconds(), n );
         fwrite( buf, len, 1, heat_prof_txt );
         last = n;
+        last_sum = sum;
     }
     return fex;
 }
@@ -761,7 +852,119 @@ static void heat_prof_name( unsigned long long addr )
              info.dli_sname ? info.dli_sname : "?", info.dli_saddr );
 }
 
-/* every sample handled since the last call, resolved and written */
+/* the first line of a sample file */
+static void heat_prof_header( FILE *f )
+{
+    fprintf( f, "HEATPROF %u rec %u stack %u hz %u timebase %u/%u\n", HEAT_PROF_VERSION,
+             (unsigned int)offsetof(struct heat_prof_rec, stack), HEAT_PROF_STACK, heat_prof_hz,
+             heat_prof_timebase.numer, heat_prof_timebase.denom );
+}
+
+/* WINE_HEAT_PROF_HITCH: a resolved sample goes into its target's ring of kept ones */
+static void heat_prof_keep( struct heat_prof_rec *rec, unsigned int target )
+{
+    unsigned long long pc = rec->regs[HP_REG_PC];
+    unsigned int i;
+    Dl_info info;
+
+    if (rec->flags & (HP_X86 | HP_FEX)) rec->flags |= HP_NAMED;
+    else if (!(rec->flags & HP_GONE))
+    {
+        for (i = 0; i < heat_prof_nimages; i++) if (pc >= heat_prof_images[i].lo && pc < heat_prof_images[i].hi) break;
+        if (i < heat_prof_nimages || dladdr( (void *)(ULONG_PTR)pc, &info )) rec->flags |= HP_NAMED;
+    }
+    memcpy( &heat_prof_kept[target * HEAT_HITCH_RING + heat_prof_nkept[target]++ % HEAT_HITCH_RING], rec,
+            offsetof(struct heat_prof_rec, stack) + rec->stack_len );
+}
+
+static unsigned long long heat_prof_ns( unsigned long long ticks )
+{
+    return ticks * heat_prof_timebase.numer / heat_prof_timebase.denom;
+}
+
+/* the kept samples of the window heat_hitch_due() found, into a file of their own, and its lines */
+static void heat_prof_write_window( const struct heat_hitch *h, BOOL stall )
+{
+    static unsigned int files;
+    unsigned int i, k, records = 0, resolved = 0;
+    unsigned long long now = heat_now(), end;
+    char path[1100], tmp[1104];
+    BOOL truncated = FALSE, ok = FALSE;
+    FILE *f = NULL;
+
+    if (files < HEAT_HITCH_FILES)
+    {
+        snprintf( path, sizeof(path), "%s/heat-hitch-%d-%u.bin", heat_prof_dir, getpid(), files + 1 );
+        snprintf( tmp, sizeof(tmp), "%s.tmp", path );
+        if ((f = fopen( tmp, "wb" ))) heat_prof_header( f );
+    }
+    for (k = 0; k < HEAT_PROF_TARGETS; k++)
+    {
+        const struct heat_prof_rec *ring = heat_prof_kept + k * HEAT_HITCH_RING;
+        unsigned int w = heat_prof_nkept[k];
+
+        i = w > HEAT_HITCH_RING ? w - HEAT_HITCH_RING : 0;
+        if (i && heat_prof_ns( ring[i % HEAT_HITCH_RING].t ) > h->lo) truncated = TRUE;
+        for ( ; i != w; i++)
+        {
+            const struct heat_prof_rec *rec = &ring[i % HEAT_HITCH_RING];
+            unsigned long long t = heat_prof_ns( rec->t );
+
+            if (t < h->lo || t > h->hi) continue;
+            records++;
+            if (rec->flags & HP_NAMED) resolved++;
+            if (f) fwrite( rec, offsetof(struct heat_prof_rec, stack) + rec->stack_len, 1, f );
+        }
+    }
+    /* as heat_dump() does it, a reader never sees a file cut short (docs/gw2/adr/0008) */
+    if (f)
+    {
+        ok = !ferror( f );
+        if (fclose( f )) ok = FALSE;
+        if (ok && rename( tmp, path )) ok = FALSE;
+        if (ok) files++;
+        else unlink( tmp );
+    }
+    fprintf( heat_prof_txt, "H %.3f %s %s from %.3f to %.3f frames %u records %u resolved %u truncated %u missed %u\n",
+             now / 1e9, ok ? strrchr( path, '/' ) + 1 : "-", stall ? "stall" : "frame", h->lo / 1e9, h->hi / 1e9,
+             h->count, records, resolved, truncated, __atomic_load_n( &h->missed, __ATOMIC_RELAXED ) );
+    for (i = 0; i < h->count; i++)
+    {
+        end = h->frames[i].end ? h->frames[i].end : h->hi;
+        fprintf( heat_prof_txt, "P %.6f %.3f %#x\n", h->frames[i].begin / 1e9, (end - h->frames[i].begin) / 1e6,
+                 h->frames[i].flags );
+    }
+    fflush( heat_prof_txt );
+}
+
+static void heat_prof_windows( BOOL flush )
+{
+    enum heat_hitch_kind kind;
+
+    pthread_mutex_lock( &heat_prof_file_lock );
+    while ((kind = heat_hitch_due( &heat_prof_hitches, heat_now(), flush )) != HEAT_HITCH_NONE)
+    {
+        heat_prof_write_window( &heat_prof_hitches, kind == HEAT_HITCH_STALLED );
+        heat_prof_hitches.count = 0;
+    }
+    pthread_mutex_unlock( &heat_prof_file_lock );
+}
+
+/* heatprof.h has the contract */
+DECLSPEC_EXPORT void heat_prof_frame( uint64_t begin_ns, uint64_t end_ns, uint32_t flags )
+{
+    struct thread_data *data;
+
+    if (!__atomic_load_n( &heat_prof_hitch, __ATOMIC_ACQUIRE )) return;
+    /* another clock's time would leave a window that never ends */
+    if (end_ns > heat_now() + 1000000) return;
+    /* only a thread of Wine's: it leaves the list before it exits */
+    if ((data = get_thread_data()) && __atomic_load_n( &heat_prof_presenter, __ATOMIC_RELAXED ) != data)
+        __atomic_store_n( &heat_prof_presenter, data, __ATOMIC_RELEASE );
+    heat_hitch_ended( &heat_prof_hitches, begin_ns, end_ns, flags );
+}
+
+/* every sample handled since the last call, resolved and written, or kept for a hitch */
 static void heat_prof_drain(void)
 {
     unsigned int k;
@@ -781,7 +984,8 @@ static void heat_prof_drain(void)
                 heat_prof_name( rec->regs[HP_REG_PC] );
                 heat_prof_name( rec->regs[HP_REG_LR] );
             }
-            fwrite( rec, offsetof(struct heat_prof_rec, stack) + rec->stack_len, 1, heat_prof_bin );
+            if (heat_prof_hitch) heat_prof_keep( rec, k );
+            else fwrite( rec, offsetof(struct heat_prof_rec, stack) + rec->stack_len, 1, heat_prof_bin );
             __atomic_store_n( &t->read, t->read + 1, __ATOMIC_RELEASE );
         }
     }
@@ -805,7 +1009,7 @@ static void heat_prof_counts(void)
     }
     fprintf( heat_prof_txt, "T %.3f turns %llu work_ms %.1f asked_ms %.1f waited_ms %.1f\n", heat_prof_seconds(),
              heat_prof_turns, heat_prof_work / 1e6, heat_prof_asked / 1e6, heat_prof_waited / 1e6 );
-    fflush( heat_prof_bin );
+    if (heat_prof_bin) fflush( heat_prof_bin );
     fflush( heat_prof_txt );
     pthread_mutex_unlock( &heat_prof_file_lock );
 }
@@ -813,6 +1017,7 @@ static void heat_prof_counts(void)
 static void heat_prof_atexit(void)
 {
     heat_prof_drain();
+    if (heat_prof_hitch) heat_prof_windows( TRUE );
     heat_prof_counts();
 }
 
@@ -842,18 +1047,16 @@ static void *heat_prof_main( void *arg )
     char found[128];
     BOOL pinned;
 
-    if (!(heat_prof_bin = fopen( heat_prof_bin_path, "wb" )) || !(heat_prof_txt = fopen( heat_prof_txt_path, "w" )))
-        return NULL;
-    fprintf( heat_prof_bin, "HEATPROF %u rec %u stack %u hz %u timebase %u/%u\n", HEAT_PROF_VERSION,
-             (unsigned int)offsetof(struct heat_prof_rec, stack), HEAT_PROF_STACK, heat_prof_hz,
-             heat_prof_timebase.numer, heat_prof_timebase.denom );
+    if (!heat_prof_hitch && !(heat_prof_bin = fopen( heat_prof_bin_path, "wb" ))) return NULL;
+    if (!(heat_prof_txt = fopen( heat_prof_txt_path, "w" ))) goto off;
+    if (heat_prof_bin) heat_prof_header( heat_prof_bin );
 
     /* FEX is loaded by the PE side's process init, after heat_init() */
     while (!(fex = heat_prof_modules())) heat_prof_wait( kq, 100000000 );
     pinned = heat_prof_fex_pinned( fex, found, sizeof(found) );
     fprintf( heat_prof_txt, "F %.3f fex %s %s\n", heat_prof_seconds(), found, pinned ? "pinned" : "refused" );
     fflush( heat_prof_txt );
-    if (!pinned) return NULL;
+    if (!pinned) goto off;
 
     if (peb->ImageBaseAddress)
     {
@@ -873,7 +1076,7 @@ static void *heat_prof_main( void *arg )
     sa.sa_sigaction = heat_prof_handler;
     sa.sa_mask = server_block_set;
     sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
-    if (sigaction( SIGPROF, &sa, NULL ) == -1) return NULL;
+    if (sigaction( SIGPROF, &sa, NULL ) == -1) goto off;
     atexit( heat_prof_atexit );
 
     for (;;)
@@ -891,6 +1094,11 @@ static void *heat_prof_main( void *arg )
             second = now;
         }
         heat_prof_drain();
+        if (heat_prof_hitch)
+        {
+            heat_prof_take_presenter();
+            heat_prof_windows( FALSE );
+        }
         heat_prof_send();
         /* between half a tick and one and a half, so the samples don't line up with periodic
          * work either, a frame loop or a timed wait */
@@ -905,6 +1113,8 @@ static void *heat_prof_main( void *arg )
         heat_prof_asked += wait;
         heat_prof_waited += heat_now() - before;
     }
+off:
+    __atomic_store_n( &heat_prof_hitch, FALSE, __ATOMIC_RELEASE );  /* no sampler, no frames */
     return NULL;
 }
 
@@ -996,7 +1206,7 @@ static BOOL heat_prof_pipe( int fd[2] )
     return TRUE;
 }
 
-BOOL heat_prof_init( const char *dir )
+BOOL heat_prof_init( const char *dir, BOOL hitch )
 {
     const char *p;
     struct heat_prof_rec *rings;
@@ -1020,6 +1230,15 @@ BOOL heat_prof_init( const char *dir )
     /* jdrly/gw2-on-mac#111: heatfex.h has the form; a value not in it names no FEX */
     if ((p = getenv( "WINE_HEAT_PROF_FEX" )))
         heat_fex_parse_id( p, heat_prof_fex_guid, &heat_prof_fex_age, &heat_prof_fex_size );
+    if (hitch)
+    {
+        heat_prof_hz = HEAT_HITCH_HZ;
+        heat_prof_want |= 1 << 1;
+        heat_prof_kept = mmap( NULL, HEAT_PROF_TARGETS * HEAT_HITCH_RING * sizeof(*heat_prof_kept),
+                               PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
+        if (heat_prof_kept == MAP_FAILED) return FALSE;
+        snprintf( heat_prof_dir, sizeof(heat_prof_dir), "%s", dir );
+    }
     rings = mmap( NULL, HEAT_PROF_TARGETS * HEAT_PROF_RING * sizeof(*rings), PROT_READ | PROT_WRITE,
                   MAP_PRIVATE | MAP_ANON, -1, 0 );
     if (rings == MAP_FAILED) return FALSE;
@@ -1038,10 +1257,19 @@ BOOL heat_prof_init( const char *dir )
     snprintf( heat_prof_bin_path, sizeof(heat_prof_bin_path), "%s/heat-prof-%d.bin", dir, getpid() );
     snprintf( heat_prof_txt_path, sizeof(heat_prof_txt_path), "%s/heat-prof-%d.txt", dir, getpid() );
 
+    /* spawn_thread() doesn't start the initial thread, which may be the named one or the presenter */
+    if (hitch || heat_game_name[0])
+    {
+        heat_prof_thread_lock();
+        heat_prof_thread_add( get_thread_data(), pthread_self() );
+    }
+    __atomic_store_n( &heat_prof_hitch, hitch, __ATOMIC_RELEASE );
+
     /* not a Wine thread: no signal of Wine's may land on it */
     sigfillset( &all );
     pthread_sigmask( SIG_SETMASK, &all, &old );
     if (!(ret = pthread_create( &thread, NULL, heat_prof_main, NULL ))) pthread_detach( thread );
+    else __atomic_store_n( &heat_prof_hitch, FALSE, __ATOMIC_RELEASE );
     pthread_sigmask( SIG_SETMASK, &old, NULL );
     return !ret;
 }
