@@ -36,19 +36,22 @@ extern bool steam_take_event( struct steam_event_params *params );
 extern bool steam_free_event( int32_t pipe );
 extern void steam_process_exit(void);
 
-/* trust.c, called on the owner thread only */
+/* trust.c, called on the owner thread only, and in the Mac driver as it starts */
 struct steam_trust
 {
     char app[1024];
     char dir[1024];
     char client[1024];
+    char renderer[1024];     /* the overlay's library, empty when it wasn't checked */
     char codesign[1024];
+    unsigned int objects;    /* how many of trust.c's objects[] were checked */
     unsigned int count;
     struct { char path[1024]; struct stat st; } marks[16];
 };
-extern enum steam_reason steam_trust_check( struct steam_trust *trust );
+extern enum steam_reason steam_trust_check( struct steam_trust *trust, bool overlay );
 extern bool steam_trust_unchanged( const struct steam_trust *trust );
 extern bool steam_trust_images( const struct steam_trust *trust );
+extern bool steam_overlay_loaded(void);
 extern enum steam_reason steam_running_check( const struct steam_trust *trust );
 
 static inline int64_t steam_now_ms(void)

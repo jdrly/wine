@@ -32,7 +32,7 @@ reaches two, or a shared file, runs everything, as every push and the nightly ru
 pull request, each push after my go, and never a push to find out whether something builds. Locally you can run `actionlint`, `shellcheck`,
 `zsh -n` on the scripts, `python3 -I -m py_compile` on the Python and
 `python3 -I .github/gw2/heatreq.py check include/wine/server_protocol.h dlls/ntdll/unix/heatreq.h`.
-gw2steamclient's fixtures, `tests/gw2/steamclient/run.sh`, run locally on Linux without Wine or Steam. `.github/gw2/wine.zsh build` uses `ccache` automatically
+gw2steamclient's fixtures, `tests/gw2/steamclient/run.sh`, which test the Mac driver's `steam_overlay.c` too, run locally on Linux without Wine or Steam. `.github/gw2/wine.zsh build` uses `ccache` automatically
 when it is on `PATH` (shared host `CCACHE_DIR`, opt out with `WINE_NO_CCACHE=1`).
 Don't run `tests/gw2/run.zsh`, or `winemac.zsh`, `ntdll.zsh`, `mmdevapi.zsh`, `d3dx9.zsh`,
 `steamclient.zsh` and `matrix.zsh`, which call it, anywhere but the runner. At its end it kills every process it takes
@@ -55,7 +55,7 @@ cleanup or docs deltas need no benchmark passes).
 
 My code lives in files of my own: `dlls/ntdll/unix/heat*.{c,h}`,
 `dlls/winemac.drv/gcmouse_scale.h`, `surface_frame.h`, `nativefs*.h`,
-`app_icon*.h`, `app_identity.h`, `overlay_window.h`, `physical_keyboard.h`, `swtor_mouse*.h`, `dlls/mmdevapi/sessionnotify.h`, `dlls/d3dx9_36/swtor_d3dx9.h`, `dlls/gw2steamclient/`, `tests/gw2/`, `.github/gw2/`, `docs/gw2/` and the workflow.
+`app_icon*.h`, `app_identity.h`, `overlay_window.h`, `physical_keyboard.h`, `steam_overlay.[ch]`, `swtor_mouse*.h`, `dlls/mmdevapi/sessionnotify.h`, `dlls/d3dx9_36/swtor_d3dx9.h`, `dlls/gw2steamclient/`, `tests/gw2/`, `.github/gw2/`, `docs/gw2/` and the workflow.
 An upstream file gets a narrow hook, a call into a function of mine, with a comment that names the
 issue.
 Every line of mine in an upstream file is a possible conflict at the next rebase.

@@ -1,6 +1,8 @@
 /*
  * GW2 on Mac: whether the player's Steam may be loaded into the game (jdrly/gw2-on-mac#627)
  *
+ * The Mac driver compiles this file as well, for Steam's overlay (winemac.drv/steam_overlay.c).
+ *
  * steamclient.dylib and everything it loads have to be Valve's, as macOS's codesign sees it, before
  * a byte of them runs. There is one exception, for one text file that is never loaded: Valve ships
  * Breakpad.framework's Headers/Breakpad.h with Windows line endings but signed it with Unix ones, so
@@ -31,12 +33,17 @@
 #pragma makedep unix
 #endif
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE  /* dl_iterate_phdr */
+#endif
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
 #include <libproc.h>
 #include <mach-o/dyld.h>
 #include <sys/proc_info.h>
+#else
+#include <link.h>
 #endif
 #include <errno.h>
 #include <fcntl.h>
@@ -71,7 +78,7 @@
 #define LIBRARY_DIR   "/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS"
 #define BREAKPAD_DIR  "Frameworks/Breakpad.framework/Versions/A/"
 
-enum { OBJECT_CLIENT = 0, OBJECT_BREAKPAD = 6 };
+enum { OBJECT_CLIENT = 0, OBJECT_BREAKPAD = 6, OBJECT_RENDERER = 7 };
 static const struct
 {
     const char *file;
@@ -85,6 +92,8 @@ static const struct
     { "crashhandler.dylib",                             "-R=" VALVE_REQUIREMENT("com.valvesoftware.steam") },
     { BREAKPAD_DIR "Resources/breakpadUtilities.dylib", "-R=" VALVE_REQUIREMENT("breakpadUtilities") },
     { BREAKPAD_DIR "Breakpad",                          "-R=" VALVE_REQUIREMENT("com.googlecode.google-breakpad") },
+    /* checked only for a process that has the overlay */
+    { "gameoverlayrenderer.dylib",                      "-R=" VALVE_REQUIREMENT("com.valvesoftware.steam") },
 };
 #define OBJECT_COUNT (sizeof(objects) / sizeof(objects[0]))
 
@@ -267,7 +276,8 @@ static bool find_arm64( struct buffer *file )
     return false;
 }
 
-/* Whether <name>, which <file> of the Steam folder loads, is the system's or one of objects[] */
+/* Whether <name>, which <file> of the Steam folder loads, is the system's or one of objects[], the
+ * overlay's library aside */
 static bool dependency_allowed( const char *file, const char *name )
 {
     const char *slash = strrchr( file, '/' );
@@ -279,7 +289,7 @@ static bool dependency_allowed( const char *file, const char *name )
     if (!starts_with( name, "@loader_path/" )) return false;
     if (!format( target, sizeof(target), "%.*s%s", slash ? (int)(slash + 1 - file) : 0, file,
                  name + strlen( "@loader_path/" ))) return false;
-    for (i = 0; i < OBJECT_COUNT; i++) if (!strcmp( target, objects[i].file )) return true;
+    for (i = 0; i < OBJECT_RENDERER; i++) if (!strcmp( target, objects[i].file )) return true;
     return false;
 }
 
@@ -510,26 +520,73 @@ bool steam_trust_unchanged( const struct steam_trust *trust )
     return trust->count > 0;
 }
 
-/* Whether nothing is loaded from the Steam folder but the files I checked */
-bool steam_trust_images( const struct steam_trust *trust )
-{
+/* Calls <func> with the path of each loaded image, until it returns false */
 #ifdef __APPLE__
-    size_t len = strlen( trust->dir );
+static bool for_each_image( bool (*func)( const char *path, const struct steam_trust *trust ),
+                            const struct steam_trust *trust )
+{
+    const char *name;
     uint32_t i;
-    unsigned int j;
 
     for (i = 0; i < _dyld_image_count(); i++)
-    {
-        const char *name = _dyld_get_image_name( i );
-
-        if (!name || strncmp( name, trust->dir, len ) || name[len] != '/') continue;
-        for (j = 0; j < OBJECT_COUNT; j++) if (!strcmp( name + len + 1, objects[j].file )) break;
-        if (j == OBJECT_COUNT) return false;
-    }
-#else
-    (void)trust;
-#endif
+        if ((name = _dyld_get_image_name( i )) && !func( name, trust )) return false;
     return true;
+}
+#else
+struct image_call
+{
+    bool (*func)( const char *path, const struct steam_trust *trust );
+    const struct steam_trust *trust;
+};
+
+static int call_for_image( struct dl_phdr_info *info, size_t size, void *arg )
+{
+    const struct image_call *call = arg;
+
+    return info->dlpi_name && !call->func( info->dlpi_name, call->trust );
+}
+
+static bool for_each_image( bool (*func)( const char *path, const struct steam_trust *trust ),
+                            const struct steam_trust *trust )
+{
+    struct image_call call = { func, trust };
+
+    return !dl_iterate_phdr( call_for_image, &call );
+}
+#endif
+
+static bool is_renderer( const char *path )
+{
+    return ends_with( path, "/gameoverlayrenderer.dylib" );
+}
+
+static bool image_allowed( const char *path, const struct steam_trust *trust )
+{
+    size_t len = strlen( trust->dir );
+    unsigned int i;
+
+    if (strncmp( path, trust->dir, len ) || path[len] != '/') return !is_renderer( path );
+    for (i = 0; i < trust->objects; i++) if (!strcmp( path + len + 1, objects[i].file )) return true;
+    return false;
+}
+
+/* Whether nothing is loaded from the Steam folder but the files I checked, and no overlay from
+ * anywhere else */
+bool steam_trust_images( const struct steam_trust *trust )
+{
+    return for_each_image( image_allowed, trust );
+}
+
+static bool is_no_renderer( const char *path, const struct steam_trust *trust )
+{
+    (void)trust;
+    return !is_renderer( path );
+}
+
+/* Whether an overlay is in the process, Steam's own or another file of that name */
+bool steam_overlay_loaded(void)
+{
+    return !for_each_image( is_no_renderer, NULL );
 }
 
 static enum steam_reason check_object( const struct steam_trust *trust, unsigned int index, const char *header )
@@ -562,13 +619,15 @@ static enum steam_reason check_object( const struct steam_trust *trust, unsigned
     return REASON_ok;
 }
 
-enum steam_reason steam_trust_check( struct steam_trust *trust )
+/* <overlay>: also check the overlay's library */
+enum steam_reason steam_trust_check( struct steam_trust *trust, bool overlay )
 {
     enum steam_reason reason;
     char report[1024];
     unsigned int i;
 
     trust->count = 0;
+    trust->objects = overlay ? OBJECT_COUNT : OBJECT_RENDERER;
     if (!set_places( trust )) return REASON_library_folder;
     if (!is_canonical( trust->app ) ||
         verify( trust, objects[OBJECT_CLIENT].requirement, trust->app, true, false, report, sizeof(report) ))
@@ -576,16 +635,18 @@ enum steam_reason steam_trust_check( struct steam_trust *trust )
     if (!is_canonical( trust->dir )) return REASON_library_folder;
 
     /* marks[i] is objects[i]'s file, and the header follows them */
-    for (i = 0; i < OBJECT_COUNT; i++) if (!mark( trust, objects[i].file )) return REASON_library_missing;
+    for (i = 0; i < trust->objects; i++) if (!mark( trust, objects[i].file )) return REASON_library_missing;
     if (!mark( trust, BREAKPAD_DIR "Headers/Breakpad.h" )) return REASON_library_missing;
     if (!mark( trust, BREAKPAD_DIR "_CodeSignature/CodeResources" )) return REASON_library_missing;
     for (i = 0; i < trust->count; i++)
         if (!owner_and_mode( trust, trust->marks[i].path )) return REASON_owner_or_mode;
 
-    for (i = 0; i < OBJECT_COUNT; i++)
-        if ((reason = check_object( trust, i, trust->marks[OBJECT_COUNT].path ))) return reason;
+    for (i = 0; i < trust->objects; i++)
+        if ((reason = check_object( trust, i, trust->marks[trust->objects].path ))) return reason;
     if (!steam_trust_unchanged( trust )) return REASON_changed_during_check;
     if (!format( trust->client, sizeof(trust->client), "%s", trust->marks[OBJECT_CLIENT].path ))
+        return REASON_library_missing;
+    if (!format( trust->renderer, sizeof(trust->renderer), "%s", overlay ? trust->marks[OBJECT_RENDERER].path : "" ))
         return REASON_library_missing;
     return REASON_ok;
 }

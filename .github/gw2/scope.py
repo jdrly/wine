@@ -30,6 +30,8 @@ LIBS = [NTDLL, WINEMAC, MMDEVAPI, D3DX9]
 # winemac.so, and .github/ and the tests' shared scripts decide what a green run means.
 # A row that is too narrow costs minutes. One that is too wide skips a test without a sound.
 TABLE = [(pattern, kind) for kind, patterns in (
+    # the Mac driver's steam_overlay.c has them in it (docs/gw2/adr/0038)
+    (FULL, tuple(f"dlls/gw2steamclient/{name}" for name in ("trust.c", "session.h", "unixlib.h"))),
     (DOCS, ("*.md", "docs/*")),
     (WINEMAC, ("dlls/winemac.drv/*", "tests/gw2/winemac.zsh", "tests/gw2/fullscreen.c",
                "tests/gw2/layered.c", "tests/gw2/window.c", "tests/gw2/native/activate.m",
@@ -193,6 +195,7 @@ def self_test():
             sys.exit(f"scope.py: {what}: expected {want}, got {got}")
 
     winemac = ["dlls/winemac.drv/cocoa_window.m", "dlls/winemac.drv/nativefs.h", "tests/gw2/winemac.zsh",
+               "dlls/winemac.drv/steam_overlay.c",
                "tests/gw2/fullscreen.c", "tests/gw2/window.c", "tests/gw2/layered.c", "tests/gw2/native/app_icon.m",
                "tests/gw2/native/app_identity.zsh", "tests/gw2/native/nativefs.c", "tests/gw2/native/frames.c",
                "tests/gw2/native/mouse_scale.c", "tests/gw2/native/activate.m"]
@@ -209,7 +212,8 @@ def self_test():
     shared = [WORKFLOW, ".github/actionlint.yaml", "tests/gw2/run.zsh", "tests/gw2/lib.zsh"] + [
         f".github/gw2/{f}" for f in ("wine.zsh", "compare.py", "tested.py", "scope.py", "trees.zsh", "programs.zsh",
                                      "pe.zsh", "switches.zsh", "heatreq.py")]
-    unknown = ["include/wine/server_protocol.h", "server/thread.c", "tools/makedep.c", "configure.ac",
+    unknown = ["dlls/gw2steamclient/trust.c", "dlls/gw2steamclient/session.h", "dlls/gw2steamclient/unixlib.h",
+               "include/wine/server_protocol.h", "server/thread.c", "tools/makedep.c", "configure.ac",
                "dlls/win32u/sysparams.c", "dlls/winemac.drv2/x.c", "dlls/d3dx9_42/x.c", "dlls/ntdll.c", "tests/gw2/new.c",
                "tests/gw2/smoke.c", "tests/gw2/leftover.c", "tests/gw2/native/new.c", "AUTHORS", "winemac.drv"]
     two, all_lanes = ["ntdll-core", "ntdll-heat"], FULL_LANES

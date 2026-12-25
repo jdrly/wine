@@ -46,6 +46,10 @@
   `D9MT_SCENE_SCALE` three effect parameters get the scaled scene's values (ADR 0036).
 - In `steamclient` (#627) I read no switch. It is a module the engine doesn't have, and nothing loads
   it until the registry names it (ADR 0037).
+- In `macdrv-steam-overlay` (#636) I read `WINE_MAC_STEAM_OVERLAY` once per process, off by default.
+  With it on, the Mac driver loads the overlay of the player's own Steam before AppKit starts, after
+  the checks in `gw2steamclient`'s `trust.c`, which it compiles in. So this topic comes after
+  `steamclient` (ADR 0038).
 - In `spins` (#517) I read `WINE_HEAT_ALERT_PARK=1` once for the game, off by default.
   After the spin I change an idle alert word to PARKING (8) and wait on that value.
   An earlier source prevents the change. A later one changes the kernel comparison
@@ -647,6 +651,7 @@ dlls/winemac.drv/app_identity.h macdrv-app-identity
 dlls/winemac.drv/overlay_window.h macdrv-overlay
 dlls/winemac.drv/physical_keyboard.h macdrv-physical-keyboard
 dlls/winemac.drv/swtor_mouse*.h macdrv-swtor-mouse
+dlls/winemac.drv/steam_overlay.[ch] macdrv-steam-overlay
 dlls/winemac.drv/macdrv_main.c macdrv-options
 dlls/mmdevapi/* mmdevapi-sessions
 dlls/d3dx9_36/* d3dx9-swtor
@@ -682,6 +687,7 @@ macdrv-swtor-mouse
 mmdevapi-sessions
 d3dx9-swtor
 steamclient
+macdrv-steam-overlay
 tests
 docs
 ```
@@ -718,6 +724,7 @@ dlopen-fix ntdll: Block suspension during by-name unixlib lookup and unload
 mmdevapi-sessions mmdevapi: Session notifications register and unregister instead of failing
 d3dx9-swtor D3DX9: Cheaper effect calls for SWTOR on Mac
 steamclient Steam: GW2's Steam library talks to the player's macOS Steam
+macdrv-steam-overlay Mac driver: The overlay of the player's macOS Steam
 ```
 
 ## Rules

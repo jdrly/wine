@@ -5,7 +5,7 @@ newer engine, so a rebase starts here, and so does `MOVING.md`. A change that ad
 line of mine in an upstream file changes its row in this file.
 
 My own files (`dlls/ntdll/unix/heat*`, `dlls/winemac.drv/gcmouse_scale.h`, `surface_frame.h`,
-`nativefs*.h`, `app_icon*.h`, `app_identity.h`, `overlay_window.h`, `physical_keyboard.h`, `swtor_mouse*.h`, `dlls/mmdevapi/sessionnotify.h`, `dlls/d3dx9_36/swtor_d3dx9.h`, `dlls/gw2steamclient/`) aren't listed. Issue numbers are in jdrly/gw2-on-mac. To list the hunks:
+`nativefs*.h`, `app_icon*.h`, `app_identity.h`, `overlay_window.h`, `physical_keyboard.h`, `steam_overlay.[ch]`, `swtor_mouse*.h`, `dlls/mmdevapi/sessionnotify.h`, `dlls/d3dx9_36/swtor_d3dx9.h`, `dlls/gw2steamclient/`) aren't listed. Issue numbers are in jdrly/gw2-on-mac. To list the hunks:
 
 ```zsh
 git diff ba2c1c0c41e HEAD -U0 -- dlls server include configure configure.ac | grep -E '^(diff --git|@@)'
@@ -89,6 +89,8 @@ without its `WINE_HEAT_`, `WINE_MACDRV_` or `WINE_MAC_` prefix.
 | `dlls/winemac.drv/cocoa_app.m` | `setCursorPosition:` | Stores the position in relative mode, and otherwise notes how far the warp moved the cursor | `RawMouseWhenCursorHidden`, a registry value | none |
 | `dlls/winemac.drv/cocoa_app.m` | `macdrv_get_cursor_position`, `macdrv_set_cursor_position` | Ask Quartz on the calling thread, and don't wait for the main thread in relative mode | `RawMouseWhenCursorHidden`, a registry value | none |
 | `dlls/winemac.drv/mouse.c` | includes, `macdrv_send_mouse_input`, `macdrv_GetCursorPos` | In relative mode a click or scroll has no position of its own, and the wineserver's position stays | `RawMouseWhenCursorHidden`, a registry value | none |
+| `dlls/winemac.drv/Makefile.in` | `SOURCES` | Builds `steam_overlay.c` | `STEAM_OVERLAY` | #636 |
+| `dlls/winemac.drv/cocoa_main.m` | includes, `run_cocoa_app`, `macdrv_start_cocoa_app` | Checks Steam before the main thread's turn, loads its overlay before `sharedApplication` and announces it right after. The wait for the main thread is 30 s in place of 5 when there is an overlay to load (`steam_overlay.h`, ADR 0038) | `STEAM_OVERLAY` | #636 |
 | `dlls/winemac.drv/surface.c` | `struct macdrv_window_surface`, `macdrv_surface_flush`, `macdrv_surface_destroy` | Keeps the IOSurface front buffer for an equal frame, and counts flushes on the `macsurface` channel | `SURFACE` | #57 |
 | `dlls/mmdevapi/audiosessionmanager.c` | includes, `struct session_mgr`, `ASM_Release`, `ASM_RegisterSessionNotification`, `ASM_UnregisterSessionNotification`, `AudioSessionManager_Create` | Keeps the manager's session notifications through `sessionnotify.h`, a fix without a switch (the second table) | none | #387 |
 | `dlls/d3dx9_36/effect.c` | `struct d3dx_effect`, `param_set_data` (mine), `d3dx_effect_OnLostDevice`, `d3dx_effect_OnResetDevice`, `d3dx9_effect_init_from_binary` | Keep the scene's size per effect, ask for the backbuffer again after a reset, and give `renderTargetSize`, `screenSize` and `shadowDitherCinematicMutiplier` the values of d9mt's scaled scene (`swtor_d3dx9.h`, ADR 0036) | `D9MT_SCENE_SCALE`, d9mt's variable | none |

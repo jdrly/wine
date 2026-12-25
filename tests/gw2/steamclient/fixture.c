@@ -1,8 +1,9 @@
-/* gw2 (jdrly/gw2-on-mac#627): gw2steamclient against a made-up Steam, on Linux and without Wine.
+/* gw2 (jdrly/gw2-on-mac#627, #636): gw2steamclient against a made-up Steam, on Linux and without Wine.
  *
  * The real main.c, unixlib.c, session.c and trust.c, with Win64's calling convention on the guest's
- * side. What Wine would give them is at the end of the first part. Each case runs in a process of its
- * own with a watchdog, and "20 cycles" runs twenty different faults in one process.
+ * side, and the Mac driver's steam_overlay.c, which has trust.c in it. What Wine would give them is
+ * at the end of the first part. Each case runs in a process of its own with a watchdog, and "20
+ * cycles" runs twenty different faults in one process.
  *
  *   fixture <work folder>          every case
  *   fixture <work folder> --real   the ticket limit at its real 30 s, for a build without the short times
@@ -16,7 +17,10 @@
 #include <sys/syscall.h>
 
 #define STEAM_SEALED_SHA256 "afdc6982bb850d77dcb60bf9211734c89c72b494e04366f29776956cf8b77f91"
-#include "../../../dlls/gw2steamclient/trust.c"
+static void driver_log( const char *fmt, ... ) __attribute__((format(printf, 1, 2)));
+#define ERR(...) driver_log( "err " __VA_ARGS__ )
+#define TRACE(...) driver_log( "trace " __VA_ARGS__ )
+#include "../../../dlls/winemac.drv/steam_overlay.c"
 #include "fake.h"
 
 #ifndef STEAM_TICKET_MS
@@ -66,6 +70,16 @@ WINAPI int __wine_dbg_output( const char *str )
     strncat( log_text, str, sizeof(log_text) - strlen( log_text ) - 1 );
     pthread_mutex_unlock( &log_lock );
     return strlen( str );
+}
+static void driver_log( const char *fmt, ... )
+{
+    char line[1024];
+    va_list args;
+
+    va_start( args, fmt );
+    vsnprintf( line, sizeof(line), fmt, args );
+    va_end( args );
+    __wine_dbg_output( line );
 }
 WINAPI int __wine_dbg_header( int cls, void *channel, const char *function ) { return 0; }
 
@@ -848,20 +862,21 @@ static void fresh_tree( const char *tree )
     static const char *const crash[] = { "@loader_path/" BREAKPAD_DIR "Breakpad", NULL };
     static const char *const breakpad[] = { "@loader_path/Resources/breakpadUtilities.dylib", NULL };
     static const char *const util[] = { SYSTEM, NULL };
-    static const char *const *const deps[OBJECT_COUNT] = { client_deps, tier0, sibling, sibling, crash, util, breakpad };
+    static const char *const *const deps[OBJECT_COUNT] = { client_deps, tier0, sibling, sibling, crash, util, breakpad, tier0 };
     unsigned char image[4096];
     char name[256];
     unsigned int i;
 
     sh( "rm -rf '%s'; mkdir -p '%s/Applications/Steam.app' '%s/" BREAKPAD_DIR "Headers' '%s/" BREAKPAD_DIR "Resources' '%s/"
         BREAKPAD_DIR "_CodeSignature'; chmod -R go-w '%s'", root, root, dir, dir, dir, root );
-    sh( "cp '%s/libfake.so' '%s/steamclient.dylib'; cp '%s/codesign.sh' '%s/codesign'", self_dir, dir, self_dir, root );
+    sh( "cp '%s/libfake.so' '%s/steamclient.dylib'; rm -f '%s/asked'; cp '%s/codesign.sh' '%s/codesign'", self_dir, dir, root, self_dir, root );
     for (i = 0; i < OBJECT_COUNT; i++)
     {
         if (i) put( dir, objects[i].file, "x", 1 );
         snprintf( name, sizeof(name), "%s.macho", objects[i].file );
         put( dir, name, image, macho( image, deps[i], !i ) );
     }
+    sh( "cp '%s/libfake_nofree.so' '%s/gameoverlayrenderer.dylib'", self_dir, dir );
     put( dir, BREAKPAD_DIR "_CodeSignature/CodeResources", "seal", 4 );
     if (!strcmp( tree, "signed_header" )) put( dir, BREAKPAD_DIR "Headers/Breakpad.h", header, sizeof(header) - 1 );
     else put( dir, BREAKPAD_DIR "Headers/Breakpad.h", header_crlf, sizeof(header_crlf) - 1 );
@@ -914,7 +929,7 @@ static void test_trust( void )
         put( dir, "steamclient.dylib.macho", image, macho( image, bad_deps[i], i & 1 ) );
         refuse( "dependency" );
     }
-    for (i = 0; i < OBJECT_COUNT; i++)
+    for (i = 0; i < OBJECT_RENDERER; i++)
     {
         fresh_tree( "" );
         snprintf( name, sizeof(name), "%s/%s", dir, objects[i].file );
@@ -934,8 +949,9 @@ static void test_trust( void )
     refuse( "steam_not_running" );
     check_log();
 
-    /* the header as Valve ships it is the one exception, and one that is signed right needs none */
-    fresh_tree( "" );
+    /* the header as Valve ships it is the one exception, and one that is signed right needs none.
+     * An overlay that isn't loaded doesn't matter. */
+    fresh_tree( "renderer_bad" );
     log_text[0] = 0;
     ok( CreateInterface( "SteamClient023", NULL ) != NULL, "%s", log_text );
     ok( !access( marker, F_OK ) );
@@ -948,6 +964,169 @@ static void test_trust_signed( void )
     good_ticket();
     end_session();
     finish();
+}
+
+/* the library stands in for the overlay's, and its place in the process is a real one */
+static void load_image( const char *folder, const char *name )
+{
+    char path[1200];
+
+    snprintf( path, sizeof(path), "%s/%s", folder, name );
+    ok( dlopen( path, RTLD_NOW | RTLD_LOCAL ) != NULL, "%s", dlerror() );
+}
+static void test_overlay_images( void )
+{
+    static const char *const foreign[] = { "/opt/evil.dylib", NULL };
+    struct steam_trust trust;
+    unsigned char image[4096];
+
+    ok( !steam_overlay_loaded() );
+    load_image( dir, "gameoverlayrenderer.dylib" );
+    ok( steam_overlay_loaded() );
+    ok( !steam_trust_check( &trust, false ) && !steam_trust_images( &trust ), "an overlay I didn't check" );
+    ok( !steam_trust_check( &trust, true ) && steam_trust_images( &trust ) );
+
+    attach();
+    setenv( "STEAM_FIXTURE_LOADED", marker, 1 );
+    fresh_tree( "renderer_bad" );
+    refuse( "library_signature" );
+    fresh_tree( "" );
+    put( dir, "gameoverlayrenderer.dylib.macho", image, macho( image, foreign, false ) );
+    refuse( "dependency" );
+    fresh_tree( "" );
+    sh( "mv '%s/gameoverlayrenderer.dylib' '%s/x'", dir, root );
+    refuse( "library_missing" );
+    sh( "ln -s '%s/x' '%s/gameoverlayrenderer.dylib'", root, dir );
+    refuse( "library_missing" );
+
+    fresh_tree( "" );
+    log_text[0] = 0;
+    ok( CreateInterface( "SteamClient023", NULL ) != NULL, "%s", log_text );
+    check_log();
+}
+static void test_overlay_elsewhere( void )
+{
+    sh( "cp '%s/libfake.so' '%s/gameoverlayrenderer.dylib'", self_dir, root );
+    load_image( root, "gameoverlayrenderer.dylib" );
+    attach();
+    setenv( "STEAM_FIXTURE_LOADED", marker, 1 );
+    refuse( "unexpected_image" );
+}
+static void test_unknown_image( void )
+{
+    sh( "cp '%s/libfake.so' '%s/extra.dylib'", self_dir, dir );
+    load_image( dir, "extra.dylib" );
+    attach();
+    setenv( "STEAM_FIXTURE_LOADED", marker, 1 );
+    refuse( "unexpected_image" );
+}
+
+/* the Mac driver's side. <announced>: what the driver would have started */
+static char announced[1200];
+static bool announce( const char *path )
+{
+    snprintf( announced, sizeof(announced), "%s", path );
+    return true;
+}
+static bool asked( void )
+{
+    char path[600];
+
+    snprintf( path, sizeof(path), "%s/asked", root );
+    return !access( path, F_OK );
+}
+static void driver_start( const char *value )
+{
+    if (value) setenv( "WINE_MAC_STEAM_OVERLAY", value, 1 );
+    else unsetenv( "WINE_MAC_STEAM_OVERLAY" );
+    remove( marker );
+    log_text[0] = announced[0] = 0;
+    steam_overlay_check();
+    steam_overlay_load();
+    steam_overlay_announce();
+}
+static void no_overlay( const char *word )
+{
+    ok( strstr( log_text, word ) != NULL, "wanted %s: %s", word, log_text );
+    ok( !announced[0] && access( marker, F_OK ) && !steam_overlay_loaded(), "%s", word );
+    ok( !getenv( "SteamOverlayGameId" ), "%s", word );
+    check_log();
+}
+static void test_overlay_switch( void )
+{
+    static const char *const off[] = { NULL, "", "0", "yes", "11" };
+    unsigned int i;
+
+    setenv( "STEAM_FIXTURE_LOADED", marker, 1 );
+    unsetenv( "SteamAppId" );
+    for (i = 0; i < sizeof(off) / sizeof(off[0]); i++)
+    {
+        driver_start( off[i] );
+        no_overlay( off[i] && *off[i] ? "ignoring it" : "" );
+        ok( !asked() && !getenv( "SteamAppId" ), "off, and it looked at Steam" );
+        if (i < 2) ok( !log_text[0], "%s", log_text );
+    }
+
+    fresh_tree( "renderer_bad" );
+    driver_start( "1" );
+    no_overlay( "library_signature" );
+    fresh_tree( "app_bad" );
+    driver_start( "1" );
+    no_overlay( "app_signature" );
+    fresh_tree( "" );
+    unsetenv( "STEAM_FIXTURE_RUNNING" );
+    driver_start( "1" );
+    no_overlay( "steam_not_running" );
+
+    /* changed between the check and the main thread's turn */
+    fresh_tree( "" );
+    remove( marker );
+    log_text[0] = 0;
+    ok( steam_overlay_check() );
+    sh( "cp '%s/libfake.so' '%s/gameoverlayrenderer.dylib'", self_dir, dir );
+    steam_overlay_load();
+    steam_overlay_announce();
+    no_overlay( "changed_during_check" );
+
+    fresh_tree( "" );
+    driver_start( "1" );
+    ok( ends_with( announced, "/gameoverlayrenderer.dylib" ) && steam_overlay_loaded(), "%s", log_text );
+    ok( getenv( "SteamOverlayGameId" ) && !strstr( log_text, "err " ), "%s", log_text );
+    ok( !overlay_trust && !overlay_ready );
+    check_log();
+    /* and then the login */
+    start();
+    good_ticket();
+    end_session();
+    finish();
+}
+static void test_interpose( void )
+{
+    static const int replaced, other;
+    struct interpose *table;
+    const void *mine, *theirs;
+    Dl_info info;
+    size_t i;
+
+    find_fake();
+    mine = (const void *)fake_post;
+    theirs = (const void *)find_fake;
+    ok( dladdr( mine, &info ) );
+    /* of the exact size, so that a read past it shows */
+    table = malloc( 3 * sizeof(*table) );
+    table[0] = (struct interpose){ mine, &other };
+    table[1] = (struct interpose){ theirs, &replaced };
+    table[2] = (struct interpose){ mine, &replaced };
+    for (i = 0; i <= 3 * sizeof(*table); i++)
+    {
+        uint8_t *copy = malloc( i ? i : 1 );
+
+        memcpy( copy, table, i );
+        ok( find_replacement( copy, i, info.dli_fbase, &replaced ) == (i < 3 * sizeof(*table) ? NULL : mine),
+            "%d bytes", (int)i );
+        free( copy );
+    }
+    free( table );
 }
 static void test_missing_export( void )
 {
@@ -1011,6 +1190,11 @@ static const struct { const char *name; void (*run)( void ); bool real; } cases[
     { "process exit without Steam", test_exit_unused },
     { "trust", test_trust },
     { "trust, a header that is signed right", test_trust_signed },
+    { "the overlay's library", test_overlay_images },
+    { "an overlay from elsewhere", test_overlay_elsewhere },
+    { "an unknown library", test_unknown_image },
+    { "the Mac driver's overlay switch", test_overlay_switch },
+    { "the overlay's table", test_interpose },
     { "a missing export", test_missing_export },
     { "parsers", test_parsers },
     { "the real 30 s limit", test_real_limit, true },

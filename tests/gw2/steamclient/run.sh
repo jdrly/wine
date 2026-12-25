@@ -1,6 +1,7 @@
 #!/bin/sh
 # gw2 (jdrly/gw2-on-mac#627): gw2steamclient's fixtures on Linux x86_64, with gcc and without Wine.
-# They build the module's own four files and use a made-up Steam library. No Valve file is needed.
+# They build the module's own four files and the Mac driver's steam_overlay.c
+# (jdrly/gw2-on-mac#636), and use a made-up Steam library. No Valve file is needed.
 #
 #   run.sh            every case under ASan with UBSan and under TSan, then the ticket limit at 30 s
 #   run.sh <name>...  only these: asan, tsan, real

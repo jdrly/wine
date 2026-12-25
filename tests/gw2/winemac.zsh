@@ -111,6 +111,31 @@ app_identity() {
   return $bad
 }
 
+# jdrly/gw2-on-mac#636: window.exe with WINE_MAC_STEAM_OVERLAY unset and 1. The runner has no Steam,
+# so with 1 the driver has to say that Steam.app fails the check and start all the same. Unset it says
+# nothing. The rest of the check is in tests/gw2/steamclient, and the overlay itself a check on my Mac.
+steam_overlay() {
+  local mode prefix log
+  integer want lines bad=0
+  [[ ! -e /Applications/Steam.app ]] || { print "Steam is installed here, so this test has nothing to say"; return 0 }
+  for mode in unset on; do
+    want=0
+    unset WINE_MAC_STEAM_OVERLAY
+    if [[ $mode == on ]]; then export WINE_MAC_STEAM_OVERLAY=1; want=1; fi
+    prefix=$work/steam-overlay-$mode log=$work/steam-overlay-$mode.log
+    GW2_TEST_WINEDEBUG=-all,err+macdrv "$run" "$wine" "$prefix" "$exes/window.exe"
+    tr -d '\r' <"$prefix/window.log" >"$log"
+    lines=$(grep -cE 'err:macdrv:steam_overlay_check no Steam overlay: app_signature' "$log" || true)
+    print "WINE_MAC_STEAM_OVERLAY $mode: refused $lines times" | summary
+    if (( (lines > 0) != want )) || ! grep -F 'gw2 test window: the Mac driver started' "$log" >/dev/null; then
+      error "WINE_MAC_STEAM_OVERLAY $mode: the driver has to start and $( (( want )) && print "say why there is no overlay" || print "say nothing of one")"
+      cat "$log"
+      bad=1
+    fi
+  done
+  return $bad
+}
+
 # docs/gw2/adr/0034: window.exe checks the keys of the Czech and the French layout, with
 # PhysicalKeyboard unset, where they are athei's, and on, where they are a US keyboard's by position
 # but type the same. The runner's own input source stays. The line it prints has to be there, since
@@ -435,9 +460,10 @@ if ! grep -F 'gw2 test window: the Mac driver started' "$work/window.txt" >/dev/
   error "the Mac driver doesn't start here, and the other tests need it"
   exit 1
 fi
-# none of these four asks for the front, and each run has a prefix of its own
+# none of these five asks for the front, and each run has a prefix of its own
 side app_icon app_icon
 side app_identity app_identity
+side steam_overlay steam_overlay
 side physical_keyboard physical_keyboard
 side layered layered
 collect || true
