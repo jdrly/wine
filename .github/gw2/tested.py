@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # gw2 (jdrly/gw2-on-mac#531, #569, ADRs 0028 and 0032): I skip the engine lanes on a push only when
-# one pull request run passed the build, Lint and all three full lanes on this tree. A reduced run,
-# one of my files on one runner or ntdll.so's two short lanes, has no job with a full lane's name,
-# so it never counts. Lint runs --self-test.
+# one pull request run passed Lint and a build job that ran all three full lanes on this tree
+# (docs/gw2/adr/0039: a lane is a step of the build job). A reduced run, one of my files or ntdll.so's
+# short lanes, skips the steps with a full lane's name, so it never counts. Lint runs --self-test.
 import json
 import os
 import re
@@ -54,7 +54,7 @@ def changed(commit, pages):
 
 
 def complete(pages, key):
-    # I need even the last job, which could be a skipped lane.
+    # I need even the last job, which could be a failed one.
     rows = [row for page in pages for row in page[key]]
     if not pages or any(page.get("truncated") or page["total_count"] != len(rows) for page in pages):
         raise ValueError(f"incomplete {key}")
@@ -64,12 +64,19 @@ def complete(pages, key):
     return rows
 
 
+def ran_full(steps):
+    # a full run skips ntdll.so's short lanes, so a skipped step counts as one that isn't there
+    ran = [step for step in steps if step["name"].startswith(TEST) and step["conclusion"] != "skipped"]
+    return (all(step["conclusion"] == "success" for step in ran) and
+            sorted(step["name"] for step in ran) == sorted(LANES))
+
+
 def passed(jobs):
-    required = {BUILD, "Lint"} | LANES
+    required = {BUILD, "Lint"}
     for job in jobs:
         name = job["name"]
-        if name in (BUILD, "Lint") or name.startswith(TEST):
-            if job["conclusion"] != "success":
+        if name in (BUILD, "Lint"):
+            if job["conclusion"] != "success" or name == BUILD and not ran_full(job["steps"]):
                 return False
             required.discard(name)
     return not required
@@ -121,18 +128,25 @@ def tested(event, commit, get=api):
 
 def self_test():
     commit, parent, head, tree = (c * 40 for c in "abcd")
-    build = {"id": 1, "name": BUILD, "conclusion": "success"}
     lint = {"id": 2, "name": "Lint", "conclusion": "success"}
+    others = ["Build this commit", "Test my winemac.so"]
+    short = ["ntdll-core", "ntdll-heat"]
 
-    def lanes(*names):
-        return [{"id": i, "name": f"{TEST}{name})", "conclusion": "success"} for i, name in enumerate(names, 3)]
-    full = [build, lint] + lanes(*scope.FULL_LANES)
-    # what a reduced pull request run leaves: the skipped lane job of a build that tested its one
-    # file itself, ntdll.so's short lanes, or no build at all
-    skipped = dict(id=3, name=TEST + "${{ matrix.lane }})", conclusion="skipped")
-    one_runner = [build, lint, skipped]
-    short = [build, lint] + lanes("ntdll-core", "ntdll-heat")
-    nothing = [dict(build, conclusion="skipped"), lint, skipped]
+    def build(*ran, conclusion="success", **ended):
+        # the build job as GitHub lists it: every lane has its step, skipped unless it ran
+        steps = [{"name": name, "conclusion": "success"} for name in others]
+        for lane in scope.FULL_LANES + short:
+            result = "success" if lane in ran else "skipped"
+            steps.append({"name": f"{TEST}{lane})", "conclusion": ended.get(lane.replace("-", "_"), result)})
+        return {"id": 1, "name": BUILD, "conclusion": conclusion, "steps": steps}
+    full = [build(*scope.FULL_LANES), lint]
+    # what a reduced pull request run leaves: no lane when the build tested its one file with its
+    # script, ntdll.so's short ones, or no build at all
+    one_file = [build(), lint]
+    nothing = [{"id": 1, "name": BUILD, "conclusion": "skipped", "steps": []}, lint]
+    no_steps = [{"id": 1, "name": BUILD, "conclusion": "success"}, lint]
+    # a lane's own job, as runs had them before ADR 0039
+    old_jobs = no_steps + [{"id": 3, "name": name, "conclusion": "success"} for name in sorted(LANES)]
     driver = "dlls/winemac.drv/window.c"
     ntdll = "dlls/ntdll/unix/heat.c"
     sessions = "dlls/mmdevapi/sessionnotify.h"
@@ -158,7 +172,7 @@ def self_test():
             f"actions/workflows/gw2.yml/runs?event=pull_request&status=success&head_sha={head}":
                 [{"total_count": 1, "workflow_runs": [run]}],
             "actions/runs/9/jobs": [{"total_count": len(jobs) + missing, "jobs": part}
-                                    for part in (jobs[:2], jobs[2:])],
+                                    for part in (jobs[:1], jobs[1:])],
         }
 
         def get(path, paginate=False):
@@ -180,17 +194,30 @@ def self_test():
                   ["tests/gw2/mmdevapi.zsh", ".github/gw2/SWITCHES.md", ".github/gw2/UPSTREAM.md"]):
         check(1, paths)
         # and a reduced one never does, not even for the files it tested
-        for jobs in (one_runner, short, nothing, [build, lint], short + [skipped],
-                     [build, lint] + lanes("window", "matrix-a", "matrix-b"),
-                     [build, lint] + lanes("full-window", "ntdll-core", "ntdll-heat")):
+        for jobs in (one_file, nothing, no_steps, old_jobs, one_file + old_jobs[2:],
+                     [build("ntdll-core"), lint], [build(*short), lint],
+                     [build("full-window", *short), lint]):
             check(0, paths, jobs)
-    # nor do two reduced lanes beside two full ones
-    check(0, jobs=full[:-1] + lanes("ntdll-heat"))
-    check(0, jobs=full + [dict(short[-1], id=9, conclusion="skipped")])
+    # nor does a full one with a short lane in it, or with one that failed
+    check(0, jobs=[build(*scope.FULL_LANES, "ntdll-heat"), lint])
+    check(0, jobs=[build(*scope.FULL_LANES, ntdll_heat="failure"), lint])
+    for lane in scope.FULL_LANES:
+        rest = [other for other in scope.FULL_LANES if other != lane]
+        check(0, jobs=[build(*rest), lint])
+        check(0, jobs=[build(*rest, *short), lint])
+        for result in ("failure", "cancelled", None):
+            check(0, jobs=[build(*rest, **{lane.replace("-", "_"): result}), lint])
+        gone = build(*scope.FULL_LANES)
+        gone["steps"] = [step for step in gone["steps"] if step["name"] != f"{TEST}{lane})"]
+        check(0, jobs=[gone, lint])
+        # a name twice doesn't stand in for the one that is missing
+        gone["steps"].append({"name": f"{TEST}{rest[0]})", "conclusion": "success"})
+        check(0, jobs=[gone, lint])
+    check(0, jobs=[dict(full[0], steps=None), lint])
     for job in full:
         check(0, jobs=[j for j in full if j != job])
-        check(0, jobs=[dict(j, conclusion="failure") if j == job else j for j in full])
-        check(0, jobs=[dict(j, conclusion="skipped") if j == job else j for j in full])
+        for result in ("failure", "skipped", "cancelled"):
+            check(0, jobs=[dict(j, conclusion=result) if j == job else j for j in full])
     for path in (".github/workflows/gw2.yml", ".github/gw2/tested.py", ".github/gw2/scope.py",
                  ".github/gw2/wine.zsh", ".github/gw2/compare.py", ".github/gw2/trees.zsh",
                  ".github/actionlint.yaml", "tests/gw2/run.zsh", "tests/gw2/lib.zsh"):
@@ -214,6 +241,18 @@ def self_test():
     check(1, paths[:299])
     check(0, paths)
     check(0, paths[:100] + [".github/workflows/gw2.yml"])
+
+    # the workflow's own lines: the build job's name, and one step for each lane, which runs the lane
+    # it is named after
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../workflows/gw2.yml"), encoding="utf-8") as f:
+        workflow = f.read()
+    steps = re.findall(r"^      - name: Tests on the engine \((.*)\)\n(?:        id: .*\n)?"
+                       r"        if: .* contains\(fromJSON\(needs\.changes\.outputs\.lanes\), '\1'\) }}\n"
+                       r"        timeout-minutes: .*\n        env:\n          LANE: \1\n", workflow, re.M)
+    if steps != scope.FULL_LANES + short or workflow.count(f"name: {TEST}") != len(steps):
+        sys.exit(f"gw2.yml's lanes aren't scope.py's: {steps}")
+    if workflow.count(f"    name: {BUILD}\n") != 1:
+        sys.exit("gw2.yml's build job has another name")
     print("ok    tested tree")
 
 

@@ -4,6 +4,9 @@ Decided 2026-11-17. Status: accepted.
 
 Changed on 2026-11-27 by ADR 0024: block 7 is gone, so the window lane runs the window steps alone.
 
+Changed on 2026-12-25 by ADR 0039: the lanes are steps of the build job, one after the other on its
+runner, not a job each.
+
 Changed on 2026-12-24 by ADR 0032: the lanes are `full-window`, `full-core` (blocks 1, 2, 3, 3b and 8)
 and `full-heat` (blocks 1b, 4, 5 and 6). A pull request that reaches only my `ntdll.so` has
 `ntdll-core` and `ntdll-heat` instead, with short runs, and one that reaches only my `winemac.so` or

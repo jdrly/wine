@@ -10,7 +10,7 @@
 #   trees.zsh boot <work> <exe> <tree>...
 #       boot one prefix for each tree, side by side, into <work>/templates/<tree>, and run <exe> in
 #       it. tests/gw2/run.zsh starts every later prefix as a clone of its tree's
-#       (GW2_TEST_TEMPLATES), so a job boots a new prefix once per tree and not once per run.
+#       (GW2_TEST_TEMPLATES), so a lane boots a new prefix once per tree and not once per run.
 emulate -L zsh
 setopt err_exit pipe_fail no_unset
 
