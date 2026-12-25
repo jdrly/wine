@@ -908,9 +908,9 @@ jobs:
       # runners' names
       - name: The two workflows agree
         run: |
-          body() { sed -n '/^permissions:$/,$p' "$1/workflows/gw2.yml" | sed -E 's/^(  RUNNER: &runner ).*/\1/; s/^(    runs-on: )depot-/\1/'; }
+          body() { sed -n '/^permissions:$/,$p' "$1/workflows/gw2.yml"; }
           [[ $(body .depot | wc -l) -gt 500 ]]
-          diff <(body .depot) <(body .github)
+          diff <(body .depot | sed -E 's/^(  RUNNER: &runner )depot-macos-27$/\1xcode-27/; s/^(    runs-on: )depot-/\1/') <(body .github)
       - name: Python
         run: |
           python3 -I -m py_compile .github/gw2/*.py
