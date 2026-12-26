@@ -4,29 +4,53 @@
 root=${0%/*}
 tree=$(cat "$root/tree")
 : >"$root/asked"
-strict="" code_only="" all="" arm="" requirement=""
+strict="" code_only="" all="" arch="" requirement="" display=""
 while [ $# -gt 1 ]; do
   case $1 in
     --verify | --verbose=4) ;;
+    --display) display=1 ;;
     --strict) strict=1 ;;
     --ignore-resources) code_only=1 ;;
     --all-architectures) all=1 ;;
-    --architecture) shift; [ "$1" = arm64 ] && arm=1 ;;
+    --architecture) shift; arch=$1 ;;
     -R=*) requirement=${1#-R=} ;;
     *) exit 2 ;;
   esac
   shift
 done
 file=$1 name=${1##*/}
+if [ -n "$display" ]; then
+  [ "$name" = steam_osx ] || exit 2
+  case $tree in
+    steam_swapped) cp "$file" "$file.new"; mv "$file.new" "$file" ;;
+    steam_thin) [ "$arch" = x86_64 ] || { echo "$file: no such architecture" >&2; exit 1; } ;;
+    steam_long) head -c 20000 /dev/zero | tr '\0' x >&2 ;;
+  esac
+  case $arch in
+    arm64) hash=f00441696227f29a118c6678a6a2cae47d69a8b6 ;;
+    x86_64) hash=e37d6bedd952727ede8cece12ef9b4906859b4ae ;;
+    *) exit 2 ;;
+  esac
+  printf 'Executable=%s\nCandidateCDHash sha256=%s\nPage size=16384\nCDHash=%s\nSignature size=9074\n' \
+    "$file" "$hash" "$hash" >&2
+  exit
+fi
 case $name in
   Breakpad) id=com.googlecode.google-breakpad ;;
   breakpadUtilities.dylib) id=breakpadUtilities ;;
   *) id=com.valvesoftware.steam ;;
 esac
 want="anchor apple generic and identifier \"$id\" and certificate leaf[subject.OU] = \"MXGJJ98X76\""
+# Steam's updater leaves an attribute on its folder that --strict refuses
+if [ "$name" = steam_osx ]; then [ -z "$strict" ] && strict=1 || strict=""; fi
 if [ -z "$strict" ] || [ "$requirement" != "$want" ]; then
   echo "$file: test-requirement: code failed to satisfy specified code requirement(s)" >&2
   exit 3
+fi
+if [ "$name" = steam_osx ]; then
+  [ -n "$code_only" ] && [ -n "$all" ] || exit 2
+  [ "$tree" != steam_bad ]
+  exit
 fi
 if [ "$name" = Steam.app ]; then
   # a line or more for each part of the app, also when all is well
@@ -36,7 +60,7 @@ if [ "$name" = Steam.app ]; then
   [ -n "$all" ] && [ "$tree" != app_bad ]
   exit
 fi
-[ -n "$arm" ] || exit 2
+[ "$arch" = arm64 ] || exit 2
 if [ "$name" = libaudio.dylib ] && [ "$tree" = sibling_bad ]; then
   printf '%s: invalid signature (code or signature have been modified)\nIn architecture: arm64\n' "$file" >&2
   exit 1

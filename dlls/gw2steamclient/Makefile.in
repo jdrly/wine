@@ -1,6 +1,5 @@
 MODULE    = gw2steamclient.dll
 UNIXLIB   = gw2steamclient.so
-UNIX_LIBS = $(SECURITY_LIBS)
 
 SOURCES = \
 	main.c \
