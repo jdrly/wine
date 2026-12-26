@@ -855,6 +855,35 @@ static size_t macho( unsigned char *out, const char *const *deps, bool universal
 #define SYSTEM "/usr/lib/libSystem.B.dylib"
 static const char *const client_deps[] = { "@loader_path/libtier0_s.dylib", "@loader_path/libvstdlib_s.dylib",
                                            "@loader_path/libaudio.dylib", SYSTEM, NULL };
+
+/* the running Steam as the kernel would describe it. After the first look at it comes <later>. */
+static const uint8_t arm64_cdhash[CDHASH_SIZE] = { 0xf0, 0x04, 0x41, 0x69, 0x62, 0x27, 0xf2, 0x9a, 0x11, 0x8c,
+                                                   0x66, 0x78, 0xa6, 0xa2, 0xca, 0xe4, 0x7d, 0x69, 0xa8, 0xb6 };
+static const uint8_t x86_64_cdhash[CDHASH_SIZE] = { 0xe3, 0x7d, 0x6b, 0xed, 0xd9, 0x52, 0x72, 0x7e, 0xde, 0x8c,
+                                                    0xec, 0xe1, 0x2e, 0xf9, 0xb4, 0x90, 0x68, 0x59, 0xb4, 0xae };
+static struct { struct process first, later; bool exits; int looks; } steam;
+
+static int list_processes( pid_t *pids, int size )
+{
+    steam.looks = 0;
+    if (!getenv( "STEAM_FIXTURE_RUNNING" )) return 0;
+    pids[0] = 1234;
+    return sizeof(pids[0]);
+}
+static bool read_process( pid_t pid, struct process *process )
+{
+    *process = steam.looks ? steam.later : steam.first;
+    return !steam.looks++ || !steam.exits;
+}
+static void steam_runs( const char *folder )
+{
+    memset( &steam, 0, sizeof(steam) );
+    snprintf( steam.first.path, sizeof(steam.first.path), "%s/steam_osx", folder );
+    steam.first.start_sec = 1000;
+    steam.first.flags = 0x20000000 | CS_VALID;  /* CS_SIGNED */
+    memcpy( steam.first.cdhash, arm64_cdhash, CDHASH_SIZE );
+    steam.later = steam.first;
+}
 static void fresh_tree( const char *tree )
 {
     static const char *const tier0[] = { "@loader_path/crashhandler.dylib", SYSTEM, NULL };
@@ -867,7 +896,7 @@ static void fresh_tree( const char *tree )
     char name[256];
     unsigned int i;
 
-    sh( "rm -rf '%s'; mkdir -p '%s/Applications/Steam.app' '%s/" BREAKPAD_DIR "Headers' '%s/" BREAKPAD_DIR "Resources' '%s/"
+    sh( "rm -rf '%s'; mkdir -p '%s/Applications/Steam.app/Contents/MacOS' '%s/" BREAKPAD_DIR "Headers' '%s/" BREAKPAD_DIR "Resources' '%s/"
         BREAKPAD_DIR "_CodeSignature'; chmod -R go-w '%s'", root, root, dir, dir, dir, root );
     sh( "cp '%s/libfake.so' '%s/steamclient.dylib'; rm -f '%s/asked'; cp '%s/codesign.sh' '%s/codesign'", self_dir, dir, root, self_dir, root );
     for (i = 0; i < OBJECT_COUNT; i++)
@@ -880,6 +909,9 @@ static void fresh_tree( const char *tree )
     put( dir, BREAKPAD_DIR "_CodeSignature/CodeResources", "seal", 4 );
     if (!strcmp( tree, "signed_header" )) put( dir, BREAKPAD_DIR "Headers/Breakpad.h", header, sizeof(header) - 1 );
     else put( dir, BREAKPAD_DIR "Headers/Breakpad.h", header_crlf, sizeof(header_crlf) - 1 );
+    put( dir, "steam_osx", "x", 1 );
+    sh( "cp '%s/steam_osx' '%s/Applications/Steam.app/Contents/MacOS/'", dir, root );
+    steam_runs( dir );
     put( root, "header", header_crlf, sizeof(header_crlf) - 1 );
     put( root, "tree", tree, strlen( tree ) );
     setenv( "STEAM_FIXTURE_RUNNING", "1", 1 );
@@ -964,6 +996,90 @@ static void test_trust_signed( void )
     good_ticket();
     end_session();
     finish();
+}
+
+/* the running Steam: the kernel's flags and hash, codesign's report, and what changes in between */
+static void test_running( void )
+{
+    static const char *const bad_trees[] = { "steam_bad", "steam_swapped", "steam_long" };
+    static const uint32_t bad_flags[] = { 0, CS_ADHOC, CS_VALID | CS_ADHOC, CS_VALID | CS_LINKER_SIGNED,
+                                          CS_VALID | CS_DEBUGGED, 0x20000000 };
+#define HASH "f00441696227f29a118c6678a6a2cae47d69a8b6"
+    static const struct { const char *report; bool good; } reports[] =
+    {
+        { "CDHash=" HASH "\n", true }, { "Page size=16384\nCDHash=" HASH "\nAuthority=x\n", true },
+        { "", false }, { "CDHash=", false }, { "CDHash=\n", false }, { "CDHash=" HASH, false },
+        { "CDHash=f00441696227f29a118c6678a6a2cae47d69a8b\n", false }, { "CDHash=" HASH "00\n", false },
+        { "CDHash=" HASH " \n", false }, { "CDHash= " HASH "\n", false },
+        { "CDHash=F00441696227F29A118C6678A6A2CAE47D69A8B6\n", false },
+        { "CDHash=g00441696227f29a118c6678a6a2cae47d69a8b6\n", false },
+        { "CDHash=f00441696227f29a118c6678a6a2cae47d69a8b7\n", false },
+        { "CandidateCDHash sha256=" HASH "\n", false }, { "xCDHash=" HASH "\n", false },
+        { "CDHash=" HASH "\nCDHash=" HASH "\n", false }, { "CDHash=x\nCDHash=" HASH "\n", false },
+    };
+#undef HASH
+    struct steam_trust trust;
+    char app[600], other[1200];
+    unsigned int i;
+
+    for (i = 0; i < sizeof(reports) / sizeof(reports[0]); i++)
+    {
+        char *copy = strdup( reports[i].report );
+        ok( report_has_cdhash( copy, arm64_cdhash ) == reports[i].good, "report %u", i );
+        free( copy );
+    }
+
+    memset( &trust, 0, sizeof(trust) );
+    ok( set_places( &trust ) );
+    ok( steam_running_check( &trust ) == REASON_ok && steam.looks == 2 );
+    snprintf( app, sizeof(app), "%s/Applications/Steam.app/Contents/MacOS", root );
+    steam_runs( app );
+    ok( steam_running_check( &trust ) == REASON_ok );
+    for (i = 0; i < 2; i++)
+    {
+        fresh_tree( i ? "steam_thin" : "" );
+        memcpy( steam.first.cdhash, x86_64_cdhash, CDHASH_SIZE );
+        steam.later = steam.first;
+        ok( steam_running_check( &trust ) == REASON_ok, "x86_64, %u", i );
+    }
+
+#define UNTRUSTED(...) ok( steam_running_check( &trust ) == REASON_steam_process_untrusted, __VA_ARGS__ )
+    for (i = 0; i < sizeof(bad_trees) / sizeof(bad_trees[0]); i++)
+    {
+        fresh_tree( bad_trees[i] );
+        UNTRUSTED( "%s", bad_trees[i] );
+    }
+    fresh_tree( "" );
+    for (i = 0; i < 2 * sizeof(bad_flags) / sizeof(bad_flags[0]); i++)
+    {
+        steam_runs( dir );
+        *(i & 1 ? &steam.later.flags : &steam.first.flags) = bad_flags[i / 2];
+        UNTRUSTED( "flags %08x, look %u", bad_flags[i / 2], i & 1 );
+    }
+    steam_runs( dir );
+    steam.first.cdhash[CDHASH_SIZE - 1] ^= 1;
+    steam.later = steam.first;
+    UNTRUSTED( "another program's hash" );
+    steam_runs( dir );
+    memcpy( steam.later.cdhash, x86_64_cdhash, CDHASH_SIZE );
+    UNTRUSTED( "a hash that changed" );
+    steam_runs( dir );
+    steam.later.start_sec++;
+    UNTRUSTED( "a pid that went to another process" );
+    steam_runs( dir );
+    snprintf( steam.later.path, sizeof(steam.later.path), "%s/steam_osx", app );
+    UNTRUSTED( "a pid that runs another file" );
+    steam_runs( dir );
+    steam.exits = true;
+    UNTRUSTED( "Steam quit during the check" );
+
+    steam_runs( dir );
+    snprintf( other, sizeof(other), "%s/steam_osx", dir );
+    sh( "mv '%s' '%s/x'; ln -s '%s/x' '%s'", other, root, root, other );
+    UNTRUSTED( "a link" );
+#undef UNTRUSTED
+    steam_runs( root );
+    ok( steam_running_check( &trust ) == REASON_steam_not_running, "a steam_osx from elsewhere" );
 }
 
 /* the library stands in for the overlay's, and its place in the process is a real one */
@@ -1190,6 +1306,7 @@ static const struct { const char *name; void (*run)( void ); bool real; } cases[
     { "process exit without Steam", test_exit_unused },
     { "trust", test_trust },
     { "trust, a header that is signed right", test_trust_signed },
+    { "the running Steam", test_running },
     { "the overlay's library", test_overlay_images },
     { "an overlay from elsewhere", test_overlay_elsewhere },
     { "an unknown library", test_unknown_image },

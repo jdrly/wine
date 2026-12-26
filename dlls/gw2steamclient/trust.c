@@ -37,8 +37,6 @@
 #define _GNU_SOURCE  /* dl_iterate_phdr */
 #endif
 #ifdef __APPLE__
-#include <CoreFoundation/CoreFoundation.h>
-#include <Security/Security.h>
 #include <libproc.h>
 #include <mach-o/dyld.h>
 #include <sys/proc_info.h>
@@ -332,7 +330,7 @@ static bool dependencies_allowed( const char *file, struct buffer image )
  */
 
 /* Runs codesign and returns its exit status, or -1. <out> gets both of its streams. A report that
- * doesn't fit turns a failure into -1, and a success stays one: nobody reads its report. */
+ * doesn't fit turns a failure into -1. A success stays one, with an empty report. */
 static int run_codesign( const char * const *argv, char *out, size_t size )
 {
     static char path[] = "PATH=/usr/bin:/bin", lang[] = "LC_ALL=C";
@@ -393,7 +391,11 @@ static int run_codesign( const char * const *argv, char *out, size_t size )
     if (!eof) kill( pid, SIGKILL );
     while ((ret = waitpid( pid, &status, 0 )) < 0 && errno == EINTR) {}
     if (!eof || ret != pid || !WIFEXITED(status)) return -1;
-    if (WEXITSTATUS(status) && (cut || strlen( out ) != len)) return -1;
+    if (cut || strlen( out ) != len)
+    {
+        if (WEXITSTATUS(status)) return -1;
+        out[0] = 0;
+    }
     return WEXITSTATUS(status);
 }
 
@@ -655,59 +657,149 @@ enum steam_reason steam_trust_check( struct steam_trust *trust, bool overlay )
  * The running Steam. This never starts it.
  */
 
+/* <sys/codesign.h>, which the SDK doesn't have */
+#define CS_VALID          0x00000001
+#define CS_ADHOC          0x00000002
+#define CS_LINKER_SIGNED  0x00020000
+#define CS_DEBUGGED       0x10000000
+#define CS_OPS_STATUS     0
+#define CS_OPS_CDHASH     5
+#define CDHASH_SIZE       20
+
+struct process
+{
+    char     path[4096];
+    uint64_t start_sec, start_usec;
+    uint32_t flags;                 /* the kernel's CS_ flags, 0 when it doesn't tell */
+    uint8_t  cdhash[CDHASH_SIZE];
+};
+
 #ifdef __APPLE__
 
-static bool process_is_valves( pid_t pid )
-{
-    CFNumberRef number = CFNumberCreate( NULL, kCFNumberIntType, &pid );
-    const void *key = kSecGuestAttributePid, *value = number;
-    SecRequirementRef requirement = NULL;
-    CFDictionaryRef attributes;
-    SecCodeRef code = NULL;
-    bool ret = false;
+extern int csops( pid_t pid, unsigned int ops, void *data, size_t size );
 
-    attributes = number ? CFDictionaryCreate( NULL, &key, &value, 1, &kCFTypeDictionaryKeyCallBacks,
-                                              &kCFTypeDictionaryValueCallBacks ) : NULL;
-    if (attributes && !SecCodeCopyGuestWithAttributes( NULL, attributes, kSecCSDefaultFlags, &code ) &&
-        !SecRequirementCreateWithString( CFSTR(VALVE_REQUIREMENT("com.valvesoftware.steam")),
-                                         kSecCSDefaultFlags, &requirement ))
-        ret = !SecCodeCheckValidity( code, kSecCSDefaultFlags, requirement );
-    if (requirement) CFRelease( requirement );
-    if (code) CFRelease( code );
-    if (attributes) CFRelease( attributes );
-    if (number) CFRelease( number );
-    return ret;
+static int list_processes( pid_t *pids, int size )
+{
+    return proc_listpids( PROC_UID_ONLY, getuid(), pids, size );
+}
+
+static bool read_process( pid_t pid, struct process *process )
+{
+    struct proc_bsdinfo info;
+
+    memset( process, 0, sizeof(*process) );
+    if (proc_pidinfo( pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info) ) != sizeof(info)) return false;
+    if (proc_pidpath( pid, process->path, sizeof(process->path) ) <= 0) return false;
+    process->start_sec = info.pbi_start_tvsec;
+    process->start_usec = info.pbi_start_tvusec;
+    if (csops( pid, CS_OPS_CDHASH, process->cdhash, sizeof(process->cdhash) ) ||
+        csops( pid, CS_OPS_STATUS, &process->flags, sizeof(process->flags) )) process->flags = 0;
+    return true;
+}
+
+#elif defined(STEAM_FIXTURE)
+
+static int list_processes( pid_t *pids, int size );  /* the fixture's */
+static bool read_process( pid_t pid, struct process *process );
+
+#else
+
+static int list_processes( pid_t *pids, int size )
+{
+    (void)pids; (void)size;
+    return 0;
+}
+
+static bool read_process( pid_t pid, struct process *process )
+{
+    (void)pid; (void)process;
+    return false;
+}
+
+#endif
+
+static bool code_flags_allowed( uint32_t flags )
+{
+    return (flags & (CS_VALID | CS_ADHOC | CS_LINKER_SIGNED | CS_DEBUGGED)) == CS_VALID;
+}
+
+/* Whether codesign's report has one CDHash line, a well-formed one, and it is <cdhash> */
+static bool report_has_cdhash( const char *report, const uint8_t cdhash[CDHASH_SIZE] )
+{
+    const char *line = report, *value = NULL;
+    char hex[CDHASH_SIZE * 2 + 1];
+    int i;
+
+    for (;;)
+    {
+        if (starts_with( line, "CDHash=" ))
+        {
+            if (value) return false;
+            value = line + strlen( "CDHash=" );
+        }
+        if (!(line = strchr( line, '\n' ))) break;
+        line++;
+    }
+    if (!value || strspn( value, "0123456789abcdef" ) != sizeof(hex) - 1 || value[sizeof(hex) - 1] != '\n')
+        return false;
+    for (i = 0; i < CDHASH_SIZE; i++) snprintf( hex + i * 2, 3, "%02x", cdhash[i] );
+    return !memcmp( value, hex, sizeof(hex) - 1 );
+}
+
+/* Whether the running <pid>, which <process> describes, is Valve's.
+ *
+ * SecCodeCheckValidity would say so in one call, but it fails with -108 in a process that has
+ * Mach9's winerealloc.dylib (jdrly/gw2-on-mac#686). So codesign checks the file, and the kernel
+ * says that this file's code is what runs. The file is checked without --strict: Steam's updater
+ * leaves a com.apple.FinderInfo attribute on its folder, which --strict refuses. */
+static bool process_is_valves( const struct steam_trust *trust, pid_t pid, const struct process *process )
+{
+    static const char * const archs[] = { "arm64", "x86_64" };
+    const char *path = process->path;
+    const char *verify_argv[] = { trust->codesign, "--verify", "--verbose=4", "--ignore-resources",
+                                  "--all-architectures", objects[OBJECT_CLIENT].requirement, path, NULL };
+    struct stat before, after;
+    struct process now;
+    char report[16384];
+    bool found = false;
+    unsigned int i;
+
+    if (!code_flags_allowed( process->flags )) return false;
+    if (!is_canonical( path ) || lstat( path, &before ) || !S_ISREG(before.st_mode)) return false;
+    if (run_codesign( verify_argv, report, sizeof(report) )) return false;
+    for (i = 0; !found && i < sizeof(archs) / sizeof(archs[0]); i++)
+    {
+        const char *display_argv[] = { trust->codesign, "--display", "--verbose=4", "--architecture",
+                                       archs[i], path, NULL };
+
+        found = !run_codesign( display_argv, report, sizeof(report) ) &&
+                report_has_cdhash( report, process->cdhash );
+    }
+    if (!found || lstat( path, &after ) || !same_file( &before, &after )) return false;
+
+    /* still the same process with the same code: the pid may have gone to another one, or run another file */
+    return read_process( pid, &now ) && code_flags_allowed( now.flags ) &&
+           now.start_sec == process->start_sec && now.start_usec == process->start_usec &&
+           !strcmp( now.path, path ) && !memcmp( now.cdhash, process->cdhash, CDHASH_SIZE );
 }
 
 enum steam_reason steam_running_check( const struct steam_trust *trust )
 {
-    char path[PROC_PIDPATHINFO_MAXSIZE], app[1100], library[1100];
     enum steam_reason reason = REASON_steam_not_running;
+    char app[1100], library[1100];
+    struct process process;
     pid_t pids[8192];
     int i, size;
 
     if (!format( app, sizeof(app), "%s/Contents/MacOS/steam_osx", trust->app )) return reason;
     if (!format( library, sizeof(library), "%s/steam_osx", trust->dir )) return reason;
-    size = proc_listpids( PROC_UID_ONLY, getuid(), pids, sizeof(pids) );
+    size = list_processes( pids, sizeof(pids) );
     for (i = 0; i < size / (int)sizeof(pids[0]); i++)
     {
-        if (pids[i] <= 0 || proc_pidpath( pids[i], path, sizeof(path) ) <= 0) continue;
-        if (strcmp( path, app ) && strcmp( path, library )) continue;
-        if (process_is_valves( pids[i] )) return REASON_ok;
+        if (pids[i] <= 0 || !read_process( pids[i], &process )) continue;
+        if (strcmp( process.path, app ) && strcmp( process.path, library )) continue;
+        if (process_is_valves( trust, pids[i], &process )) return REASON_ok;
         reason = REASON_steam_process_untrusted;
     }
     return reason;
 }
-
-#else  /* __APPLE__ */
-
-enum steam_reason steam_running_check( const struct steam_trust *trust )
-{
-#ifdef STEAM_FIXTURE
-    if (getenv( "STEAM_FIXTURE_RUNNING" )) return REASON_ok;
-#endif
-    (void)trust;
-    return REASON_steam_not_running;
-}
-
-#endif  /* __APPLE__ */

@@ -5,6 +5,9 @@ Decided 2026-12-25. Status: accepted.
 Changed on 2026-12-25 by ADR 0038: the Mac driver can load Steam's overlay, with the checks of this
 module's `trust.c`, and `gw2steamclient` accepts that library after a check of its own.
 
+Changed on 2026-12-26 for jdrly/gw2-on-mac#686: `codesign` and the kernel check the running Steam, in
+place of `SecCodeCheckValidity`.
+
 GW2's own Steam library loads the DLL that `SteamClientDll64` under
 `HKCU\Software\Valve\Steam\ActiveProcess` names. With a Windows Steam in the prefix that is Valve's.
 I want a player who has Steam on the Mac to log in with that one, without a second Steam under Wine
@@ -46,6 +49,13 @@ the few declarations it needs.
   too. There is one exception: Valve ships the header `Breakpad.h` with Windows line endings but
   signed it with Unix ones. I accept that one file when its content with Unix line endings has the
   signed hash, and nothing else.
+- **The running Steam is checked from outside.** `SecCodeCheckValidity` fails with -108 in a process
+  that has Mach9's `winerealloc.dylib`, as all of Mach9's do. So `codesign`, in a process of its
+  own, checks the file that Steam runs for Valve's team. The kernel (`csops`) has to say
+  that the process's signature is valid, not ad hoc, not the linker's and not debugged, and that its
+  code hash is one `codesign` reads from that file. Then I look again: the file, the process's start,
+  path, flags and hash have to be what they were. This check goes without `--strict`, which refuses
+  the Finder attribute that Steam's updater leaves on its folder.
 - **No secrets in the log.** A failure is one of a fixed set of words. No ticket, Steam ID, handle,
   order or path is ever logged.
 

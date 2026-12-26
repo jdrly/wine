@@ -41,6 +41,7 @@
 
 #include <dlfcn.h>
 #ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
 #include <mach-o/getsect.h>
 #endif
 
