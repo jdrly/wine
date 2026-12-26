@@ -92,12 +92,7 @@
         exit( 1 ); \
     } while (0)
 
-static BOOL env_is( const char *name, const char *value )
-{
-    char buf[256];
-    DWORD n = GetEnvironmentVariableA( name, buf, sizeof(buf) );
-    return n && n < sizeof(buf) && !_stricmp( buf, value );
-}
+#include "heatlog.h"
 
 static HANDLE thread( LPTHREAD_START_ROUTINE func, void *arg, DWORD *tid )
 {
@@ -677,13 +672,6 @@ static BOOL find_log( const char *pattern, const char *skip, char *path, size_t 
     return found;
 }
 
-static DWORD log_size( const char *path )
-{
-    WIN32_FILE_ATTRIBUTE_DATA data;
-    if (!GetFileAttributesExA( path, GetFileExInfoStandard, &data )) FAIL( "can't read %s: error %lu", path, GetLastError() );
-    return data.nFileSizeLow;
-}
-
 /* With two blocks I know the second dump began after the cases ended. */
 static void await_dumps( const char *path, int count )
 {
@@ -963,8 +951,6 @@ static void check_lock_365(void)
     }
 }
 
-static long long field( const char *line, const char *name );
-
 /* the request log's workers rows: all of locker(), and together what the case's rows have
  * (jdrly/gw2-on-mac#365) */
 static void check_workers( const char *path )
@@ -986,8 +972,8 @@ static void check_workers( const char *path )
         if (start != (ULONG_PTR)locker)
             FAIL( "a workers row starts at %#llx, not at locker() %p: %s", (unsigned long long)start, locker, line );
         rows++;
-        threads = field( line, "threads" );
-        for (k = 0; k < ARRAYSIZE(names); k++) got[k] += field( line, names[k] );
+        threads = log_number( line, "threads", 0 );
+        for (k = 0; k < ARRAYSIZE(names); k++) got[k] += log_number( line, names[k], 0 );
         if ((p = strstr( line, " cpu_sys_ms " ))) sys += atof( p + 12 );
     }
     fclose( f );
@@ -1071,15 +1057,6 @@ static void check_heat(void)
         FAIL( "%lld yields more than the calls: the sleeps of 1 ms yielded", n - (YIELD_CALLS + ZERO_SLEEPS) );
 }
 
-/* the number after " <name> " in a counters line, or 0 */
-static long long field( const char *line, const char *name )
-{
-    char key[64];
-    const char *p;
-    snprintf( key, sizeof(key), " %s ", name );
-    return (p = strstr( line, key )) ? _atoi64( p + strlen( key ) ) : 0;
-}
-
 static void check_requests( const char *path )
 {
     static char line[16384];
@@ -1104,13 +1081,13 @@ static void check_requests( const char *path )
             continue;
         }
         if (!strncmp( line, "producer workers ", 17 ))
-            worker_alerts += field( line, "alert_woke" ) + field( line, "alert_empty" ) + field( line, "alert_error" );
+            worker_alerts += log_number( line, "alert_woke", 0 ) + log_number( line, "alert_empty", 0 ) + log_number( line, "alert_error", 0 );
         if (who < 0) continue;
         if (!strncmp( line, "req get_thread_info ", 20 )) asked[who] += _atoi64( line + 20 );
         else if (!strncmp( line, "counters", 8 ))
         {
-            if (who == 0) released += field( line, "release" );
-            if (who == 1) server_a += field( line, "server" );
+            if (who == 0) released += log_number( line, "release", 0 );
+            if (who == 1) server_a += log_number( line, "server", 0 );
         }
     }
     fclose( f );

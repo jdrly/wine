@@ -99,17 +99,11 @@
         return native_fullscreen && (nfsInSpace || nfsTransition);
     }
 
-    /* A transition the driver started or took over: tell the game nothing on the way. */
-    - (BOOL) nfsQuiet
-    {
-        return native_fullscreen && nfsTransition;
-    }
-
     /* No query to the game's window thread: in a quiet transition, or with the window settled in
        the driver's Space (AppKit owns its frame there, and asks again after a transition). */
     - (BOOL) nfsNoQueries
     {
-        return [self nfsQuiet] || (native_fullscreen && nfsInSpace);
+        return [self nfsOwnsFrame];
     }
 
     - (NSRect) nfsRequest

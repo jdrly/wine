@@ -1,7 +1,8 @@
-/* GW2 on Mac (jdrly/gw2-on-mac#519, #527, #532, #550): native tests for heatsem.h's wait-free
- * direct handoff: a parked sleeper gets no wake call, overflow and prev_count, the cancel's race
- * with a handoff, the warm test and the rest after a miss, a spin that ends when sem->count rises,
- * no credit lost or doubled under concurrent releases of one and more, and the ISB spin's time. */
+/* GW2 on Mac (jdrly/gw2-on-mac#519, #527, #532, #550, #695): native tests for heatsem.h's wait-free
+ * direct handoff: a parked sleeper gets no wake call, overflow and prev_count, the cancel's race with
+ * a handoff, a handoff that a second watch overtakes, the warm test and the rest after a miss, a spin
+ * that ends when sem->count rises, no credit lost or doubled under concurrent releases of one and
+ * more, and the ISB spin's time. */
 #include <assert.h>
 #include <pthread.h>
 #include <sched.h>
@@ -69,8 +70,11 @@ static void heat_add_ns( int id, int timer, unsigned long long ns )
 static struct semaphore { int count, max, refcount, multiple_waiters; } sem = { 0, 100, 2, 0 };
 
 static void test_pause( BOOL isb );
+static void before_cas(void);
 #define heat_pause test_pause
+#define __atomic_compare_exchange_n(...) (before_cas(), __atomic_compare_exchange_n( __VA_ARGS__ ))
 #include "../../../dlls/ntdll/unix/heatsem.h"
+#undef __atomic_compare_exchange_n
 #undef heat_pause
 
 /* what a spin's pause does in this thread, self.stop */
@@ -82,10 +86,30 @@ enum
                    * a credit after that turn's look at the state, so only the cancel's CAS sees it */
     PAUSE_TICK,   /* the clock moves on by 1 ns */
     PAUSE_POST,   /* at turn <inject_turn> a release of <inject_count> raises sem.count */
+    PAUSE_REWATCH,  /* the watch says it is on, and goes on once the producer lets it */
 };
 
 #define SLOT 7
 static int race_inject, inject_turn, inject_count, pauses;
+
+/* run_rewatch_test()'s steps: the first watch is on, the producer has read the count and is about to
+ * hand over, the second watch is on */
+enum { REWATCH_FIRST = 1, REWATCH_DRAIN, REWATCH_SECOND };
+static int rewatch_step;
+static __thread BOOL rewatch_producer;
+
+static void rewatch_await( int step )
+{
+    while (__atomic_load_n( &rewatch_step, __ATOMIC_ACQUIRE ) < step) sched_yield();
+}
+
+static void before_cas(void)
+{
+    if (!rewatch_producer) return;
+    rewatch_producer = FALSE;
+    __atomic_store_n( &rewatch_step, REWATCH_DRAIN, __ATOMIC_RELEASE );
+    rewatch_await( REWATCH_SECOND );
+}
 
 static void test_pause( BOOL isb )
 {
@@ -114,6 +138,16 @@ static void test_pause( BOOL isb )
     case PAUSE_POST:
         now += 125;
         if (++pauses == inject_turn) __atomic_fetch_add( &sem.count, inject_count, __ATOMIC_SEQ_CST );
+        break;
+    case PAUSE_REWATCH:
+        if (__atomic_load_n( &rewatch_step, __ATOMIC_ACQUIRE ) >= REWATCH_DRAIN)
+            __atomic_store_n( &rewatch_step, REWATCH_SECOND, __ATOMIC_RELEASE );
+        else
+        {
+            __atomic_store_n( &rewatch_step, REWATCH_FIRST, __ATOMIC_RELEASE );
+            rewatch_await( REWATCH_DRAIN );
+        }
+        sched_yield();
         break;
     default:
         now += 125;
@@ -504,6 +538,37 @@ static void run_posted_test(void)
     self.stop = PAUSE_STEP;
 }
 
+static void *rewatch_waiter( void *arg )
+{
+    (void)arg;
+    warm( SLOT );
+    self.stop = PAUSE_REWATCH;
+    assert( heat_sem_watch( SLOT, &sem ) == HEAT_SEM_POSTED );
+    assert( take( &sem, SLOT ) && take( &sem, SLOT ) && !take( &sem, SLOT ) );
+    assert( heat_sem_watch( SLOT, &sem ) == HEAT_SEM_TAKEN );
+    return NULL;
+}
+
+/* jdrly/gw2-on-mac#695: a producer reads a count of 2 and stops before its CAS. The watch ends, the
+ * waiter takes both credits, finds the count at 0 and watches the same slot again. A handoff to that
+ * second watch would report the 2, which the count hasn't been since before it began. */
+static void run_rewatch_test(void)
+{
+    pthread_t waiter;
+    unsigned int prior = 99;
+
+    memset( heat_sem_bucket( SLOT ), 0, sizeof(struct heat_sem_bucket) );
+    sem = (struct semaphore){ 0, 3, 2, 0 };
+    assert( !pthread_create( &waiter, NULL, rewatch_waiter, NULL ) );
+    rewatch_await( REWATCH_FIRST );
+    __atomic_store_n( &sem.count, 2, __ATOMIC_SEQ_CST );
+    rewatch_producer = TRUE;
+    assert( !heat_sem_try_handoff( SLOT, &sem, &prior ) && prior == 99 );
+    assert( heat_sem_try_handoff( SLOT, &sem, &prior ) && prior == 0 );
+    assert( !pthread_join( waiter, NULL ) && !sem.count );
+    check_free( SLOT );
+}
+
 #ifdef __aarch64__
 static unsigned long long wall_ns(void)
 {
@@ -632,6 +697,7 @@ int main(void)
 
     run_warm_test();
     run_posted_test();
+    run_rewatch_test();
 
     /* Parked-sleeper 0-wake-call check and multi-threaded stress test. */
     run_parked_test();
@@ -648,6 +714,6 @@ int main(void)
     alarm( 0 );
 #endif
     assert( counters[HC_SEM1_CLAIM] == counters[HC_SEM1_HIT] + counters[HC_SEM1_MISS] + counters[HC_SEM1_POSTED] + 1 );
-    puts( "I checked exclusion, abort, handoff, the cancel's race, overflow, the warm test, the rest, the count and a parked sleeper." );
+    puts( "I checked exclusion, abort, handoff, the cancel's race, a second watch, overflow, the warm test, the rest, the count and a parked sleeper." );
     return 0;
 }

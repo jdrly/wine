@@ -46,38 +46,11 @@
 #define PAIRS 5000
 #define COLD 200
 
-static const char *current = "startup";
+#define TEST_NAME "wakes"
+#include "cases.h"
+#include "heatlog.h"
+
 static BOOL sem_one;
-
-#define FAIL(...) do { \
-        printf( "gw2 test wakes: %s failed, line %d: ", current, __LINE__ ); \
-        printf( __VA_ARGS__ ); \
-        printf( "\n" ); \
-        fflush( stdout ); \
-        exit( 1 ); \
-    } while (0)
-
-static void start( const char *name )
-{
-    current = name;
-    printf( "gw2 test wakes: %s\n", name );
-    fflush( stdout );
-}
-
-static HANDLE thread( LPTHREAD_START_ROUTINE func, void *arg )
-{
-    HANDLE h = CreateThread( NULL, 0, func, arg, 0, NULL );
-    if (!h) FAIL( "CreateThread: error %lu", GetLastError() );
-    return h;
-}
-
-static void join( HANDLE h, DWORD ms )
-{
-    DWORD code;
-    if (WaitForSingleObject( h, ms ) != WAIT_OBJECT_0) FAIL( "a thread didn't end within %lu ms", ms );
-    if (!GetExitCodeThread( h, &code ) || code) FAIL( "a thread ended with %lu", code );
-    CloseHandle( h );
-}
 
 static HANDLE private_semaphore( LONG max )
 {
@@ -460,23 +433,6 @@ static void test_short_timeouts(void)
 
 /* 16: releases with no waiter, and what the counters say about them */
 
-static BOOL env_is( const char *name, const char *value )
-{
-    char buf[256];
-    DWORD n = GetEnvironmentVariableA( name, buf, sizeof(buf) );
-    return n && n < sizeof(buf) && !_stricmp( buf, value );
-}
-
-/* until the dumper has written once more: its period (WINE_HEAT_DUMP_MS, 5 s unless set) and a
- * second */
-static DWORD dump_wait(void)
-{
-    char buf[16];
-    DWORD n = GetEnvironmentVariableA( "WINE_HEAT_DUMP_MS", buf, sizeof(buf) );
-
-    return (n && n < sizeof(buf) && atoi( buf ) >= 100 ? atoi( buf ) : 5000) + 1000;
-}
-
 static BOOL env_has( const char *name, const char *word )
 {
     char buf[256], *p;
@@ -484,15 +440,6 @@ static BOOL env_has( const char *name, const char *word )
     if (!n || n >= sizeof(buf)) return FALSE;
     for (p = strtok( buf, "," ); p; p = strtok( NULL, "," )) if (!strcmp( p, word )) return TRUE;
     return FALSE;
-}
-
-/* this thread's counter <name> in heat.c's log, -1 if it isn't there */
-static long long counter( const char *line, const char *name )
-{
-    char key[64];
-    const char *p;
-    snprintf( key, sizeof(key), " %s ", name );
-    return (p = strstr( line, key )) ? _atoi64( p + strlen( key ) ) : -1;
 }
 
 struct row { long long release, skipped, none, one, shared; };
@@ -518,11 +465,11 @@ static void read_row( const char *dir, DWORD tid, struct row *row )
         {
             if (strncmp( line, want, strlen( want ) )) continue;
             found = TRUE;
-            row->release = counter( line, "release" );
-            row->skipped = counter( line, "wake_skipped" );
-            row->none = counter( line, "wake_none" );
-            row->one = counter( line, "wake_one" );
-            row->shared = counter( line, "wake_shared" );
+            row->release = log_number( line, "release", -1 );
+            row->skipped = log_number( line, "wake_skipped", -1 );
+            row->none = log_number( line, "wake_none", -1 );
+            row->one = log_number( line, "wake_one", -1 );
+            row->shared = log_number( line, "wake_shared", -1 );
         }
         fclose( f );
     } while (!found && FindNextFileA( find, &fd ));

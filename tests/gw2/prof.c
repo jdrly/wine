@@ -84,6 +84,8 @@ struct rec
         exit( 1 ); \
     } while (0)
 
+#include "heatlog.h"
+
 static volatile unsigned int sink, calls;
 static volatile LONG stop;
 static HANDLE never;
@@ -157,13 +159,6 @@ static int which( unsigned long long addr )
     int i;
     for (i = 0; i < R_NB; i++) if (addr >= ranges[i].lo && addr < ranges[i].hi) return i;
     return -1;
-}
-
-static BOOL env_is( const char *name, const char *value )
-{
-    char buf[256];
-    DWORD n = GetEnvironmentVariableA( name, buf, sizeof(buf) );
-    return n && n < sizeof(buf) && !_stricmp( buf, value );
 }
 
 /* the one file matching <pattern> in WINE_HEAT_LOG, opened, or NULL if there is none. The requests

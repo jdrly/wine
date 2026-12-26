@@ -357,7 +357,6 @@ static void heat_game_prio_restore_locked(void)
 #endif
 }
 
-#ifdef __APPLE__
 static void heat_game_prio_clear_target_locked( mach_port_t *out_port )
 {
     *out_port = heat_game_port;
@@ -369,18 +368,6 @@ static void heat_game_prio_clear_target_locked( mach_port_t *out_port )
     heat_game_saved_imp = 0;
     if (heat_game_prio_boost) heat_game_prio_publish( 0, 0, 0 );
 }
-#else
-static void heat_game_prio_clear_target_locked( unsigned int *out_port )
-{
-    *out_port = 0;
-    if ((heat_mode & HEAT_COUNT) && !heat_game_name[0]) __atomic_store_n( &heat_selection, 0, __ATOMIC_RELEASE );
-    __atomic_store_n( &heat_game_tid, 0, __ATOMIC_RELEASE );
-    heat_game_entry = -1;
-    heat_game_boosted = FALSE;
-    heat_game_saved_imp = 0;
-    if (heat_game_prio_boost) heat_game_prio_publish( 0, 0, 0 );
-}
-#endif
 
 void heat_game_prio_thread_lock(void)
 {
@@ -895,7 +882,6 @@ static void heat_cpu_read( struct heat_row *row )
 #define HEAT_SITES      (1u << HEAT_SITE_BITS)
 #define HEAT_SITE_TOP   16    /* the log's lines of a kind */
 #define HEAT_SITE_WORDS 512   /* the most words of stack a scan reads */
-#define HEAT_SYSCALL_SP 31    /* struct syscall_frame's sp, by 64-bit word, as heatprof.c reads it */
 
 struct heat_code_sec
 {

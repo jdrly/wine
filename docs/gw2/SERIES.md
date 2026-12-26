@@ -96,7 +96,8 @@
   completely with zero spinner-caused spurious wakes; `count > 1` takes the normal
   release path while the watcher never steals from `sem->count`. Timeout cancellation
   uses a single `CAS(WATCHING -> IDLE)` and consumes `HANDED` if a producer won the
-  race. I drop the 3x hit-rest and per-thread 250/100 us gates in favor of 0 rest on
+  race. Each watch has a number in the state's upper half, so a producer can't hand over to a
+  later watch than the one it read the count under (#695). I drop the 3x hit-rest and per-thread 250/100 us gates in favor of 0 rest on
   hits and a 150 us per-bucket cooldown after 4 consecutive misses, checked with
   relaxed loads before claiming. I precompute tick budgets in `heat_init()` so
   `HEAT_SPIN_ISB` reads `cntvct_el0` once on spin entry with zero 64-bit divisions and

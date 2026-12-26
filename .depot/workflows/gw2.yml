@@ -35,88 +35,6 @@
 # What a new test needs is in tests/gw2, not here: winemac.zsh, ntdll.zsh, mmdevapi.zsh, d3dx9.zsh and
 # steamclient.zsh hold each file's tests, and .github/gw2/scope.py's table says which of them a path
 # belongs to (jdrly/gw2-on-mac#569, docs/gw2/adr/0032).
-#
-# changes: what the run owes (.github/gw2/scope.py). Its outputs:
-#   scope: the input, or what auto found, which can be docs too (only *.md and docs/: no build). libs:
-#   the files the build makes in place of the engine's. steamclient: whether it makes gw2steamclient.
-#   lanes: the lanes the build job runs. engine_bugs: whether mutexall's and putback's runs under the
-#   engine's ntdll.so are owed, which have to lose a race to pass (jdrly/gw2-on-mac#324,
-#   docs/gw2/adr/0009). selftest: whether the two broken builds are. kinds: the archives Publish
-#   makes. publish: 1 when the run may publish. The reasons are in the run's summary.
-# build: one Wine tree configured as Mach9 configures its own (.github/gw2/wine.zsh), in the
-#   engine's paths, with Xcode $XCODE_VERSION, macOS $MACOSX_DEPLOYMENT_TARGET, llvm-mingw
-#   $LLVM_MINGW_VERSION and Homebrew's FreeType headers, compiled through ccache (#501). It makes
-#   dlls/ntdll/ntdll.so, dlls/winemac.drv/winemac.so with the dlls/win32u/win32u.so it links against,
-#   which nothing compares or ships since jdrly/gw2-on-mac#374, and the ARM64X
-#   dlls/mmdevapi/aarch64-windows/mmdevapi.dll (jdrly/gw2-on-mac#387) and
-#   dlls/d3dx9_43/aarch64-windows/d3dx9_43.dll, for SWTOR on Mac (docs/gw2/adr/0036), or with a
-#   narrower scope only that one. compare.py reads Mach-O only, so .github/gw2/pe.zsh checks
-#   my two PE files: stripped as Mach9 strips the engine's, my build of the engine's commit has the
-#   engine file's machine, sections, exports and imports, with its bytes a report (the link stamps
-#   each build), and this commit's has the same shape, with no PE object differing from the base
-#   build's but those whose source it changes, under dlls/mmdevapi or, for d3dx9_43.dll,
-#   dlls/d3dx9_36. In the tree, one after the other:
-#   - $BASE_COMMIT, the commit the engine was built from, each file compared with the engine's by
-#     .github/gw2/compare.py baseline with the gate above. The strict one wants the same exports
-#     and imports, and the header, every section, the load commands and the link edit data byte
-#     for byte. A run that doesn't publish takes this build from the cache a full publishing run left when
-#     it has one of the same toolchain, scripts and commit, and holds it to the engine's file again.
-#   - the same with one line of NtYieldExecution changed, and then with one line of an
-#     Objective-C method of the Mac driver changed: the strict gate has to fail on the file and name
-#     the function. It holds the broken file to the engine's with the strict gate, and to my base
-#     build of the engine's commit with the structural one, so it runs whatever the toolchain. auto
-#     asks for the two only when the branch changes compare.py, wine.zsh or this file, which has the
-#     engine's pins (jdrly/gw2-on-mac#323, #569), and full always does.
-#   - this commit, compared by compare.py patched: each object none of whose inputs (makedep's rule
-#     for it: its .c or .m and every header it includes) the commit changes is the base build's, by its
-#     compile command, code, data, relocations and symbols, and the summary lists the other objects'
-#     changed functions and the changed inputs that touched them
-#   A publishing run compiles every object itself: it starts from an empty ccache and builds with
-#   CCACHE_RECACHE=1. It doesn't use WINE_NO_CCACHE=1, since without ccache the source
-#   paths in the files aren't the engine's (wine.zsh) and the strict gate fails. Only a full
-#   publishing run fills the caches of compiled objects and of the base build, once its compares are green.
-#   The per-function listing with masked addresses that follows a failed byte gate only names
-#   what differs; it is not the gate and never passes or fails a build.
-#   Artifacts ntdll-arm64-<commit>, macdrv-arm64-<commit>, mmdevapi-arm64-<commit> and
-#   d3dx9-arm64-<commit>, for the files the run built: ntdll.so, winemac.so, mmdevapi.dll or
-#   d3dx9_43.dll, VERSION, COPYING.LIB, LICENSE, kept 7 days.
-#   VERSION's line "baseline: <file> <gate>" says which gate held, and its toolchain line names the
-#   runner. Its line "switches: …" names every WINE_HEAT_* (ntdll.so) or WINE_MACDRV_* and WINE_MAC_*
-#   (winemac.so) variable the file reads, from the sources, and the step fails unless those are exactly
-#   that kind of string in each file (.github/gw2/switches.zsh).
-#   gw2steamclient.dll and .so (docs/gw2/adr/0037) replace nothing of the engine's, so no compare
-#   holds them. "Stage gw2steamclient" checks their shape, and they are the artifact
-#   gw2steamclient-arm64-<commit>.
-#   The job then runs the tests itself, on the same runner, so a run waits for one $RUNNER and not
-#   for four (docs/gw2/adr/0039). With the scope winemac, mmdevapi, d3dx9, steamclient or
-#   winemac+steamclient it tests its files with tests/gw2/winemac.zsh, mmdevapi.zsh, d3dx9.zsh or
-#   steamclient.zsh. Otherwise it runs the
-#   lanes the changes job names, one step each, one after the other, under the engine from the release
-#   tarball with my files in it. .github/gw2/trees.zsh makes the trees and boots one prefix for each.
-#   - ntdll-core and ntdll-heat, with the scope ntdll: tests/gw2/ntdll.zsh with matrix.zsh's short
-#     runs. auto leaves heat out when only core's tests changed.
-#   - full-window, winemac.zsh, mmdevapi.zsh, d3dx9.zsh and steamclient.zsh, and full-core and
-#     full-heat, ntdll.zsh at full length, on every full run whose tree tested didn't find green.
-#     The job's output full says that all three passed.
-#   No lane starts unless everything before it passed. A red lane doesn't stop the next one, and the
-#   job is red after it. Each lane has a folder of its own with its trees, prefixes and programs, and
-#   the lane before leaves none. A run that has to fail prints "expected", not "FAIL", so a green
-#   run's log has no line that starts with FAIL.
-# tested: whether a full run passed on the tree I publish (.github/gw2/tested.py, jdrly/gw2-on-mac#531,
-#   docs/gw2/adr/0028 and 0041). Then the build skips the three lanes. I look for every-case's check run
-#   on the commit, and on the head of the merged pull request that has its tree. A missing answer costs
-#   another test run.
-# lint: .github/gw2/lint.sh, every check that needs no Mac. .github/workflows/lint.yml runs the same.
-# every-case: green only after a full run whose build, three lanes and Lint were all green. Its check run
-#   on the commit is the proof tested looks for.
-# publish: only a run with publish=true on gw2-on-mac. I need a green build, Lint and tested, and for the
-#   scope full also all three full lanes green in the build or the skip that tested approved. I pack an
-#   archive <kind>-arm64-<commit>.tar.xz for each kind the scope built, of ntdll, macdrv, mmdevapi, d3dx9
-#   and gw2steamclient, print their sha256 and add them to the pre-release arm64-builds, the one release
-#   this workflow makes, never marked latest. Of each kind I uploaded, the 30 newest stay and every one of
-#   a commit in .github/gw2/protected-pins.txt (.github/gw2/prune.py). The pre-release this workflow
-#   filled before jdrly/gw2-on-mac#121 keeps the archives of earlier commits under the names they had,
-#   and gets nothing more.
 name: GW2
 
 on:
@@ -1102,11 +1020,13 @@ jobs:
               --notes "CI output for GW2 on Mac's arm64 line, not a release of Wine: my ntdll.so, winemac.so, mmdevapi.dll, d3dx9_43.dll and gw2steamclient for Mach9 $MACH9_VERSION's engine, built and checked by .depot/workflows/gw2.yml when I start it to publish. One asset of each kind it built per commit, ntdll-arm64-<full sha>.tar.xz, macdrv-arm64-<full sha>.tar.xz, mmdevapi-arm64-<full sha>.tar.xz, d3dx9-arm64-<full sha>.tar.xz and gw2steamclient-arm64-<full sha>.tar.xz; the 30 newest of each kind stay, and those of the commits in .github/gw2/protected-pins.txt."
           fi
           id=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE" -q .id)
+          # assets <jq filter>: every page, since the release itself lists no more than 100
+          assets() { gh api --paginate "repos/$GH_REPO/releases/$id/assets?per_page=100" -q "$1"; }
           for kind in $KINDS; do
             name="$kind-arm64-$COMMIT.tar.xz"
             uploaded=0
             # grep without -q, which would end the pipe early and fail it under pipefail
-            if gh release view "$RELEASE" --json assets -q '.assets[].name' | grep -xF "$name" >/dev/null; then
+            if assets '.[].name' | grep -xF "$name" >/dev/null; then
               echo "$name is there already, and a published file is never replaced"
             else
               gh release upload "$RELEASE" "$name"
@@ -1114,13 +1034,13 @@ jobs:
             fi
             # the 30 newest assets of this kind stay, and every pinned one. The list first and whole:
             # when prune.py fails, nothing is deleted
-            gh api --paginate "repos/$GH_REPO/releases/$id/assets?per_page=100" -q '.[] | [.created_at, .id, .name] | @tsv' |
+            assets '.[] | [.created_at, .id, .name] | @tsv' |
               python3 -I .github/gw2/prune.py "$kind" >"$RUNNER_TEMP/doomed"
             while IFS=$'\t' read -r asset old; do
               echo "deleting $old"
               gh api -X DELETE "repos/$GH_REPO/releases/assets/$asset"
             done <"$RUNNER_TEMP/doomed"
-            digest=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE" -q ".assets[] | select(.name == \"$name\") | .digest")
+            digest=$(assets ".[] | select(.name == \"$name\") | .digest")
             echo "$RELEASE has $name, $digest" | tee -a "$GITHUB_STEP_SUMMARY"
             [[ $digest == sha256:* ]]
             (( !uploaded )) || [[ $digest == "sha256:$(sha256sum "$name" | cut -d' ' -f1)" ]]

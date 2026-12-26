@@ -34,6 +34,8 @@ static const char *phase = "startup";
         exit( 1 ); \
     } while (0)
 
+#include "heatlog.h"
+
 #define WORKER_FAIL(who, ...) do { \
         printf( "gw2 test gameprio: %s failed, line %d: ", (who), __LINE__ ); \
         printf( __VA_ARGS__ ); \
@@ -44,45 +46,7 @@ static const char *phase = "startup";
 
 static LONG (WINAPI *pNtSetInformationThread)( HANDLE, ULONG, const void *, ULONG );
 
-static BOOL env_is( const char *name, const char *want )
-{
-    char buf[64];
-    DWORD n = GetEnvironmentVariableA( name, buf, sizeof(buf) );
-    return n > 0 && n < sizeof(buf) && !_stricmp( buf, want );
-}
-
 static char log_text[1 << 18];
-
-/* Exactly one heat-<pid>.log in dir (excluding heat-requests-*.log). Returns header seconds, or -1 if none yet. */
-static double load_log( const char *dir )
-{
-    char path[MAX_PATH * 2], found_path[MAX_PATH * 2] = "";
-    const char *p;
-    WIN32_FIND_DATAA fd;
-    HANDLE find;
-    int matches = 0;
-    size_t len = 0;
-    FILE *f;
-
-    snprintf( path, sizeof(path), "Z:%s/heat-*.log", dir );
-    if ((find = FindFirstFileA( path, &fd )) == INVALID_HANDLE_VALUE) return -1;
-    do
-    {
-        if (!strncmp( fd.cFileName, "heat-requests-", 14 )) continue;
-        matches++;
-        if (matches == 1) snprintf( found_path, sizeof(found_path), "Z:%s/%s", dir, fd.cFileName );
-    } while (FindNextFileA( find, &fd ));
-    FindClose( find );
-
-    if (!matches) return -1;
-    if (matches > 1) FAIL( "expected 1 heat-*.log in %s, found %d", dir, matches );
-    if (!(f = fopen( found_path, "r" ))) return -1;
-    len = fread( log_text, 1, sizeof(log_text) - 1, f );
-    fclose( f );
-    log_text[len] = 0;
-    if (!len || log_text[len - 1] != '\n') return -1;
-    return (p = strstr( log_text, " seconds " )) && strstr( log_text, "\ntotal " ) ? atof( p + 9 ) : -1;
-}
 
 /* Wait for two new dumps after an action so the last one is guaranteed to have started its
  * thread_policy_get() reads strictly after the action finished. */
@@ -91,17 +55,17 @@ static void wait_fresh_dump( const char *dir )
     double t1, t2, t3;
     DWORD start = GetTickCount();
 
-    while ((t1 = load_log( dir )) < 0)
+    while ((t1 = load_log( dir, log_text, sizeof(log_text) )) < 0)
     {
         if (GetTickCount() - start > 15000) FAIL( "no counters in %s after 15 s", dir );
         Sleep( 50 );
     }
-    while ((t2 = load_log( dir )) <= t1)
+    while ((t2 = load_log( dir, log_text, sizeof(log_text) )) <= t1)
     {
         if (GetTickCount() - start > 25000) FAIL( "no second dump in %s (stuck at %.1f)", dir, t1 );
         Sleep( 50 );
     }
-    while ((t3 = load_log( dir )) <= t2)
+    while ((t3 = load_log( dir, log_text, sizeof(log_text) )) <= t2)
     {
         if (GetTickCount() - start > 35000) FAIL( "no third dump in %s (stuck at %.1f)", dir, t2 );
         Sleep( 50 );
