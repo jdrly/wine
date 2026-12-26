@@ -52,6 +52,8 @@ static const char *phase = "startup";
         exit( 1 ); \
     } while (0)
 
+#include "../heatlog.h"
+
 static LONG (WINAPI *pNtGetContextThread)( HANDLE, CONTEXT * );
 static LONG (WINAPI *pNtSetContextThread)( HANDLE, const CONTEXT * );
 static void *pNtSignalAndWaitForSingleObject;
@@ -77,13 +79,6 @@ static void check_pstate_helpers( BOOL enabled )
                       enabled, host, user, got, want );
         }
     printf( "gw2 test apflg: %s: enabled=%d, 16 host/user pairs passed\n", phase, enabled );
-}
-
-static BOOL env_is( const char *name, const char *want )
-{
-    char buf[64];
-    DWORD n = GetEnvironmentVariableA( name, buf, sizeof(buf) );
-    return n > 0 && n < sizeof(buf) && !_stricmp( buf, want );
 }
 
 static long long call_compat_trap( long long trap, unsigned int enable )

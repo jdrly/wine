@@ -235,8 +235,7 @@ overlay() {
   local log=$work/overlay.log name line_want hit_want pixel_want top_want line seen clicks clicks_want
   integer bad=0 clicked=0 colored=0
   clang -O2 -Wall -Werror -Wno-error=deprecated-declarations -o "$work/app_overlay" "$native/app_overlay.m" -framework AppKit
-  clang -O2 -Wall -Werror -Wno-error=deprecated-declarations -o "$work/activate" "$native/activate.m" \
-    -framework AppKit -framework CoreServices
+  build_activate
   GW2_TEST_OVERLAY=$work/app_overlay GW2_TEST_ACTIVATE=$work/activate GW2_TEST_WINEDEBUG=-all,trace+macdrv \
     "$run" "$wine" "$work/overlay" "$exes/layered.exe" || bad=1
   tr -d '\r' <"$work/overlay/layered.log" | grep -E 'gw2 test layered:|gw2 test fullscreen: activate:|overlay (win 0x|front )' >"$log" || true

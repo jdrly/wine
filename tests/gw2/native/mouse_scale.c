@@ -12,8 +12,6 @@
 
 #include "../../../dlls/winemac.drv/swtor_mouse.h"
 
-double gcmouse_scale = 1;
-
 static int failed;
 
 static void fail( const char *what )

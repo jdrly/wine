@@ -41,37 +41,9 @@
 #define MORE_THAN_A_POOL 1100
 #define HITS 1000
 
-static const char *current = "startup";
-
-#define FAIL(...) do { \
-        printf( "gw2 test evpool: %s failed, line %d: ", current, __LINE__ ); \
-        printf( __VA_ARGS__ ); \
-        printf( "\n" ); \
-        fflush( stdout ); \
-        exit( 1 ); \
-    } while (0)
-
-static void start( const char *name )
-{
-    current = name;
-    printf( "gw2 test evpool: %s\n", name );
-    fflush( stdout );
-}
-
-static HANDLE thread( LPTHREAD_START_ROUTINE func, void *arg )
-{
-    HANDLE h = CreateThread( NULL, 0, func, arg, 0, NULL );
-    if (!h) FAIL( "CreateThread: error %lu", GetLastError() );
-    return h;
-}
-
-static void join( HANDLE h, DWORD ms )
-{
-    DWORD code;
-    if (WaitForSingleObject( h, ms ) != WAIT_OBJECT_0) FAIL( "a thread didn't end within %lu ms", ms );
-    if (!GetExitCodeThread( h, &code ) || code) FAIL( "a thread ended with %lu", code );
-    CloseHandle( h );
-}
+#define TEST_NAME "evpool"
+#include "cases.h"
+#include "heatlog.h"
 
 static HANDLE event( BOOL manual, BOOL state )
 {
@@ -324,23 +296,6 @@ static void test_twice(void)
         FAIL( "a duplicate of the closed handle: %lu", GetLastError() );
 }
 
-static BOOL env_is( const char *name, const char *value )
-{
-    char buf[256];
-    DWORD n = GetEnvironmentVariableA( name, buf, sizeof(buf) );
-    return n && n < sizeof(buf) && !_stricmp( buf, value );
-}
-
-/* until the dumper has written once more: its period (WINE_HEAT_DUMP_MS, 5 s unless set) and a
- * second */
-static DWORD dump_wait(void)
-{
-    char buf[16];
-    DWORD n = GetEnvironmentVariableA( "WINE_HEAT_DUMP_MS", buf, sizeof(buf) );
-
-    return (n && n < sizeof(buf) && atoi( buf ) >= 100 ? atoi( buf ) : 5000) + 1000;
-}
-
 /* eligible */
 
 static BOOL pool_on(void)
@@ -443,15 +398,6 @@ static void test_waiter(void)
 
 /* counters */
 
-/* counter <name> on a line of heat.c's log, -1 if it isn't there */
-static long long counter( const char *line, const char *name )
-{
-    char key[64];
-    const char *p;
-    snprintf( key, sizeof(key), " %s ", name );
-    return (p = strstr( line, key )) ? _atoi64( p + strlen( key ) ) : -1;
-}
-
 static DWORD hits_tid;
 
 static DWORD WINAPI hits( void *arg )
@@ -512,15 +458,15 @@ static void test_counters(void)
             if (!strncmp( line, "heat pid ", 9 )) snprintf( head, sizeof(head), "%s", line );
             else if (!strncmp( line, "total ", 6 ))
             {
-                twice = counter( line, "evpool_double_close" );
-                busy = counter( line, "evpool_busy" );
+                twice = log_number( line, "evpool_double_close", -1 );
+                busy = log_number( line, "evpool_busy", -1 );
             }
             else if (!strncmp( line, want, strlen( want ) ))
             {
                 mine = TRUE;
-                hit = counter( line, "evpool_hit" );
-                put = counter( line, "evpool_put" );
-                server = counter( line, "server" );
+                hit = log_number( line, "evpool_hit", -1 );
+                put = log_number( line, "evpool_put", -1 );
+                server = log_number( line, "server", -1 );
             }
         }
         fclose( f );

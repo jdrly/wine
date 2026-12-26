@@ -53,12 +53,12 @@ TABLE = [(pattern, kind) for kind, patterns in (
     (D3DX9, ("dlls/d3dx9_36/*", "dlls/d3dx9_43/*", "tests/gw2/d3dx9*")),
     (STEAMCLIENT, ("dlls/gw2steamclient/*", "tests/gw2/steamclient*", "tests/gw2/gw2steam.c")),
     (NTDLL, ("dlls/ntdll/*", "tests/gw2/ntdll*", "tests/gw2/matrix.zsh", "tests/gw2/addon/*",
-             "tests/gw2/arm64/*") +
+             "tests/gw2/arm64/*", "tests/gw2/cases.h", "tests/gw2/heatlog.h") +
      tuple(f"tests/gw2/{name}.c" for name in (
          "avx", "dlsuspend", "evpool", "gameprio", "mutexall", "prof", "putback", "requests",
          "rundll", "spin", "startup", "timeout", "timers", "unreg", "wakes")) +
      tuple(f"tests/gw2/native/{name}.c" for name in (
-         "alert", "compat_trap", "fexstats", "sem_one", "spin_clock", "x18"))),
+         "alert", "compat_trap", "fexstats", "sem_one", "spin_clock"))),
 ) for pattern in patterns]
 
 # The tests of ntdll.zsh's core lane that its heat lane doesn't run. Any other ntdll file owes both.
@@ -172,10 +172,9 @@ def changed_files(reply):
         raise ValueError(f"GitHub's compare lists {len(files)} files")
     names, new_engine = [], False
     for file in files:
-        names.append(file["filename"])
-        if file.get("previous_filename"):
-            names.append(file["previous_filename"])
-        if WORKFLOW in names[-2:]:
+        paths = [file["filename"]] + ([file["previous_filename"]] if file.get("previous_filename") else [])
+        names += paths
+        if WORKFLOW in paths:
             # GitHub leaves the patch out when it is too long
             patch = file.get("patch")
             new_engine = new_engine or patch is None or bool(re.search(r"^[+-] *MACH9_VERSION:", patch, re.M))
@@ -239,7 +238,8 @@ def self_test():
     core = ["tests/gw2/mutexall.c", "tests/gw2/rundll.c", "tests/gw2/addon/d3d11.c", "tests/gw2/avx.c"]
     heat = ["dlls/ntdll/unix/heat.c", "dlls/ntdll/unix/msync.c", "dlls/ntdll/loader.c", "tests/gw2/ntdll.zsh",
             "tests/gw2/matrix.zsh", "tests/gw2/wakes.c", "tests/gw2/spin.c", "tests/gw2/evpool.c",
-            "tests/gw2/arm64/apflg.c", "tests/gw2/native/sem_one.c", "tests/gw2/native/fexstats.c"]
+            "tests/gw2/cases.h", "tests/gw2/heatlog.h", "tests/gw2/arm64/apflg.c",
+            "tests/gw2/native/sem_one.c", "tests/gw2/native/fexstats.c"]
     docs = ["AGENTS.md", ".github/gw2/SWITCHES.md", "docs/gw2/adr/README.md", "docs/notes", "tests/gw2/NOTES.md"]
     shared = [WORKFLOW, ".depot/workflows/new.yml", ".github/workflows/gw2.yml", ".github/actionlint.yaml", "tests/gw2/run.zsh", "tests/gw2/lib.zsh"] + [
         f".github/gw2/{f}" for f in ("wine.zsh", "compare.py", "tested.py", "scope.py", "trees.zsh", "programs.zsh",
@@ -333,6 +333,11 @@ def self_test():
     check((FULL, 0), lookup([{"filename": WORKFLOW, "patch": "+  # MACH9_VERSION: text\n-  RUNNER: x"}]), "gw2.yml")
     check((FULL, 1), lookup([{"filename": WORKFLOW, "patch": "-  MACH9_VERSION: v1\n+  MACH9_VERSION: v2"}]), "a new engine")
     check((FULL, 1), lookup([{"filename": WORKFLOW}]), "gw2.yml without its patch")
+    runner = {"filename": WORKFLOW, "patch": "-  RUNNER: x\n+  RUNNER: y"}
+    check((FULL, 0), lookup([runner, driver]), "gw2.yml's runner, then a file without a patch")
+    check((FULL, 0), lookup([runner, {"filename": ".github/workflows/gw2.yml", "patch": "+  MACH9_VERSION: v2"}]),
+          "gw2.yml's runner, then another file's MACH9_VERSION")
+    check((FULL, 1), lookup([driver, {"filename": "old.yml", "previous_filename": WORKFLOW}]), "gw2.yml renamed")
     check((WINEMAC, 0), lookup([dict(driver, filename=f"dlls/winemac.drv/{i}.c") for i in range(299)]), "299 files")
     check((FULL, 1), lookup([dict(driver, filename=f"dlls/winemac.drv/{i}.c") for i in range(300)]), "300 files")
     for files in ([], None, [{}], [{"filename": ""}]):

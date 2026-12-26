@@ -113,7 +113,7 @@ A fix to athei's or Wine's code without a switch goes into `UPSTREAM.md`'s secon
 
 ## Read on
 
-- the header of `.depot/workflows/gw2.yml`: its inputs, what each job does and what the two gates mean
+- the header of `.depot/workflows/gw2.yml`: its inputs and what the two gates mean
 - the header of `tests/gw2/matrix.zsh`: the test matrix, and `tests/gw2/ntdll.zsh`'s: its two lanes
 - `.github/gw2/MOVING.md`: moving to another Mach9 release
 - the GW2 on Mac workspace's `AGENTS.md` and `docs/research/`: the project's rules and measurements

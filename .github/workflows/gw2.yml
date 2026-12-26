@@ -4,8 +4,8 @@
 #   gh workflow run gw2.yml --repo jdrly/wine --ref <branch> [-f scope=<scope>] [-f publish=true]
 #
 # A run from here has the engine's own runner, and so the strict gate. The header of
-# .depot/workflows/gw2.yml says what the inputs and each job do. From name: on the two files are the
-# same but for the runners' names, and Lint fails when they aren't, so I edit both.
+# .depot/workflows/gw2.yml says what the inputs do and what the two gates are. From name: on the two
+# files are the same but for the runners' names, and Lint fails when they aren't, so I edit both.
 name: GW2
 
 on:
@@ -991,11 +991,13 @@ jobs:
               --notes "CI output for GW2 on Mac's arm64 line, not a release of Wine: my ntdll.so, winemac.so, mmdevapi.dll, d3dx9_43.dll and gw2steamclient for Mach9 $MACH9_VERSION's engine, built and checked by .depot/workflows/gw2.yml when I start it to publish. One asset of each kind it built per commit, ntdll-arm64-<full sha>.tar.xz, macdrv-arm64-<full sha>.tar.xz, mmdevapi-arm64-<full sha>.tar.xz, d3dx9-arm64-<full sha>.tar.xz and gw2steamclient-arm64-<full sha>.tar.xz; the 30 newest of each kind stay, and those of the commits in .github/gw2/protected-pins.txt."
           fi
           id=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE" -q .id)
+          # assets <jq filter>: every page, since the release itself lists no more than 100
+          assets() { gh api --paginate "repos/$GH_REPO/releases/$id/assets?per_page=100" -q "$1"; }
           for kind in $KINDS; do
             name="$kind-arm64-$COMMIT.tar.xz"
             uploaded=0
             # grep without -q, which would end the pipe early and fail it under pipefail
-            if gh release view "$RELEASE" --json assets -q '.assets[].name' | grep -xF "$name" >/dev/null; then
+            if assets '.[].name' | grep -xF "$name" >/dev/null; then
               echo "$name is there already, and a published file is never replaced"
             else
               gh release upload "$RELEASE" "$name"
@@ -1003,13 +1005,13 @@ jobs:
             fi
             # the 30 newest assets of this kind stay, and every pinned one. The list first and whole:
             # when prune.py fails, nothing is deleted
-            gh api --paginate "repos/$GH_REPO/releases/$id/assets?per_page=100" -q '.[] | [.created_at, .id, .name] | @tsv' |
+            assets '.[] | [.created_at, .id, .name] | @tsv' |
               python3 -I .github/gw2/prune.py "$kind" >"$RUNNER_TEMP/doomed"
             while IFS=$'\t' read -r asset old; do
               echo "deleting $old"
               gh api -X DELETE "repos/$GH_REPO/releases/assets/$asset"
             done <"$RUNNER_TEMP/doomed"
-            digest=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE" -q ".assets[] | select(.name == \"$name\") | .digest")
+            digest=$(assets ".[] | select(.name == \"$name\") | .digest")
             echo "$RELEASE has $name, $digest" | tee -a "$GITHUB_STEP_SUMMARY"
             [[ $digest == sha256:* ]]
             (( !uploaded )) || [[ $digest == "sha256:$(sha256sum "$name" | cut -d' ' -f1)" ]]

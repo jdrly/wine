@@ -134,7 +134,6 @@ static void *client, *user, *utils;
 static int pipe_handle, user_handle_;
 static __thread bool on_guest;
 static bool registered_163;
-static int registered_calls;
 
 #define ok(cond,...) do { if (!(cond)) { failures++; \
     fprintf( stderr, "%s:%d: %s:", current, __LINE__, #cond ); fprintf( stderr, " " __VA_ARGS__ ); fputc( '\n', stderr ); } } while (0)
@@ -142,7 +141,6 @@ static int registered_calls;
 static WINAPI unsigned int registered( int id )
 {
     ok( on_guest, "the guest's function ran on a native thread" );
-    __atomic_add_fetch( &registered_calls, 1, __ATOMIC_RELAXED );
     return id != 163 || __atomic_load_n( &registered_163, __ATOMIC_ACQUIRE );
 }
 static void set_163( bool on ) { __atomic_store_n( &registered_163, on, __ATOMIC_RELEASE ); }
@@ -821,13 +819,12 @@ static size_t put32( unsigned char *p, uint32_t v, bool big )
 /* an arm64 library that loads <deps>, alone or as the second half of a universal file */
 static size_t macho( unsigned char *out, const char *const *deps, bool universal )
 {
-    unsigned char *p = out, *start;
+    unsigned char *p = out;
     uint32_t count = 0;
     size_t pos = 32;
 
     memset( out, 0, 4096 );
     if (universal) p += 48;
-    start = p;
     for (; *deps; deps++, count++)
     {
         uint32_t size = (24 + strlen( *deps ) + 8) & ~7;
@@ -848,7 +845,6 @@ static size_t macho( unsigned char *out, const char *const *deps, bool universal
     p += put32( p, 0x01000007, true ); p += put32( p, 3, true ); p += put32( p, 0, true ); p += put32( p, 8, true ); p += put32( p, 0, true );
     p += put32( p, CPU_ARM64, true ); p += put32( p, 0, true ); p += put32( p, 48, true ); p += put32( p, pos, true ); p += put32( p, 0, true );
     /* the two entries are 40 bytes after the first 8 */
-    (void)start;
     return 48 + pos;
 }
 
@@ -1278,9 +1274,8 @@ static void test_parsers( void )
     size = macho( image, client_deps, true );
     for (i = 0; i <= size + 20000; i++)
     {
-        struct buffer copy = { malloc( size + 1 ), i <= size ? i : size };
+        struct buffer copy = { NULL, i <= size ? i : size };
 
-        free( copy.data );
         copy.data = malloc( copy.size ? copy.size : 1 );
         memcpy( copy.data, image, copy.size );
         if (i > size) for (k = 0; k < 4; k++) copy.data[rand() % size] = rand();

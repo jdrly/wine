@@ -1,4 +1,4 @@
-/* GW2 on Mac (jdrly/gw2-on-mac#519, #532, #550): wait-free direct atomic handoff for one spinning
+/* GW2 on Mac (jdrly/gw2-on-mac#519, #532, #550, #695): wait-free direct atomic handoff for one spinning
  * waiter per local semaphore bucket.
  *
  * Who spins. A thread spins on a slot only while the slot is warm for it: it took the slot's last
@@ -10,12 +10,20 @@
  * one credit gives it to the spinner. Whatever ends the spin, the spinner leaves WATCHING with one
  * CAS, and where that fails a producer handed it a credit first, which it takes. It never takes from
  * sem->count here: when the count rises, from a release of more than one or one that came before
- * WATCHING, it stops and goes back to the wait's own CAS, as a thread that had just arrived would. */
+ * WATCHING, it stops and goes back to the wait's own CAS, as a thread that had just arrived would.
+ *
+ * When a handoff happens. No CAS covers both the state and sem->count, so the state's upper half
+ * numbers the bucket's watches. A producer reads the state, then sem->count, then hands over with a
+ * CAS from the state it read. When that succeeds, the same watch was on all along, also when the
+ * count was read. The release and the wait it ends both count from that read: the credit comes and
+ * goes at once, on top of a count below the maximum, which is the previous count the release reports.
+ * What other threads do to sem->count after the read comes after both. */
 #include "heatspin.h"
 
 #define HEAT_SEM_STATE_IDLE       0ull
 #define HEAT_SEM_STATE_WATCHING   1ull
 #define HEAT_SEM_STATE_HANDED     2ull
+/* the lower half of the state */
 #define HEAT_SEM_WATCHING(slot)   ((((unsigned long long)(slot) + 1) << 2) | HEAT_SEM_STATE_WATCHING)
 #define HEAT_SEM_HANDED(slot)     ((((unsigned long long)(slot) + 1) << 2) | HEAT_SEM_STATE_HANDED)
 
@@ -31,6 +39,7 @@ struct heat_sem_bucket
     unsigned long long  state;
     struct thread_data *owner;
     unsigned long long  rest_until;  /* in the spin clock's unit */
+    unsigned int        watches;     /* the state's upper half; only the owner changes it */
 } __attribute__((aligned(128)));
 
 static struct heat_sem_bucket heat_sem_buckets[1024];
@@ -70,7 +79,7 @@ static inline BOOL heat_sem_local( const struct semaphore *sem )
 
 static inline BOOL heat_sem_watching( unsigned int slot )
 {
-    return __atomic_load_n( &heat_sem_bucket( slot )->state, __ATOMIC_ACQUIRE ) == HEAT_SEM_WATCHING( slot );
+    return (unsigned int)__atomic_load_n( &heat_sem_bucket( slot )->state, __ATOMIC_ACQUIRE ) == HEAT_SEM_WATCHING( slot );
 }
 
 /* Producer side (count == 1): wait-free direct handoff to a watching waiter on <slot>.
@@ -79,12 +88,12 @@ static inline BOOL heat_sem_watching( unsigned int slot )
 static BOOL heat_sem_try_handoff( unsigned int slot, const struct semaphore *sem, unsigned int *out_current )
 {
     struct heat_sem_bucket *bucket = heat_sem_bucket( slot );
-    unsigned long long watching = HEAT_SEM_WATCHING( slot );
-    unsigned long long handed = HEAT_SEM_HANDED( slot );
-    unsigned long long expected = watching;
+    /* acquire: sem->count is read after the state, or the read could be from before the watch */
+    unsigned long long watching = __atomic_load_n( &bucket->state, __ATOMIC_ACQUIRE );
+    unsigned long long handed = watching - HEAT_SEM_WATCHING( slot ) + HEAT_SEM_HANDED( slot );
     unsigned int current;
 
-    if (__atomic_load_n( &bucket->state, __ATOMIC_RELAXED ) != watching)
+    if ((unsigned int)watching != HEAT_SEM_WATCHING( slot ))
         return FALSE;
     if (!heat_sem_local( sem ))
         return FALSE;
@@ -92,7 +101,7 @@ static BOOL heat_sem_try_handoff( unsigned int slot, const struct semaphore *sem
     current = (unsigned int)__atomic_load_n( &sem->count, __ATOMIC_SEQ_CST );
     if (sem->max <= 0 || current >= (unsigned int)sem->max)
         return FALSE;
-    if (!__atomic_compare_exchange_n( &bucket->state, &expected, handed, FALSE,
+    if (!__atomic_compare_exchange_n( &bucket->state, &watching, handed, FALSE,
                                       __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
         return FALSE;
 
@@ -117,7 +126,7 @@ static enum heat_sem_result heat_sem_watch( unsigned int slot, const struct sema
 {
     struct heat_sem_bucket *bucket = heat_sem_bucket( slot );
     struct thread_data *empty = NULL;
-    unsigned long long watching = HEAT_SEM_WATCHING( slot ), expected = watching;
+    unsigned long long watching, expected;
     enum heat_sem_result ret = HEAT_SEM_SLEEP;
     struct heat_spin_clock clock;
     unsigned int turn;
@@ -139,6 +148,7 @@ static enum heat_sem_result heat_sem_watch( unsigned int slot, const struct sema
         return HEAT_SEM_SLEEP;
     }
 
+    expected = watching = (unsigned long long)++bucket->watches << 32 | HEAT_SEM_WATCHING( slot );
     __atomic_store_n( &bucket->state, watching, __ATOMIC_SEQ_CST );
     heat_count( HC_SEM1_CLAIM );
 

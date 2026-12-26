@@ -83,33 +83,20 @@ LIBRARIES = {
     # macdrv_functions is DXMT's private contract, without a version field (Mach9's docs/maintenance.md)
     "winemac.so": dict(target="dlls/winemac.drv/winemac.so", objects="dlls/winemac.drv", more_exports=False,
                        dependents=[], contract=None, per_commit=None),
-    # Up to jdrly/gw2-on-mac#374 win32u.so was here too, with its objects in dlls/win32u and
-    # dlls/win32u/dibdrv: a library's "subdirs" names such subdirectories of its objects
 }
 
 
-def object_key(path, objects, subdirs=()):
-    """what a library's unix object goes by: its path below the library's objects directory
-    <objects> (sync.o, dibdrv/bitblt.o), or None for any other file, a PE object in
-    aarch64-windows/ for instance"""
+def object_key(path, objects):
+    """what a library's unix object goes by: its name in the library's objects directory <objects>
+    (sync.o), or None for any other file, a PE object in aarch64-windows/ for instance"""
     d, name = os.path.split(os.path.normpath(path))
-    if not name.endswith(".o"):
-        return None
-    if d == objects:
-        return name
-    sub = d[len(objects) + 1:] if d.startswith(objects + "/") else None
-    return f"{sub}/{name}" if sub in subdirs else None
+    return name if d == objects and name.endswith(".o") else None
 
 
-def object_files(directory, subdirs=()):
-    """object key -> path, for the .o files in <directory> and its <subdirs>"""
-    out = {}
-    for sub in ("", *subdirs):
-        d = os.path.join(directory, sub)
-        for f in sorted(os.listdir(d)) if os.path.isdir(d) else ():
-            if f.endswith(".o"):
-                out[os.path.join(sub, f)] = os.path.join(d, f)
-    return out
+def object_files(directory):
+    """object key -> path, for the .o files in <directory>"""
+    names = sorted(os.listdir(directory)) if os.path.isdir(directory) else ()
+    return {f: os.path.join(directory, f) for f in names if f.endswith(".o")}
 
 LC_REQ_DYLD = 0x80000000
 LC_SEGMENT_64, LC_SYMTAB, LC_DYSYMTAB = 0x19, 0x2, 0xb
@@ -294,45 +281,9 @@ class MachO:
         return funcs
 
     @functools.cached_property
-    def const_bounds(self):
-        """where __TEXT,__const's pieces start: its symbols, and every address the code computes
-        into it (a straight pass over each function, ADRP and the ADD or load after it)"""
-        s = self.section("__TEXT,__const")
-        if not s:
-            return []
-        lo, hi = s["addr"], s["addr"] + s["size"]
-        bounds = {hi} | {v for n, t, _, _, v in self.syms
-                         if not t & N_STAB and t & N_TYPE == N_SECT and lo <= v < hi}
-        for addr, size in self.functions().values():
-            code, page = self.bytes_of(addr, size), {}
-            for i in range(0, size - size % 4, 4):
-                w = struct.unpack_from("<I", code, i)[0]
-                rd, rn, t = w & 31, (w >> 5) & 31, None
-                if w & 0x9f000000 == 0x90000000:
-                    page[rd] = ((addr + i) & ~0xfff) + (sext(((w >> 5) & 0x7ffff) << 2 | (w >> 29) & 3, 21) << 12)
-                    continue
-                if w & 0xffc00000 == 0x91000000 and rn in page:
-                    t = page[rn] + ((w >> 10) & 0xfff)
-                elif w & 0x3b000000 == 0x39000000 and rn in page:
-                    t = page[rn] + (((w >> 10) & 0xfff) << (4 if w & 0x04800000 == 0x04800000 else w >> 30))
-                if t is not None and lo <= t < hi:
-                    bounds.add(t)
-                page.pop(rd, None)
-        return sorted(bounds)
-
-    def const_end(self, addr):
-        """where the piece of __TEXT,__const that starts at addr ends, by what the code computes"""
-        bounds = self.const_bounds
-        return bounds[bisect.bisect_right(bounds, addr)]
-
-    @functools.cached_property
     def const_symbols(self):
         s = self.section("__TEXT,__const")
-        if not s:
-            return []
-        lo, hi = s["addr"], s["addr"] + s["size"]
-        return sorted({hi} | {v for n, t, _, _, v in self.syms
-                              if not t & N_STAB and t & N_TYPE == N_SECT and lo <= v < hi})
+        return self.const_symbols_in(s) if s else []
 
     def const_symbols_in(self, s):
         """where the pieces of section s start, by its symbols, and its end"""
@@ -1009,7 +960,7 @@ def build_commands(log, lib):
     for line in lines:
         words = line.split()
         if "-c" in words and "-o" in words:
-            key = object_key(words[words.index("-o") + 1], spec["objects"], spec.get("subdirs", ()))
+            key = object_key(words[words.index("-o") + 1], spec["objects"])
             if key:
                 compiles[key] = " ".join(words)
         elif "-o" in words and words[words.index("-o") + 1] == LIBRARIES[lib]["target"]:
@@ -1060,9 +1011,8 @@ def compare_objects(r, lib, src_dir, build_dir, base_file, base_dir, head_file, 
     the ones it linked from the library's objects directory in <build_dir>; this build's are there
     still. An object's inputs are what makedep's rule for it names, in either build's Makefile."""
     spec = LIBRARIES[lib]
-    subdirs = spec.get("subdirs", ())
     unix = os.path.join(build_dir, spec["objects"])
-    base_objs, head_objs = object_files(base_dir, subdirs), object_files(unix, subdirs)
+    base_objs, head_objs = object_files(base_dir), object_files(unix)
     base_cc, base_link = build_commands(base_log, lib)
     head_cc, head_link = build_commands(head_log, lib)
     for label, objs, file, link, cc in (("my base build", base_objs, base_file, base_link, base_cc),
@@ -1084,8 +1034,8 @@ def compare_objects(r, lib, src_dir, build_dir, base_file, base_dir, head_file, 
     r.check(not old, "this build compiled every object after the checkout",
             f"objects older than the checkout, so not rebuilt: {listing(old)}")
 
-    inputs = makefile_inputs(base_makefile, src_dir, spec["objects"], subdirs)
-    for obj, deps in makefile_inputs(head_makefile, src_dir, spec["objects"], subdirs).items():
+    inputs = makefile_inputs(base_makefile, src_dir, spec["objects"])
+    for obj, deps in makefile_inputs(head_makefile, src_dir, spec["objects"]).items():
         inputs.setdefault(obj, set()).update(deps)
     bad, changed, new, removed, through = sort_objects(base_objs, head_objs, inputs, set(touched), base_cc, head_cc,
                                                        spec["per_commit"])
@@ -1101,11 +1051,10 @@ def compare_objects(r, lib, src_dir, build_dir, base_file, base_dir, head_file, 
 GENERATED_INPUTS_HELD = ("build:include/",)  # the workflow holds config.h and the generated headers equal
 
 
-def makefile_inputs(makefile, src_dir, objects, subdirs=()):
+def makefile_inputs(makefile, src_dir, objects):
     """object key (object_key) -> its inputs, from the rules makedep wrote into the generated
-    Makefile for the objects in the directory <objects> and its <subdirs>
-    (dlls/ntdll/unix/<file>.o: <every file it includes>): a file of the source tree as git names it,
-    anything else as "build:<path in the build tree>" """
+    Makefile for the objects in the directory <objects> (dlls/ntdll/unix/<file>.o: <every file it
+    includes>): a file of the source tree as git names it, anything else as "build:<path in the build tree>" """
     text = open(makefile, errors="replace").read().replace("\\\n", " ")
     src = os.path.normpath(src_dir) + "/"
     out = {}
@@ -1113,7 +1062,7 @@ def makefile_inputs(makefile, src_dir, objects, subdirs=()):
         if ":" not in line or "=" in line.split(":", 1)[0]:
             continue
         targets, deps = line.split(":", 1)
-        keys = [k for k in (object_key(t, objects, subdirs) for t in targets.split()) if k]
+        keys = [k for k in (object_key(t, objects) for t in targets.split()) if k]
         for k in keys:
             for d in deps.split():
                 d = os.path.normpath(d)
@@ -1286,7 +1235,6 @@ def fixtures():
     const.data = bytes([1, 2, 3, 4] + [0x11] * 28 + [1, 2, 3, 4] + [0x22] * 28)
     const.sections = [dict(name="__TEXT,__const", addr=0x4000, size=64, offset=0, type=0, reserved1=0, reserved2=0)]
     const.syms, const.indirect = [], []
-    const.__dict__["const_bounds"] = [0x4000, 0x4004, 0x4020, 0x4024, 0x4040]
     name = const.resolver()
     if name(0x4000) == name(0x4020):
         failed.append("arrays that start alike, cut by uses inside them")
@@ -1822,9 +1770,8 @@ def fork(lib, fork_dir, build_dir, commit):
     """the fork mode's report: never a gate, naming why each listed function changed is the pull
     request's job"""
     spec = LIBRARIES[lib]
-    subdirs = spec.get("subdirs", ())
-    same, moved, changed, new, gone = fork_changes(object_files(fork_dir, subdirs),
-                                                   object_files(os.path.join(build_dir, spec["objects"]), subdirs))
+    same, moved, changed, new, gone = fork_changes(object_files(fork_dir),
+                                                   object_files(os.path.join(build_dir, spec["objects"])))
     print(f"### {lib} against my build of {commit}\n")
     print(f"The commit this branch forked from and this one, built in one tree, every function of {lib}'s "
           "objects compared by name through its bytes and relocations, wherever it is:\n")

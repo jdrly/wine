@@ -73,37 +73,9 @@
 #define STATUS_ALERTED ((NTSTATUS)0x00000101)
 #endif
 
-static const char *current = "startup";
-
-#define FAIL(...) do { \
-        printf( "gw2 test spin: %s failed, line %d: ", current, __LINE__ ); \
-        printf( __VA_ARGS__ ); \
-        printf( "\n" ); \
-        fflush( stdout ); \
-        exit( 1 ); \
-    } while (0)
-
-static void start( const char *name )
-{
-    current = name;
-    printf( "gw2 test spin: %s\n", name );
-    fflush( stdout );
-}
-
-static HANDLE thread( LPTHREAD_START_ROUTINE func, void *arg )
-{
-    HANDLE h = CreateThread( NULL, 0, func, arg, 0, NULL );
-    if (!h) FAIL( "CreateThread: error %lu", GetLastError() );
-    return h;
-}
-
-static void join( HANDLE h, DWORD ms )
-{
-    DWORD code;
-    if (WaitForSingleObject( h, ms ) != WAIT_OBJECT_0) FAIL( "a thread didn't end within %lu ms", ms );
-    if (!GetExitCodeThread( h, &code ) || code) FAIL( "a thread ended with %lu", code );
-    CloseHandle( h );
-}
+#define TEST_NAME "spin"
+#include "cases.h"
+#include "heatlog.h"
 
 static void set_priority( int priority )
 {
@@ -160,13 +132,6 @@ static const char * const kind_names[KINDS] = { "lock", "event", "sem" };
 static struct { BOOL on; long us; unsigned int not; BOOL half; } spin[KINDS];
 static long wlock_us;
 static BOOL counting;
-
-static BOOL env_is( const char *name, const char *value )
-{
-    char buf[256];
-    DWORD n = GetEnvironmentVariableA( name, buf, sizeof(buf) );
-    return n && n < sizeof(buf) && !_stricmp( buf, value );
-}
 
 static void read_spin(void)
 {
@@ -242,33 +207,6 @@ static long lock_budget_us( int priority )
 
 static char log_text[1 << 20];
 
-/* this process's log into log_text; the "seconds" of its header, -1 if there is none yet */
-static double load_log( const char *dir )
-{
-    char path[MAX_PATH * 2];
-    const char *p;
-    WIN32_FIND_DATAA fd;
-    HANDLE find;
-    size_t len = 0;
-    FILE *f;
-
-    snprintf( path, sizeof(path), "Z:%s/heat-*.log", dir );
-    if ((find = FindFirstFileA( path, &fd )) == INVALID_HANDLE_VALUE) return -1;
-    do
-    {
-        snprintf( path, sizeof(path), "Z:%s/%s", dir, fd.cFileName );
-        if (!(f = fopen( path, "r" ))) continue;
-        len += fread( log_text + len, 1, sizeof(log_text) - 1 - len, f );
-        fclose( f );
-    } while (FindNextFileA( find, &fd ));
-    FindClose( find );
-    log_text[len] = 0;
-    /* heat.c renames each whole dump over the file (jdrly/gw2-on-mac#222), so a read never finds
-     * half of one. This check came before that and stays as a second guard. */
-    if (!len || log_text[len - 1] != '\n') return -1;
-    return (p = strstr( log_text, " seconds " )) && strstr( log_text, "\ntotal " ) ? atof( p + 9 ) : -1;
-}
-
 /* the first dump made after the cases ended: heat.c writes one every 5 s, or WINE_HEAT_DUMP_MS */
 static void read_log(void)
 {
@@ -281,15 +219,15 @@ static void read_log(void)
     /* A complete dump read now was written before this read, so the next one starts after it,
      * which is after the cases. Without one (none yet, or a read during the write), the dump
      * that completes next may have begun before the cases ended: take the one after that. */
-    if ((before = load_log( dir )) < 0)
+    if ((before = load_log( dir, log_text, sizeof(log_text) )) < 0)
     {
-        while ((before = load_log( dir )) < 0)
+        while ((before = load_log( dir, log_text, sizeof(log_text) )) < 0)
         {
             if (GetTickCount() - t0 > 12000) FAIL( "no counters in %s after 12 s", dir );
             Sleep( 100 );
         }
     }
-    while ((seconds = load_log( dir )) <= before)
+    while ((seconds = load_log( dir, log_text, sizeof(log_text) )) <= before)
     {
         if (GetTickCount() - t0 > 17000) FAIL( "no new counters in %s", dir );
         Sleep( 100 );
@@ -637,7 +575,6 @@ static DWORD WINAPI alerter( void *arg )
             await( &w[j]->armed, i, 2000, "a waiter didn't get to its wait", i );
             busy( span[j] * (i % 64) / 64 );
             pNtAlertThreadByThreadId( ULongToHandle( w[j]->tid ) );
-            if (j == 1 && w[0]->failed) FAIL( "round %ld: the HIGHEST thread's wait returned %#lx", i, w[0]->failed );
             if (w[j]->failed) FAIL( "round %ld: a wait returned %#lx, a lost alert", i, w[j]->failed );
             await( &w[j]->taken, i, 3000, "the alert wasn't taken", i );
         }

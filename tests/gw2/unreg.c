@@ -31,6 +31,8 @@ static volatile DWORD failed_result;
         exit( 1 ); \
     } while (0)
 
+#include "heatlog.h"
+
 static DWORD WINAPI waiter( void *arg )
 {
     DWORD r;
@@ -61,23 +63,6 @@ static void spin_until( volatile LONG *value, LONG want, DWORD ms, const char *w
         if (GetTickCount() - t0 > ms) FAIL( "round %ld: %s", round, what );
         YieldProcessor();
     }
-}
-
-static BOOL env_is( const char *name, const char *value )
-{
-    char buf[256];
-    DWORD n = GetEnvironmentVariableA( name, buf, sizeof(buf) );
-    return n && n < sizeof(buf) && !_stricmp( buf, value );
-}
-
-/* until the dumper has written once more: its period (WINE_HEAT_DUMP_MS, 5 s unless set) and a
- * second */
-static DWORD dump_wait(void)
-{
-    char buf[16];
-    DWORD n = GetEnvironmentVariableA( "WINE_HEAT_DUMP_MS", buf, sizeof(buf) );
-
-    return (n && n < sizeof(buf) && atoi( buf ) >= 100 ? atoi( buf ) : 5000) + 1000;
 }
 
 /* the counter unreg in W's row of this process's heat log, -1 if there is none */

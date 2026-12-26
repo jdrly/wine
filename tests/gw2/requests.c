@@ -46,12 +46,7 @@
         exit( 1 ); \
     } while (0)
 
-static BOOL env_is( const char *name, const char *value )
-{
-    char buf[256];
-    DWORD n = GetEnvironmentVariableA( name, buf, sizeof(buf) );
-    return n && n < sizeof(buf) && !_stricmp( buf, value );
-}
+#include "heatlog.h"
 
 static HCURSOR cursor( BYTE fill )
 {
@@ -85,22 +80,6 @@ static BOOL find_log( char *path, size_t size )
     snprintf( path, size, "Z:%s/%s", dir, fd.cFileName );
     FindClose( find );
     return TRUE;
-}
-
-static DWORD log_size( const char *path )
-{
-    WIN32_FILE_ATTRIBUTE_DATA data;
-    if (!GetFileAttributesExA( path, GetFileExInfoStandard, &data )) FAIL( "can't read %s: error %lu", path, GetLastError() );
-    return data.nFileSizeLow;
-}
-
-/* the number after " <name> " in <line>, or 0 */
-static long long field( const char *line, const char *name )
-{
-    char key[64];
-    const char *p;
-    snprintf( key, sizeof(key), " %s ", name );
-    return (p = strstr( line, key )) ? _atoi64( p + strlen( key ) ) : 0;
 }
 
 /* jdrly/gw2-on-mac#111: the fex line's first names, in this order */
@@ -195,22 +174,22 @@ static void check_log(void)
         else if (!strncmp( line, "req set_queue_mask ", 19 )) req_mask += _atoi64( line + 19 );
         else if (!strncmp( line, "set_cursor ", 11 ))
         {
-            block_handle += field( line, "handle" );
-            handle += field( line, "handle" );
-            repeat += field( line, "repeat" );
-            others += field( line, "count" ) + field( line, "pos" ) + field( line, "clip" ) + field( line, "noclip" );
+            block_handle += log_number( line, "handle", 0 );
+            handle += log_number( line, "handle", 0 );
+            repeat += log_number( line, "repeat", 0 );
+            others += log_number( line, "count", 0 ) + log_number( line, "pos", 0 ) + log_number( line, "clip", 0 ) + log_number( line, "noclip", 0 );
         }
         else if (!strncmp( line, "get_message ", 12 ))
         {
-            internal += field( line, "internal" );
-            other += field( line, "other" );
+            internal += log_number( line, "internal", 0 );
+            other += log_number( line, "other", 0 );
         }
         else if (!strncmp( line, "message 0x8001 ", 15 )) app1 += _atoi64( line + 15 );
         else if (!strncmp( line, "message 0x8002 ", 15 )) app2 += _atoi64( line + 15 );
         else if (!strncmp( line, "set_queue_mask ", 15 ))
         {
-            poll += field( line, "poll" );
-            nopoll += field( line, "nopoll" );
+            poll += log_number( line, "poll", 0 );
+            nopoll += log_number( line, "nopoll", 0 );
         }
     }
     fclose( f );

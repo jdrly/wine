@@ -140,6 +140,11 @@ struct heat_prof_rec
     unsigned char      stack[HEAT_PROF_STACK];     /* only stack_len bytes go to the file */
 };
 
+/* struct syscall_frame (signal_arm64.c:191-207), by 64-bit word: x[0-28], fp, lr, sp, pc */
+#define HEAT_SYSCALL_X23 23
+#define HEAT_SYSCALL_SP  31
+#define HEAT_SYSCALL_PC  32
+
 /***********************************************************************
  *  hooks
  */

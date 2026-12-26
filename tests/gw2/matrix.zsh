@@ -87,7 +87,7 @@ mkdir -p "$work"
 integer failed=0
 # GW2_MATRIX_BLOCKS: which blocks run, "ntdll" (1 to 6 and 8, the default) or their own names.
 # Each of ntdll.zsh's lanes names its own blocks.
-blocks=(${=GW2_MATRIX_BLOCKS-ntdll})
+blocks=(${=GW2_MATRIX_BLOCKS:-ntdll})
 engine_bugs_run=${GW2_MATRIX_ENGINE_BUGS:-1}
 [[ $engine_bugs_run == [01] ]] || { print -u2 "matrix.zsh: GW2_MATRIX_ENGINE_BUGS is 0 or 1, not $engine_bugs_run"; exit 2 }
 # test 13's seconds of producing in block 1 and in block 2, and block 4's runs of each setting
@@ -100,7 +100,8 @@ pids=() names=()
 
 # want <block>: whether the ntdll block <block> runs: GW2_MATRIX_BLOCKS names it, or "ntdll"
 want() { (( ${blocks[(Ie)ntdll]} || ${blocks[(Ie)$1]} )) }
-# a name of no block would run nothing in its place, and no step would go red for it
+# no name, or one of no block, would run nothing in its place, and no step would go red for it
+(( $#blocks )) || { print -u2 "matrix.zsh: GW2_MATRIX_BLOCKS names no block"; exit 2 }
 for b in $blocks; do
   [[ $b == (ntdll|1|1b|2|3|3b|4|5|6|8) ]] || { print -u2 "matrix.zsh: there is no block $b"; exit 2 }
 done
@@ -259,11 +260,10 @@ engine_bug() {
   fi
 }
 
-# unreg <name> <wine> [<variable>=<value>...]: three runs of unreg. Under mine it counts, and each
-# run's waiting thread has to show unreg above 0; the engine's ntdll.so has no counters.
+# unreg <name> <wine>: three runs of unreg. Under mine it counts, and each run's waiting thread has to
+# show unreg above 0; the engine's ntdll.so has no counters.
 unreg() {
   local name=$1 wine=$2 n log
-  shift 2
   for n in 1 2 3; do
     print -r -- "run $n"
     log=$work/log-unreg-$name-$n
@@ -273,7 +273,7 @@ unreg() {
         "$run" "$wine" "$work/prefix-unreg-$name" "$exes/unreg.exe"
     else
       env -u WINE_HEAT_WAKE -u WINE_HEAT_MSYNC_UNREG WINE_HEAT_EXE=unreg.exe WINE_HEAT_COUNT=1 WINE_HEAT_DUMP_MS=500 WINE_HEAT_LOG=$log \
-        "$@" GW2_TEST_SECONDS=300 "$run" "$wine" "$work/prefix-unreg-$name" "$exes/unreg.exe"
+        GW2_TEST_SECONDS=300 "$run" "$wine" "$work/prefix-unreg-$name" "$exes/unreg.exe"
     fi
   done
 }

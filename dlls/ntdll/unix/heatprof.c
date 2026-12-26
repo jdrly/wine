@@ -121,11 +121,6 @@
 #define HEAT_HITCH_HZ     500
 #define HEAT_HITCH_FILES  200   /* a window of two threads is about 2 MB */
 
-/* struct syscall_frame (signal_arm64.c:191-207), by 64-bit word: x[0-28], fp, lr, sp, pc */
-#define HEAT_SYSCALL_X23 23
-#define HEAT_SYSCALL_SP  31
-#define HEAT_SYSCALL_PC  32
-
 static const char * const heat_prof_target_names[HEAT_PROF_TARGETS] = { "game", "render", "worker" };
 
 struct heat_prof_thread
