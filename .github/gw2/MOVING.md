@@ -57,6 +57,8 @@ first table of `UPSTREAM.md` as the list of hooks to carry over. Then each of th
   I check the import against the engine in `compare.py`.
   `SRC` and `BUILD` (their defaults in `wine.zsh` and the build job's `env:`) are Mach9's CI paths,
   which reach the file through its debug map; check them against the release run.
+- The rows of `series-topics` in `docs/gw2/SERIES.md`: Lint reads them against the new `BASE_COMMIT`, and
+  wants a row for each of my commits since it.
 - `core.abbrev 11` in `wine.zsh`: the number of hex digits after `-g` in the string of step 1.
 - The comment on FreeType in the build job's step "Install Homebrew's bison, freetype, gnutls and
   SDL": the version in Mach9's new release run. The build takes whatever Homebrew has and names it

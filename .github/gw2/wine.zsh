@@ -28,12 +28,25 @@
 # paths (athei/mach9 at v0.8.1, bin/build-wine.sh: patch_sonames). Here configure's cache variables
 # give it those paths, so it never links against the libraries, and configure below checks
 # config.h for them. FreeType's headers are Homebrew's, as Mach9's were (2.15.0 in its release
-# run). The baseline compare in .github/workflows/gw2.yml decides whether that holds.
+# run). The baseline compare in .depot/workflows/gw2.yml decides whether that holds.
+#
+# On my own Mac (jdrly/gw2-on-mac#688) SRC, BUILD and MINGW_DIR can be any three folders, relative ones
+# too. prepare moves the checkout and changes its git config, so SRC is a clone of its own there, not a
+# worktree I work in:
+#
+#   export SRC=~/gw2-build/src BUILD=~/gw2-build/wine MINGW_DIR=~/gw2-build/llvm-mingw MACOSX_DEPLOYMENT_TARGET=27.0
+#   wine.zsh prepare <commit> && wine.zsh configure && wine.zsh build d3dx9
+#
+# Other paths than the engine's reach the files' debug map, so such a build is for my tests and never
+# for arm64-builds.
 emulate -L zsh
 setopt err_exit pipe_fail no_unset extended_glob
 
 : ${SRC:=/Users/runner/work/mach9/mach9/src} ${BUILD:=/Users/runner/work/mach9/mach9/build/wine}
 : ${MINGW_DIR:?the llvm-mingw directory}
+# absolute, since configure and make run in $BUILD
+SRC=${SRC:a} BUILD=${BUILD:a} MINGW_DIR=${MINGW_DIR:a}
+[[ -f $SRC/configure ]] || { print -u2 "wine.zsh: no Wine source in $SRC, set SRC, BUILD and MINGW_DIR"; exit 1 }
 brew=/opt/homebrew
 # where the engine's unix modules find the libraries Mach9 bundles
 bundled=@loader_path/../../external
@@ -85,7 +98,7 @@ configure() {
   mkdir -p "$BUILD"
   cd "$BUILD"
   # -C: read and write config.cache here, configure's answers. The workflow puts an earlier run's
-  # there for a pull request (jdrly/gw2-on-mac#253); without one, configure asks everything.
+  # there for a run that doesn't publish (jdrly/gw2-on-mac#253); without one, configure asks everything.
   "$SRC/configure" -C "${args[@]}"
   for def want in SONAME_LIBEGL libEGL.1.dylib SONAME_LIBFREETYPE libfreetype.6.dylib SONAME_LIBVULKAN libvulkan.1.dylib; do
     found=$(sed -n "s/^#define $def //p" include/config.h)

@@ -25,6 +25,9 @@
 # failure prints "expected" where it would print "FAIL", and still counts: the exit status is the
 # same, and the caller decides what it means. A green run then has no line that starts with FAIL.
 # The prefix boot always prints FAIL.
+# <prefix> has to be a test's own (jdrly/gw2-on-mac#688), since its wineserver is ended: inside
+# $RUNNER_TEMP, $TMPDIR or /tmp, and new, empty or one an earlier run.zsh made, which its file
+# .gw2-test-prefix says. With any other it exits 2 and starts nothing.
 emulate -L zsh
 setopt err_exit pipe_fail no_unset extended_glob
 
@@ -38,6 +41,17 @@ verdict() { (( ${expect[(Ie)$1]} )) && print expected || print FAIL }
 wine=${1:A} prefix=${2:A}
 shift 2
 integer failed=0
+own_prefix() {
+  local root
+  for root in ${RUNNER_TEMP:-} ${TMPDIR:-} /tmp; do
+    [[ $prefix == ${root:A}/* ]] || continue
+    # (#qNF): a folder with something in it
+    [[ ! -e $prefix || -f $prefix/.gw2-test-prefix || ( -d $prefix && -z $prefix(#qNF) ) ]]
+    return
+  done
+  return 1
+}
+own_prefix || { print -u2 "run.zsh: $prefix isn't a test's own prefix in \$RUNNER_TEMP, \$TMPDIR or /tmp"; exit 2 }
 export WINEPREFIX=$prefix WINEDEBUG=${GW2_TEST_WINEDEBUG:--all} WINEDLLOVERRIDES="mscoree,mshtml=;winemenubuilder.exe=d"
 unset WINEARCH
 # only in the environment of what run_limited starts, so ps, grep and this script don't carry it
@@ -202,6 +216,7 @@ if [[ ! -e $prefix && -n $template && -d $template ]]; then
   print "      the prefix is a clone of ${template:t}'s booted one"
 fi
 mkdir -p "$prefix"
+: >"$prefix/.gw2-test-prefix"
 rc=0
 integer t0=$SECONDS
 # the prefix boot runs wineboot, which took 16 s in Mach9's release run

@@ -7,8 +7,8 @@
 #   ntdll.zsh heat <work>    FEX's counters, and matrix.zsh's blocks 1b, 4, 5 and 6, the event pool,
 #                            the spins, the sampler and the requests log
 #
-# <work> has the trees engine and mine (tests/gw2/lib.zsh). GW2_FULL=0 is a pull request that reaches
-# only my ntdll.so: matrix.zsh's short runs. Anything else runs them at full length, and core tests
+# <work> has the trees engine and mine (tests/gw2/lib.zsh). GW2_FULL=0 is a run with the scope
+# ntdll: matrix.zsh's short runs. Anything else runs them at full length, and core tests
 # run.zsh's check for processes left behind too. ENGINE_BUGS=0 leaves out mutexall's and putback's
 # runs under the engine's ntdll.so (docs/gw2/adr/0009). A new block of matrix.zsh goes into one
 # lane's list below, or no lane runs it. In run 51459340820 core's blocks took 336 s and heat's
@@ -39,13 +39,14 @@ fexstats() {
 # until it is gone, with no time limit of my own: SIGKILL can't be caught, and only a process stuck
 # in the kernel would hold the job until its time limit.
 leftover() {
-  local out=$work/leftover.txt why=
+  # a name of this run's own, so I never end or wait for another session's (jdrly/gw2-on-mac#688)
+  local out=$work/leftover.txt why= name=gw2-test-leftover-$$-$RANDOM
   integer rc=0
-  GW2_TEST_EXPECT_FAIL=processes "$run" "$work/engine/wine" "$work/leftover-prefix" "$exes/leftover.exe" >"$out" || rc=$?
+  GW2_TEST_LEFTOVER=$name GW2_TEST_EXPECT_FAIL=processes "$run" "$work/engine/wine" "$work/leftover-prefix" "$exes/leftover.exe" >"$out" || rc=$?
   cat "$out"
   if ! grep -xF 'ok    leftover' "$out" >/dev/null; then
     why="leftover.exe itself failed"
-  elif ! grep -E '^ +[0-9]+ .*perl.* gw2-test-leftover$' "$out" >/dev/null; then
+  elif ! grep -E "^ +[0-9]+ .*perl.* $name\$" "$out" >/dev/null; then
     why="run.zsh didn't name the process leftover.exe left"
   elif (( rc != 1 )); then
     why="run.zsh exited $rc for a run that left a process, not 1"
@@ -53,11 +54,11 @@ leftover() {
     why="run.zsh didn't print \"expected\" for the process it was told to expect"
   fi
   if [[ -n $why ]]; then
-    pkill -9 -f gw2-test-leftover || true
+    pkill -9 -f "$name" || true
     error "$why"
     return 1
   fi
-  while pgrep -f gw2-test-leftover >/dev/null; do sleep 0.2; done
+  while pgrep -f "$name" >/dev/null; do sleep 0.2; done
   print "ok    the process is gone"
 }
 
