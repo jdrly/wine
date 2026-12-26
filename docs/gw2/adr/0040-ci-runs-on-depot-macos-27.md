@@ -3,6 +3,9 @@
 Decided 2026-12-25. Status: accepted. Moves the runs of ADRs 0032 and 0039 from GitHub Actions to
 Depot CI, and turns off the skip of ADR 0028.
 
+Changed on 2026-12-26 by ADR 0041: the workflow starts by hand only, for a release or a pinned archive. The skip is
+back, with a job of its own as the proof, and GitHub's copy can publish too.
+
 ADR 0039 brought a run down to one `xcode-27` runner, and the next push didn't get even that one. In
 run 51776481992 the build was cancelled three times out of three, each after 15 minutes in the queue
 and without a step, so `22f1db89ea0` published nothing. SWTOR on Mac and GW2 on Mac both wait for

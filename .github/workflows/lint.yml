@@ -1,0 +1,43 @@
+# lint (jdrly/gw2-on-mac#688, docs/gw2/adr/0041): what a pull request and a push to gw2-on-mac get, on
+# GitHub's free Linux runner. .github/gw2/lint.sh has the checks. Builds and engine tests need a Mac that
+# costs money, so they are in gw2.yml, which starts by hand only.
+name: Lint
+
+on:
+  pull_request:
+    branches: [gw2-on-mac]
+  push:
+    branches: [gw2-on-mac]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # every commit, for SERIES.md's check, and each folder only once something needs it
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: tree:0
+          sparse-checkout: |
+            .depot
+            .github
+            docs/gw2
+            include
+            dlls/ntdll/unix
+            dlls/winemac.drv
+            dlls/gw2steamclient
+            tests/gw2
+          persist-credentials: false
+      - name: Install zsh
+        run: sudo apt-get update -q && sudo apt-get install -qy zsh
+      - name: Every check that needs no Mac
+        run: .github/gw2/lint.sh "$RUNNER_TEMP"

@@ -2,6 +2,9 @@
 
 Decided 2026-12-16. Status: accepted. Replaces #323's rule for pushes in ADR 0013.
 
+Changed on 2026-12-26 by ADR 0041: a publishing run takes the place of the push, and the proof is the check run
+of the job "Every engine case ran and passed", on the commit or on the pull request's head.
+
 Changed on 2026-12-25 by ADR 0040: my pull requests run on Depot, whose checks don't show a job's steps,
 so I find no proof and every push runs its tests.
 

@@ -269,6 +269,10 @@ Onto athei's `arm64-patched` at `5466044bde5`, the tip of 2026-11-25, all 21 app
 My workspace's replay script reads these blocks by their fence label. Paths are globs where `*`
 matches `/` too, and the first rule that matches wins.
 
+Every commit since the engine's needs a row in `series-topics`, unless the rules place all its paths, and
+Lint fails without one (`.github/gw2/series.py`). A squashed commit has no id before it lands, so the
+next pull request adds its row.
+
 ```series-topics
 d67e5ed1ed1e176ebf861a02426c509f5dc7ffed kept-0.7.0-history
 553df9c8529b91916cd0666f40c06430498a3cfc kept-0.7.0-history
@@ -621,6 +625,24 @@ f7be78eeb19974b89023987cbfa75ac17fea3015 heat-core
 5c40c45d79043437bd17139f6f99455e8fa1cc05 dlopen-fix
 abe8348f5a9af0451564e1696b4dd63fe353b1ea job-wakes
 32a5a28b4d7f645139de09101b1c17b4a12f30e5 spins
+58e289c42e7c8922165fc97c425550b0194eccd7 ci
+9da9478ed3c8736b8767c84aa47754ffa3947beb docs
+c58cf357a57be807c46ee77a1008192de6c8a28f spins
+3c5750422f51874316fb7e189c692419e5ff8820 macdrv-nativefs
+e47dbe13e7831f6ec80c20d9dd86f32aaf4b58b4 macdrv-app-icon
+e26dc87c35514a6602ba71f4489feb5e9cf5497b macdrv-app-identity
+0da27996c14f533a0a40dd63d14111728bbac266 ci
+dd05963f45101887fe20bce402a8c0b6c8f20c4f macdrv-overlay
+7923f6b9a423dc6a900aeacbaa2522d4822ff8a3 macdrv-physical-keyboard
+ff4724695022e44c8db2a625d9ac1e146752c7ae macdrv-overlay
+66aa92c277375958b62631f99adc37c82a03c4a9 macdrv-swtor-mouse
+84568faaf4a59a6b5bf4694fc27430475f4d18dd d3dx9-swtor
+4b9c478eacbb54d28f0d2d7d9569bf2a7c54db12 d3dx9-swtor
+b75f3a8f1be9156bf5331e8540a4b3efef65310a steamclient
+50dc5aec5caef5ccf26cd7d9abb0f1d172080e2f macdrv-steam-overlay
+6ddc70cc7a2d104eaf3302a13305d0453d9aa012 sampler
+22f1db89ea0ad82617e71b01748429c60dcd916a ci
+973ac7160542973b8cdda951fbc2bb6fa4fd892b ci
 ```
 
 ```series-rules
@@ -628,6 +650,7 @@ abe8348f5a9af0451564e1696b4dd63fe353b1ea job-wakes
 AGENTS.md docs
 docs/* docs
 .github/* ci
+.depot/* ci
 tests/gw2/* tests
 dlls/ntdll/unix/heat.c heat-core
 dlls/ntdll/unix/heat.h heat-core
@@ -641,6 +664,7 @@ dlls/ntdll/unix/heatsem.h spins
 dlls/ntdll/unix/heatspin.h spins
 dlls/ntdll/unix/heatprof.[ch] sampler
 dlls/ntdll/unix/heatfex.h sampler
+dlls/ntdll/unix/heathitch.h sampler
 dlls/ntdll/unix/heatreq.[ch] counters
 dlls/ntdll/unix/heatdl.h dlopen-fix
 dlls/ntdll/unix/heatmach.h mach-ports

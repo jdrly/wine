@@ -1,0 +1,8 @@
+# The commits whose archives on the pre-release arm64-builds Publish never deletes, whatever their age
+# (.github/gw2/prune.py, docs/gw2/adr/0041). One full commit id a line, and # starts a comment. A pin
+# leaves only once no app, rollback line or CI downloads its archives any more.
+
+bb2191817887995d497cb4eb7841dfb5246cc94c # GW2 on Mac 0.2.4, the macOS 26 rollback line
+6535dac62a54db5c95a349952a44ba37a8a4316c # my FEX fork's CI, WINE_APFLG_COMMIT (ntdll)
+50dc5aec5caef5ccf26cd7d9abb0f1d172080e2f # GW2 on Mac 0.3, prebuilt.lock on its arm64 branch
+973ac7160542973b8cdda951fbc2bb6fa4fd892b # SWTOR on Mac 0.3, prebuilt.lock

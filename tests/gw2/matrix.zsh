@@ -4,9 +4,9 @@
 #
 #   matrix.zsh <engine-wine> <my-wine> <exe-dir> <work-dir>
 #
-# GW2_MATRIX_FULL=0 makes the runs short, for a pull request that reaches only my ntdll.so
+# GW2_MATRIX_FULL=0 makes the runs short, for a run with the scope ntdll
 # (jdrly/gw2-on-mac#569, docs/gw2/adr/0032). Each block says below what that leaves out. Unset or 1,
-# every block runs at full length, as on a push and in the nightly run.
+# every block runs at full length, as in a full run.
 #
 # 1. wakes.exe under mine, as WINE_HEAT_EXE with WINE_HEAT_COUNT=1, in each mode (off, one, skip,
 #    one,skip), one run each with test 13's minute of producing, 8 s of it when short. The modes run

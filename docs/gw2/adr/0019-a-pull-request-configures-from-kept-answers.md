@@ -2,6 +2,9 @@
 
 Decided 2026-11-17. Status: accepted.
 
+Changed on 2026-12-26 by ADR 0041: a run that doesn't publish takes the pull request's place here, and one that does
+the push's.
+
 Changed on 2026-12-24 by ADR 0032: a pull request may take the base build from a cache too. The kept
 answers and their two guards stay as they are.
 
