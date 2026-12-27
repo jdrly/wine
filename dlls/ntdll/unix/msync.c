@@ -207,6 +207,7 @@ struct semaphore
 C_ASSERT(sizeof(struct semaphore) == 16);
 
 #include "heatsem.h"  /* jdrly/gw2-on-mac#519 */
+#include "heatevc.h"  /* WINE_HEAT_WAKE=eventcount */
 
 struct event
 {
@@ -862,6 +863,7 @@ static inline BOOL signal_all( void *shm, unsigned int shm_idx, ULONG release )
     unsigned long long start = 0;  /* jdrly/gw2-on-mac#99: each wake call timed while counting */
     int ret, remaining = -1;
 
+    if (heat_mode & HEAT_WAKE_EVC) heat_evc_wake( shm_idx, shm );  /* a put-back's too */
     if (release && heat_skip_wake( shm_idx, &((struct semaphore *)shm)->refcount ))
         ret = -ENOENT;
     else if (release && (heat_mode & HEAT_WAKE_ONE))
@@ -1352,6 +1354,8 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
 
             if (alert_obj && single_wait)
                 ret = msync_wait_single( alert_obj, alert_obj_shm, NULL, timeout ? &end : NULL, current_tid );
+            else if (single_wait && timeout && heat_evc_local( objs[0], objs_shm[0] ))
+                ret = heat_evc_wait( objs[0], objs_shm[0], &end );  /* WINE_HEAT_WAKE=eventcount */
             else if (single_wait)
                 ret = msync_wait_single( objs[0], objs_shm[0], pulse_seen, timeout ? &end : NULL, current_tid );
             else

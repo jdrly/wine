@@ -9,7 +9,7 @@
 # every block runs at full length, as in a full run.
 #
 # 1. wakes.exe under mine, as WINE_HEAT_EXE with WINE_HEAT_COUNT=1, in each mode (off, one, skip,
-#    one,skip), one run each with test 13's minute of producing, 8 s of it when short. The modes run
+#    one,skip, eventcount), one run each with test 13's minute of producing, 8 s of it when short. The modes run
 #    side by side, each in a prefix of its own. Up to jdrly/gw2-on-mac#323 each mode had two more
 #    runs of 20 s.
 #    Blocks 1, 1b, 3 and 4 set WINE_HEAT_DUMP_MS=500, so their programs wait 1.5 s for the
@@ -49,7 +49,8 @@
 #    (jdrly/gw2-on-mac#368) the dev list's string, the lock at :game+halfworkers. When short, two
 #    runs of each setting, with WINE_HEAT_SPIN_ISB 0 and 1, and not the one that leaves it unset.
 #    Before them native/spin_clock.c times ISB spins against the system's clock (#550), and
-#    native/sem_one.c and wakes.exe test WINE_HEAT_SEM_ONE_SPIN off, on and with ISB. A late
+#    native/sem_one.c and wakes.exe test WINE_HEAT_SEM_ONE_SPIN off, on and with ISB, and
+#    native/sem_eventcount.c tests WINE_HEAT_WAKE=eventcount's private word. A late
 #    thread can find two of the cold semaphore's 200 credits at once, so up to 20 claims pass.
 # 5. (jdrly/gw2-on-mac#43) prof.exe under mine as WINE_HEAT_EXE with WINE_HEAT_PROF=1 and
 #    FEX_PROFILESTATS=1, once, 8 seconds. Block 2 runs it for a second with the sampler unset and set
@@ -178,7 +179,7 @@ fi
 
 # blocks 1 to 6, my ntdll.so
 if want 1; then
-for m in off one skip one,skip; do
+for m in off one skip one,skip eventcount; do
   mkdir -p "$work/log-$m"
   side "wake=$m" mode $m $([[ $m == one ]] && print detail || print 1)
 done
@@ -204,6 +205,13 @@ awk '
     }
   }
 ' "$work/log-one,skip"/heat-requests-*.log
+# evc_wake <mode>: the wake calls on eventcount's private word in that mode's logs
+evc_wake() {
+  awk '/^total / { for (i = 2; i < NF; i += 2) if ($i == "evc_wake") { n += $(i+1); seen = 1 } }
+       END { if (!seen) exit 1; print n }' "$work/log-$1"/heat-[0-9]*.log
+}
+[[ $(evc_wake eventcount) -gt 0 && $(evc_wake one,skip) == 0 ]] ||
+  { print "FAIL  evc_wake must count with WINE_HEAT_WAKE=eventcount, and only then"; exit 1 }
 fi
 
 if want 1b; then
@@ -228,7 +236,7 @@ if want 2; then
 side engine quiet engine "$engine" "$work/log-engine" WINE_HEAT_LOG=$work/log-engine
 side unset quiet unset "$mine" "$work/log-unset"
 side other quiet other "$mine" "$work/log-other" WINE_HEAT_EXE=other.exe WINE_HEAT_COUNT=1 \
-  WINE_HEAT_SPIN_ISB=1 WINE_HEAT_SEM_ONE_SPIN=40 WINE_HEAT_ALERT_PARK=1 WINE_HEAT_WAKE=one,skip WINE_HEAT_EVPOOL=1 WINE_HEAT_SPIN=lock=20,event=30,sem=5 WINE_HEAT_PROF=1 WINE_HEAT_PROF_HITCH=1 WINE_HEAT_PROF_GAME=gw2-game WINE_HEAT_GAME_PRIO=1 WINE_HEAT_APFLG=1 FEX_PROFILESTATS=1 \
+  WINE_HEAT_SPIN_ISB=1 WINE_HEAT_SEM_ONE_SPIN=40 WINE_HEAT_ALERT_PARK=1 WINE_HEAT_WAKE=one,skip,eventcount WINE_HEAT_EVPOOL=1 WINE_HEAT_SPIN=lock=20,event=30,sem=5 WINE_HEAT_PROF=1 WINE_HEAT_PROF_HITCH=1 WINE_HEAT_PROF_GAME=gw2-game WINE_HEAT_GAME_PRIO=1 WINE_HEAT_APFLG=1 FEX_PROFILESTATS=1 \
   WINE_HEAT_LOG=$work/log-other WINE_HEAT_NO_AVX=0
 side no-avx env WINE_HEAT_NO_AVX=1 GW2_TEST_AVX=hidden "$run" "$mine" "$work/prefix-no-avx" "$exes/avx.exe"
 side startup env GW2_TEST_SECONDS=60 "$run" "$mine" "$work/prefix-startup" "$exes/startup.exe"
@@ -334,7 +342,7 @@ if (( engine_bugs_run )); then
 else
   skipped putback
 fi
-for m in off one skip one,skip; do
+for m in off one skip one,skip eventcount; do
   side "putback=$m" putback $m
 done
 collect
@@ -380,6 +388,8 @@ clang -O2 -Wall -Werror -o "$work/spin_clock" "${0:A:h}/native/spin_clock.c"  # 
 "$work/spin_clock"
 clang -O2 -Wall -Werror -o "$work/sem_one" "${0:A:h}/native/sem_one.c"
 "$work/sem_one"
+clang -O2 -Wall -Werror -o "$work/sem_eventcount" "${0:A:h}/native/sem_eventcount.c"
+"$work/sem_eventcount"
 side sem-one-off sem_one off
 collect
 side sem-one-on sem_one on WINE_HEAT_SEM_ONE_SPIN=40 WINE_HEAT_SPIN_ISB=0

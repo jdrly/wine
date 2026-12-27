@@ -22,6 +22,10 @@
  *   WINE_HEAT_WAKE=skip   a release of a semaphore that only this process has looked up, with
  *                         no thread of it asleep on it, makes no wake call (heatwake.c).
  *                         "one,skip" for both.
+ *   WINE_HEAT_WAKE=eventcount  skip, and a single wait on such a semaphore with a finite timeout
+ *                         sleeps on a word private to the process. Only the first release after
+ *                         it went to sleep makes a wake call, not every one until it runs
+ *                         (heatevc.h). "one,eventcount" adds one for the other sleepers.
  *   WINE_HEAT_EVPOOL=1    NtClose of an event that only this process can hold parks the handle,
  *                         and NtCreateEvent takes one that has been parked for 2 ms: neither asks
  *                         the server (jdrly/gw2-on-mac#42, heatpool.c). "1,mask" blocks signals
@@ -82,6 +86,10 @@
  *   wake_shared  with WINE_HEAT_WAKE=skip, the releases that made the wake call because msync's
  *                reference count was above 2: another process, or a second handle of this one,
  *                had looked the semaphore up
+ *   evc_wake     with WINE_HEAT_WAKE=eventcount, the wake calls on its private word, timed in
+ *                wake_ms. wake_none counts those that found no thread too. wake_skipped is about
+ *                the shared word alone, so a release can count in it and in evc_wake.
+ *                COUNT=detail's producer lines have the shared word's calls only
  *
  * Since jdrly/gw2-on-mac#365, at the end of the counters and the timers:
  *
@@ -1541,13 +1549,14 @@ static void heat_dump( const char *game_line, unsigned int epoch )
         for (j = 0; j < HC_NB; j++) total_c[j] += __atomic_load_n( &heat_rows[i].c[j], __ATOMIC_RELAXED );
         for (j = 0; j < HT_NB; j++) total_t[j] += __atomic_load_n( &heat_rows[i].t[j], __ATOMIC_RELAXED );
     }
-    len = snprintf( buf, sizeof(buf), "heat pid %d exe %s mode%s%s%s%s%s%s%s%s%s%s seconds %.1f threads %u%s\n%s",
+    len = snprintf( buf, sizeof(buf), "heat pid %d exe %s mode%s%s%s%s%s%s%s%s%s%s%s seconds %.1f threads %u%s\n%s",
                     getpid(), heat_exe,
                     (heat_mode & (HEAT_COUNT_PRIO | HEAT_COUNT_DETAIL)) == (HEAT_COUNT_PRIO | HEAT_COUNT_DETAIL) ? " count,prio,detail" :
                     heat_mode & HEAT_COUNT_PRIO ? " count,prio" :
                     heat_mode & HEAT_COUNT_DETAIL ? " count,detail" :
                     heat_mode & HEAT_COUNT ? " count" : "",
                     heat_mode & HEAT_WAKE_ONE ? " one" : "", heat_mode & HEAT_WAKE_SKIP ? " skip" : "",
+                    heat_mode & HEAT_WAKE_EVC ? " eventcount" : "",
                     heat_mode & HEAT_EVPOOL_MASK ? " evpool,mask" : heat_mode & HEAT_EVPOOL ? " evpool" : "",
                     heat_mode & HEAT_PROF ? " prof" : "",
                     heat_mode & HEAT_GAME_PRIO ? " game_prio" : "",
@@ -1851,6 +1860,7 @@ void heat_init(void)
         size_t n = strcspn( p, "," );
         if (n == 3 && !strncmp( p, "one", 3 )) mode |= HEAT_WAKE_ONE;
         else if (n == 4 && !strncmp( p, "skip", 4 )) mode |= HEAT_WAKE_SKIP;
+        else if (n == 10 && !strncmp( p, "eventcount", 10 )) mode |= HEAT_WAKE_SKIP | HEAT_WAKE_EVC;
     }
     if (evpool && !strcmp( evpool, "1" )) mode |= HEAT_EVPOOL;
     else if (evpool && !strcmp( evpool, "1,mask" )) mode |= HEAT_EVPOOL | HEAT_EVPOOL_MASK;
@@ -1888,7 +1898,9 @@ void heat_init(void)
         strcpy( heat_game_name, p );
     if (!(heat_handles = heat_map( HEAT_HANDLES ))) return;
     if ((mode & HEAT_WAKE_SKIP) && !(heat_waiters = heat_map( HEAT_SLOTS * sizeof(int) )))
-        mode &= ~HEAT_WAKE_SKIP;
+        mode &= ~(HEAT_WAKE_SKIP | HEAT_WAKE_EVC);
+    if ((mode & HEAT_WAKE_EVC) && !(heat_evc = heat_map( HEAT_EVC_SLOTS * sizeof(*heat_evc) )))
+        mode &= ~HEAT_WAKE_EVC;
     if ((mode & HEAT_COUNT) && !(heat_rows = heat_map( HEAT_ROWS * sizeof(*heat_rows) )))
         mode &= ~(HEAT_COUNT | HEAT_COUNT_PRIO | HEAT_COUNT_DETAIL);
     if ((mode & HEAT_EVPOOL) && !(heat_pools = heat_map( 2 * sizeof(*heat_pools) )))

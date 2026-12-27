@@ -6,6 +6,8 @@
  *                         every release. Events and mutexes keep that (msync.c).
  *   WINE_HEAT_WAKE=skip   a release of a semaphore that only this process has looked up, with
  *                         no thread of it asleep on it, makes no wake call. "one,skip" for both.
+ *   WINE_HEAT_WAKE=eventcount  skip, and a single wait with a timeout sleeps on a word of this
+ *                         process, which the first release after it claims (heatevc.h).
  *
  * A release makes no wake call when two things hold after the count changed: the object's
  * reference count in msync's shared memory is at most 2 (the server's own reference and this
@@ -17,7 +19,8 @@
  *
  * Why the count says enough:
  * - A thread of this process that sleeps on a semaphore does so in msync_wait_single(), which
- *   counts it in heat_waiters by slot, whatever handle it used.
+ *   counts it in heat_waiters by slot, whatever handle it used. With eventcount it may sleep in
+ *   heat_evc_wait() instead, and signal_all() asks heat_evc_wake() about it before the skip.
  * - An alertable or multi-object wait registers with the server and raises multiple_waiters,
  *   which signal_all() reads after the skip decision and always honours.
  * - A thread of another process reaches the slot only through get_inproc_sync_fd on a handle of
@@ -107,6 +110,7 @@
 
 unsigned char *heat_handles;
 int *heat_waiters;
+unsigned int *heat_evc;
 
 void heat_mark( HANDLE handle, unsigned char flag )
 {

@@ -124,6 +124,9 @@
   `sem1_hit`, `sem1_miss` and `sem1_posted` together. The spinner then competes for the count with
   the wait's own CAS. A sleeper woken by the same release can find its credit gone, as it can when
   any running thread comes to wait.
+- In `job-wakes` I add `WINE_HEAT_WAKE=eventcount`, off by default. A single wait with a finite timeout
+  on a semaphore only this process uses sleeps on a private word, and only the first release after it
+  went to sleep makes a wake call (ADR 0042).
 
 ## Historical topic decisions on Mach9 0.4.0
 
@@ -658,6 +661,7 @@ dlls/ntdll/unix/heat.h heat-core
 dlls/ntdll/unix/heat_private.h heat-core
 dlls/ntdll/Makefile.in heat-core
 dlls/ntdll/unix/heatwake.c job-wakes
+dlls/ntdll/unix/heatevc.h job-wakes
 dlls/ntdll/unix/heatpool.c event-pool
 dlls/ntdll/unix/heatspin.c spins
 dlls/ntdll/unix/heatalert.h spins
