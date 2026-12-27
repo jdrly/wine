@@ -61,7 +61,6 @@
 #include "wine/server.h"
 
 #include "unix_private.h"
-#include "heat.h"
 #include "msync.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(sync);
@@ -853,7 +852,7 @@ static inline NTSTATUS msync_wait_single( int obj, void *obj_shm, struct msync_a
             ret = wait_for_event_change( obj_shm, any, state, ns_timeleft );
         else if ((heat_mode & HEAT_WAKE_SKIP) && ((struct semaphore *)obj_shm)->msync_type == MSYNC_SEMAPHORE)
         {
-            /* WINE_HEAT_WAKE=skip: heat.c has why the count and its barrier make no wake lost */
+            /* WINE_HEAT_WAKE=skip: heatwake.c has why the count and its barrier make no wake lost */
             heat_sleep_on( obj );
             ret = ulock_wait( UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, obj_shm, val, ns_timeleft );
             heat_woke_on( obj );
