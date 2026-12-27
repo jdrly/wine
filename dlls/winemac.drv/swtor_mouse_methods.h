@@ -23,7 +23,10 @@
     static bool swtor_mouse_relative;        /* relative mode is on; other threads read it */
     static int swtor_mouse_queued;           /* SetCursorPos calls the main thread hasn't taken yet */
     static CGPoint swtor_mouse_position;     /* the Windows cursor in relative mode, y down, in points */
-    static double swtor_mouse_sum_x, swtor_mouse_sum_y;  /* pixels not sent yet */
+    static struct swtor_mouse_look swtor_mouse_look;     /* the movement not sent yet */
+    static HWND swtor_mouse_hwnd;            /* the window it is for */
+    static NSTimeInterval swtor_mouse_time;  /* its last event's timestamp */
+    static BOOL swtor_mouse_timer;           /* a swtorMouseSendDue is on its way */
     static CGPoint swtor_mouse_before_warp;
     static CGPoint swtor_mouse_warped;       /* how far warps moved the cursor since the last mouse move */
 
@@ -60,8 +63,66 @@
 
         TRACE("relative mode begins\n");
         swtor_mouse_position = [self swtorMouseLocation];
-        swtor_mouse_sum_x = swtor_mouse_sum_y = 0;
+        memset(&swtor_mouse_look, 0, sizeof(swtor_mouse_look));
         __atomic_store_n(&swtor_mouse_relative, true, __ATOMIC_SEQ_CST);
+    }
+
+    /* Sends the movement so far as one relative move. */
+    - (void) swtorMouseSend
+    {
+        double pixels = retina_on ? 2 : 1;
+        CGRect bounds = CGRectNull;
+        const CGRect* rects;
+        NSUInteger count, i;
+        int x, y;
+
+        if (!swtor_mouse_relative) return;
+        if (!swtor_mouse_take_move(&swtor_mouse_look, [[NSProcessInfo processInfo] systemUptime], &x, &y)) return;
+
+        if (self.clippingCursor)
+            bounds = clipCursorHandler.cursorClipRect;
+        else
+        {
+            /* fills screenFrameCGRects if necessary */
+            [self primaryScreenHeight];
+            rects = [screenFrameCGRects bytes];
+            count = [screenFrameCGRects length] / sizeof(rects[0]);
+            for (i = 0; i < count; i++) bounds = CGRectUnion(bounds, rects[i]);
+        }
+        if (!CGRectIsEmpty(bounds))
+        {
+            swtor_mouse_position.x = swtor_mouse_follow(swtor_mouse_position.x, x, pixels,
+                                                        CGRectGetMinX(bounds), CGRectGetMaxX(bounds));
+            swtor_mouse_position.y = swtor_mouse_follow(swtor_mouse_position.y, y, pixels,
+                                                        CGRectGetMinY(bounds), CGRectGetMaxY(bounds));
+        }
+        macdrv_send_mouse_input(swtor_mouse_hwnd, MOUSEEVENTF_MOVE_NOCOALESCE, x, y, 0,
+                                [self ticksForEventTime:swtor_mouse_time], NULL);
+    }
+
+    /* Sends the movement if it is due, and otherwise comes back when the hold is over. */
+    - (void) swtorMouseSendDue
+    {
+        NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+        double left;
+
+        if (!swtor_mouse_relative) return;
+        if (swtor_mouse_due(&swtor_mouse_look, __atomic_load_n(&swtor_mouse_queued, __ATOMIC_SEQ_CST), now))
+        {
+            [self swtorMouseSend];
+            return;
+        }
+
+        /* a queued SetCursorPos sends the rest itself, so it needs no timer */
+        left = swtor_mouse_hold_left(&swtor_mouse_look, now);
+        if (left <= 0 || swtor_mouse_timer) return;
+        swtor_mouse_timer = TRUE;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(left * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            swtor_mouse_timer = FALSE;
+            if (fabs(swtor_mouse_look.sum_x) >= 1 || fabs(swtor_mouse_look.sum_y) >= 1)
+                [self swtorMouseSendDue];
+        });
     }
 
     /* Gives the pointer back, where the Windows cursor is. Safe to call at any time. */
@@ -70,6 +131,8 @@
         if (!swtor_mouse_relative) return;
 
         TRACE("relative mode ends\n");
+        /* ahead of the warp, which goes where this move leaves the Windows cursor */
+        [self swtorMouseSend];
         [self swtorMouseWillWarp];
         /* the interval as in setCursorPosition: */
         CGSetLocalEventsSuppressionInterval(0);
@@ -138,11 +201,17 @@
     }
 
     /* setCursorPosition: in relative mode. The server has the position already, and the Mac's cursor
-       goes there when the mode ends. */
+       goes there when the mode ends. What the mouse moved since the last move goes out from there. */
     - (BOOL) swtorMouseTakesPosition:(CGPoint)pos
     {
         if (!swtor_mouse_relative) return FALSE;
         swtor_mouse_position = pos;
+        /* with another call queued behind this one, the server's position is already that one's */
+        if (__atomic_load_n(&swtor_mouse_queued, __ATOMIC_SEQ_CST) <= 1)
+        {
+            swtor_mouse_look.waiting = false;
+            [self swtorMouseSend];
+        }
         return TRUE;
     }
 
@@ -151,11 +220,6 @@
     {
         WineWindow* window;
         CGPoint warped = swtor_mouse_warped;
-        double pixels = retina_on ? 2 : 1;
-        CGRect bounds = CGRectNull;
-        const CGRect* rects;
-        NSUInteger count, i;
-        int x, y;
 
         swtor_mouse_warped = CGPointZero;
         if (!swtor_mouse_relative) return FALSE;
@@ -173,30 +237,11 @@
         /* The pointer stands still, so the window under it says nothing: the moves stay with the one
            the mode began over. */
         window = mouseCaptureWindow ? mouseCaptureWindow : lastTargetWindow;
-        swtor_mouse_take_move(&swtor_mouse_sum_x, &swtor_mouse_sum_y, [event deltaX] - warped.x,
-                              [event deltaY] - warped.y, pixels, gcmouse_scale, &x, &y);
-        if (x || y)
-        {
-            if (self.clippingCursor)
-                bounds = clipCursorHandler.cursorClipRect;
-            else
-            {
-                /* fills screenFrameCGRects if necessary */
-                [self primaryScreenHeight];
-                rects = [screenFrameCGRects bytes];
-                count = [screenFrameCGRects length] / sizeof(rects[0]);
-                for (i = 0; i < count; i++) bounds = CGRectUnion(bounds, rects[i]);
-            }
-            if (!CGRectIsEmpty(bounds))
-            {
-                swtor_mouse_position.x = swtor_mouse_follow(swtor_mouse_position.x, x, pixels,
-                                                            CGRectGetMinX(bounds), CGRectGetMaxX(bounds));
-                swtor_mouse_position.y = swtor_mouse_follow(swtor_mouse_position.y, y, pixels,
-                                                            CGRectGetMinY(bounds), CGRectGetMaxY(bounds));
-            }
-            macdrv_send_mouse_input(macdrv_get_window_hwnd(window), MOUSEEVENTF_MOVE_NOCOALESCE, x, y, 0,
-                                    [self ticksForEventTime:[event timestamp]], NULL);
-        }
+        swtor_mouse_hwnd = macdrv_get_window_hwnd(window);
+        swtor_mouse_time = [event timestamp];
+        swtor_mouse_add_move(&swtor_mouse_look, [event deltaX] - warped.x, [event deltaY] - warped.y,
+                             retina_on ? 2 : 1, gcmouse_scale);
+        [self swtorMouseSendDue];
         [self updateCursor:FALSE];
         return TRUE;
     }

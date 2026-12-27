@@ -1954,6 +1954,9 @@ static NSString* WineLocalizedString(unsigned int stringID)
                 unsigned long time_ms = [self ticksForEventTime:[theEvent timestamp]];
                 pt = cgpoint_win_from_mac(pt);
 
+                if (raw_mouse_when_cursor_hidden && !pressed) /* GW2 on Mac (docs/gw2/adr/0035) */
+                    [self swtorMouseSend];
+
                 if (pressed)
                 {
                     switch (button)

@@ -1,6 +1,6 @@
 # Mouse-look with a hidden cursor is a registry option, ported from SWTOR on Mac
 
-Decided 2026-12-24. Status: accepted.
+Decided 2026-12-24. Changed on 2026-12-27: one move for each `SetCursorPos`. Status: accepted.
 
 SWTOR turns its camera by `WM_MOUSEMOVE`. While the right button is down it hides the cursor, and after
 each move it puts it back with `SetCursorPos`. It never asks for raw input, so the GameController
@@ -37,6 +37,14 @@ GW2 on Mac. With it on:
 - **The movement is AppKit's**, with the pointer's tracking speed and two pixels a point in Retina
   mode, times `WINE_MACDRV_MOUSE_SCALE`. The sum goes through `gcmouse_scale.h`, so the fractions carry
   over as the GameController mouse's do. A trackpad works too.
+- **One move for each `SetCursorPos`** (jdrly/swtor-on-mac#212). SWTOR adds the cursor's distance from the
+  centre to its camera at every move but re-centres once a frame, so it counted the first moves of a
+  frame again with each later one: 4.3 to 4.7 times the mouse's movement in SWTOR on Mac's log, and the
+  factor followed the frame rate. After a move goes out, the driver holds what follows until the next
+  `SetCursorPos` and sends it then as one move. The first move after a rest goes out at once.
+- **Held movement can't get stuck.** It goes out 50 ms after the last move if no `SetCursorPos` comes,
+  ahead of a button's release, and when relative mode ends for any reason. In a frame where that happens
+  the game may still count a move twice. Each relative mode starts with nothing held.
 - **A warp's distance comes off the next move.** macOS adds it to that move's deltas, and the
   camera would jump when the program centres the cursor just before it hides it.
 
@@ -51,7 +59,11 @@ GW2 on Mac. With it on:
   of clipping keeps the mouse and the cursor apart itself.
 - Mission Control is no Space change and leaves the application active, so while the button is held
   there the pointer stands still until the button is released or Mission Control closes.
-- `tests/gw2/native/mouse_scale.c` checks the arithmetic. `tests/gw2/window.c` checks the cursor's
+- SWTOR's camera turns slower than before #212 at the same speed setting, since the game no longer counts
+  a move several times. SWTOR on Mac has to set its default speed again.
+- A game that hides the cursor and never re-centres it gets a move every 50 ms while this option is on.
+- `tests/gw2/native/mouse_scale.c` checks the arithmetic, and that a turn comes out the same at 60 and 120
+  frames a second. It builds with gcc on Linux too. `tests/gw2/window.c` checks the cursor's
   position before, during and after it is hidden, with the option unset and on, and
   `tests/gw2/winemac.zsh` reads in the driver's trace that relative mode began and ended. No test
   moves a real mouse, so how the camera turns, and the Space change, are checks on a Mac.
