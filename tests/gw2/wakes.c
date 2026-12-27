@@ -1,6 +1,7 @@
 /* gw2 (jdrly/gw2-on-mac#40): the semaphore wake policy's tests, 0.1.x's cases
  * (gw2-on-mac's docs/research/heat-locks-2026-10-29.md, heat-r7-2026-11-04.md). They pass in
- * every mode of WINE_HEAT_WAKE (off, one, skip, one,skip), and under the engine's own ntdll.so.
+ * every mode of WINE_HEAT_WAKE (off, one, skip, one,skip, eventcount), and under the engine's own
+ * ntdll.so.
  *
  *   13  20,000 single jobs to 7 workers that sleep between them, all taken. A producer that
  *       outpaces its consumer for a minute (the semaphore reaches its maximum), every release
@@ -24,6 +25,7 @@
  *       that a second handle of this process has looked up too, so msync counts this process
  *       twice: with skip, wake_shared equals that thread's releases and wake_skipped is 0
  *       (jdrly/gw2-on-mac#249). wake_shared is 0 on every other row this test reads.
+ *       eventcount is skip here, but for one empty wake call that each thread may make.
  *
  * With GW2_TEST_SEM_ONE=1 it runs only the cases of WINE_HEAT_SEM_ONE_SPIN, for matrix.zsh's block
  * 4: jobs in bursts to one worker, one credit a release and two, and to four; three producers at
@@ -507,7 +509,7 @@ static void test_no_waiter(void)
 {
     char dir[MAX_PATH];
     HANDLE releaser;
-    BOOL skip;
+    BOOL skip, evc;
     struct row mine, shared;
     DWORD tid, shared_tid;
 
@@ -523,7 +525,10 @@ static void test_no_waiter(void)
     if ((!env_is( "WINE_HEAT_COUNT", "1" ) && !env_is( "WINE_HEAT_COUNT", "detail" ) &&
          !env_is( "WINE_HEAT_COUNT", "1,detail" )) || !env_is( "WINE_HEAT_EXE", "wakes.exe" )) return;
     if (!GetEnvironmentVariableA( "WINE_HEAT_LOG", dir, sizeof(dir) )) FAIL( "WINE_HEAT_LOG isn't set" );
-    skip = env_has( "WINE_HEAT_WAKE", "skip" );
+    /* eventcount is skip as well. The slot of an earlier semaphore can still have the bit of a
+     * thread that slept there, which costs the first release one empty wake call. */
+    evc = env_has( "WINE_HEAT_WAKE", "eventcount" );
+    skip = evc || env_has( "WINE_HEAT_WAKE", "skip" );
     Sleep( dump_wait() );  /* until the counters are written again */
     read_row( dir, tid, &mine );
     read_row( dir, shared_tid, &shared );
@@ -535,12 +540,12 @@ static void test_no_waiter(void)
     if (mine.release < NO_WAITER) FAIL( "%lld releases counted, fewer than %d", mine.release, NO_WAITER );
     if (shared.release < SHARED) FAIL( "%lld releases counted with two handles, fewer than %d", shared.release, SHARED );
     if (mine.shared) FAIL( "wake_shared must be 0 for a semaphore with one handle" );
-    if (skip && (mine.skipped != mine.release || mine.none)) FAIL( "with skip, wake_skipped must equal the releases and wake_none be 0" );
+    if (skip && (mine.skipped != mine.release || mine.none > evc)) FAIL( "with skip, wake_skipped must equal the releases and wake_none be 0" );
     if (!skip && (mine.skipped || mine.none + mine.one != mine.release)) FAIL( "without skip, every release makes a wake call" );
     if (skip && (shared.shared != shared.release || shared.skipped))
         FAIL( "with skip and two handles, wake_shared must equal the releases and wake_skipped be 0" );
     if (!skip && (shared.shared || shared.skipped)) FAIL( "without skip, wake_shared and wake_skipped stay 0" );
-    if (shared.none + shared.one != shared.release) FAIL( "with two handles, every release makes a wake call" );
+    if (shared.none + shared.one < shared.release || shared.none + shared.one > shared.release + evc) FAIL( "with two handles, every release makes a wake call" );
 }
 
 /* jobs one after another, each release of <arg> credits once the last one's are taken */

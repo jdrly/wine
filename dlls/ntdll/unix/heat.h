@@ -40,6 +40,7 @@ enum heat_mode_bit
     HEAT_BIT_SEM_ONE_SPIN,
     HEAT_BIT_SPIN_ISB,
     HEAT_BIT_COUNT_DETAIL,
+    HEAT_BIT_WAKE_EVC,     /* WINE_HEAT_WAKE=eventcount */
     HEAT_BITS
 };
 C_ASSERT( HEAT_BITS <= 32 );  /* heat_mode is an unsigned int */
@@ -62,6 +63,9 @@ extern void heat_alert_reset( DWORD tid );
 #define HEAT_COUNT_DETAIL (1u << HEAT_BIT_COUNT_DETAIL)
 #define HEAT_WAKE_ONE    (1u << HEAT_BIT_WAKE_ONE)
 #define HEAT_WAKE_SKIP   (1u << HEAT_BIT_WAKE_SKIP)
+#define HEAT_WAKE_EVC    (1u << HEAT_BIT_WAKE_EVC)  /* never without HEAT_WAKE_SKIP; heatevc.h has the rules */
+#define HEAT_EVC_SLOTS   (1u << 22)  /* msync slots up to 4M */
+extern unsigned int *heat_evc;
 
 /* jdrly/gw2-on-mac#42 */
 #define HEAT_EVPOOL      (1u << HEAT_BIT_EVPOOL)
@@ -139,7 +143,8 @@ extern void heat_alert_reset( DWORD tid );
     C(LOCK_GUEST_5US, lock_guest_5us) C(LOCK_GUEST_20US, lock_guest_20us) C(LOCK_GUEST_100US, lock_guest_100us) \
     C(LOCK_GUEST_1MS, lock_guest_1ms) C(LOCK_GUEST_LONG, lock_guest_long) \
     C(SEM1_CLAIM, sem1_claim) C(SEM1_HIT, sem1_hit) C(SEM1_MISS, sem1_miss) C(SEM1_SKIP_WAKE, sem1_skip_wake) \
-    C(SEM1_POSTED, sem1_posted) /* jdrly/gw2-on-mac#550: claims that ended because sem->count rose */
+    C(SEM1_POSTED, sem1_posted) /* jdrly/gw2-on-mac#550: claims that ended because sem->count rose */ \
+    C(EVC_WAKE, evc_wake) /* wake calls of WINE_HEAT_WAKE=eventcount on its private word */
 
 #define HEAT_TIMERS(C) \
     C(SERVER, server_ms) C(YIELD, yield_ms) \
