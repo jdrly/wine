@@ -61,6 +61,7 @@
 #include "wine/server.h"
 
 #include "unix_private.h"
+#include "heat.h"
 #include "msync.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(sync);
@@ -436,7 +437,7 @@ static inline void server_remove_wait( struct thread_data *data, const struct ms
         ERR("Failed to send server remove wait: %#x\n", mr);
 }
 
-static inline void signal_all( void *shm, unsigned int shm_idx );
+static inline void signal_all( void *shm, unsigned int shm_idx, ULONG release );
 
 /*
  * A wait for any of several objects, or for one.
@@ -565,7 +566,7 @@ static void clear_count( struct msync_any_wait *any, int i )
 static inline void wake_for_release( struct msync_any_wait *any, int i, uint64_t state )
 {
     if ((state & MSYNC_EVENT_SIGNALED) || msync_event_releases( state ))
-        signal_all( any->objs_shm[i], any->objs[i] );
+        signal_all( any->objs_shm[i], any->objs[i], 0 );
 }
 
 /* The event counts the thread. If the server has ended the thread meanwhile,
@@ -848,6 +849,13 @@ static inline NTSTATUS msync_wait_single( int obj, void *obj_shm, struct msync_a
         }
         if (is_event( obj_shm ))
             ret = wait_for_event_change( obj_shm, any, state, ns_timeleft );
+        else if ((heat_mode & HEAT_WAKE_SKIP) && ((struct semaphore *)obj_shm)->msync_type == MSYNC_SEMAPHORE)
+        {
+            /* WINE_HEAT_WAKE=skip: heat.c has why the count and its barrier make no wake lost */
+            heat_sleep_on( obj );
+            ret = ulock_wait( UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, obj_shm, val, ns_timeleft );
+            heat_woke_on( obj );
+        }
         else
             ret = ulock_wait( UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, obj_shm, val, ns_timeleft );
     } while (ret == -EINTR || ret == -EFAULT);
@@ -1198,13 +1206,31 @@ void msync_init(void)
     }
 }
 
-static inline void signal_all( void *shm, unsigned int shm_idx )
+/* <release> is a semaphore release's count, which
+ * WINE_HEAT_WAKE may spend on fewer wake calls; 0 for anything else, which wakes every waiter. */
+static inline void signal_all( void *shm, unsigned int shm_idx, ULONG release )
 {
     mach_msg_header_t send_header;
     struct event *event_obj = (struct event *)shm;
+    int ret;
 
-    __ulock_wake( (is_event( shm ) ? UL_COMPARE_AND_WAIT64_SHARED : UL_COMPARE_AND_WAIT_SHARED) |
-                  ULF_WAKE_ALL | ULF_NO_ERRNO, shm, 0 );
+    if (release && heat_skip_wake( shm_idx, &((struct semaphore *)shm)->refcount ))
+        ret = -ENOENT;
+    else if (release && (heat_mode & HEAT_WAKE_ONE))
+    {
+        /* at most one thread for each count released, until a call finds no waiter */
+        do
+        {
+            ret = __ulock_wake( UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, shm, 0 );
+            heat_count( ret == -ENOENT ? HC_WAKE_NONE : HC_WAKE_ONE );
+        } while (--release && ret != -ENOENT);
+    }
+    else
+    {
+        ret = __ulock_wake( (is_event( shm ) ? UL_COMPARE_AND_WAIT64_SHARED : UL_COMPARE_AND_WAIT_SHARED) |
+                            ULF_WAKE_ALL | ULF_NO_ERRNO, shm, 0 );
+        if (ret == -ENOENT) heat_count( HC_WAKE_NONE );
+    }
 
     if (!__atomic_load_n( &event_obj->multiple_waiters, __ATOMIC_SEQ_CST ))
         return;
@@ -1232,7 +1258,8 @@ NTSTATUS msync_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
             return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
         }
     } while (__sync_val_compare_and_swap( &semaphore->count, current, count + current ) != current);
-    signal_all( (void *)semaphore, obj );
+    heat_count( HC_RELEASE );
+    signal_all( (void *)semaphore, obj, count );
     allow_signals( data );
 
     if (prev_count) *prev_count = current;
@@ -1262,7 +1289,7 @@ NTSTATUS msync_set_event_obj( int obj, LONG *prev_state )
         if (msync_set_keeps_state( state )) break;
         new = is_auto_event( event ) ? msync_set_auto_event( state ) : msync_set_manual_event( state );
     } while (new != state && !change_event_state( event, &state, new ));
-    if (new != state) signal_all( (void *)event, obj );
+    if (new != state) signal_all( (void *)event, obj, 0 );
     allow_signals( data );
 
     if (prev_state) *prev_state = state & MSYNC_EVENT_SIGNALED;
@@ -1320,13 +1347,13 @@ NTSTATUS msync_pulse_event_obj( int obj, LONG *prev_state )
 
         do pulse = !(state & MSYNC_EVENT_SIGNALED) && msync_event_waiters( state ) > msync_event_releases( state );
         while (!change_event_state( event, &state, msync_reset_auto_event( state, pulse ) ));
-        if (pulse) signal_all( (void *)event, obj );
+        if (pulse) signal_all( (void *)event, obj, 0 );
         current = state & MSYNC_EVENT_SIGNALED;
     }
     else if (!(current = __atomic_exchange_n( &event->signaled, 0, __ATOMIC_SEQ_CST )))
     {
         __atomic_add_fetch( &event->pulse, 1, __ATOMIC_SEQ_CST );
-        signal_all( (void *)event, obj );
+        signal_all( (void *)event, obj, 0 );
     }
     allow_signals( data );
 
@@ -1353,7 +1380,7 @@ NTSTATUS msync_release_mutex_obj( int obj, LONG *prev_count )
 
     defer_signals( data );
     count = add_mutex_count( mutex, GetCurrentThreadId(), -1 );
-    if (!count) signal_all( (void *)mutex, obj );
+    if (!count) signal_all( (void *)mutex, obj, 0 );
     allow_signals( data );
 
     if (count < 0) return STATUS_MUTANT_NOT_OWNED;
@@ -1461,6 +1488,8 @@ static NTSTATUS wait_objs( const DWORD count, const int *objs, void **objs_shm, 
 
     if (wait_any || count <= 1)
     {
+        BOOL woken = FALSE;
+
         while (1)
         {
             /* Try to grab anything. */
@@ -1524,6 +1553,7 @@ static NTSTATUS wait_objs( const DWORD count, const int *objs, void **objs_shm, 
 
             /* Looks like everything is contended, so wait. */
 
+            if (woken) heat_count( HC_SPURIOUS );
             if (timeout && !timeout->QuadPart)
             {
                 /* Unlike esync, we already know that we've timed out, so we
@@ -1540,6 +1570,7 @@ static NTSTATUS wait_objs( const DWORD count, const int *objs, void **objs_shm, 
                                            timeout ? &end : NULL, current_tid );
 
             if (ret == STATUS_TIMEOUT) return STATUS_TIMEOUT;
+            if ((woken = (ret == STATUS_SUCCESS))) heat_count( HC_WOKEN );
         } /* while (1) */
     }
     else
@@ -1605,6 +1636,12 @@ tryagain:
                         if (status != STATUS_PENDING)
                             break;
                     }
+                    /* WINE_HEAT_WAKE=one: a release wakes only as many threads as its count, and
+                     * this one was woken without taking the count: pass the wake on, so a single
+                     * waiter on the same semaphore doesn't miss it. */
+                    if (status == STATUS_SUCCESS && (heat_mode & HEAT_WAKE_ONE) &&
+                        ((struct semaphore *)objs_shm[i])->msync_type == MSYNC_SEMAPHORE)
+                        __ulock_wake( UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, objs_shm[i], 0 );
                 }
 
                 if (status == STATUS_TIMEOUT) return STATUS_TIMEOUT;
@@ -1708,7 +1745,7 @@ tooslow:
                         break;
                     /* a thread may have started to wait on it since */
                     if (change_mutex_state( objs_shm[i], &state, abandoned & ((uint64_t)1 << i) ? mutex_state( ~0, 0 ) : 0 ))
-                        signal_all( objs_shm[i], objs[i] );
+                        signal_all( objs_shm[i], objs[i], 0 );
                     break;
                 }
                 case MSYNC_SEMAPHORE:
@@ -1720,7 +1757,7 @@ tooslow:
                     while (current < semaphore->max &&
                            !__atomic_compare_exchange_n( &semaphore->count, &current, current + 1,
                                                          0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST )) {}
-                    signal_all( semaphore, objs[i] );
+                    signal_all( semaphore, objs[i], 0 );
                     break;
                 }
                 case MSYNC_AUTO_EVENT:
