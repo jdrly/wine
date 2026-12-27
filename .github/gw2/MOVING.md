@@ -18,7 +18,7 @@ read its version string, as the workflow's "Stage" step does with my build:
 strings -a wine/lib/wine/aarch64-unix/ntdll.so | grep -oE 'wine-[0-9]+\.[0-9]+(-rc[0-9]+)?-[0-9]+-g[0-9a-f]+'
 ```
 
-`wine-12.0-rc2-99-gba2c1c0c41e` means athei/wine `ba2c1c0c41e`.
+`wine-12.0-rc3-185-g5f1357d9069` means athei/wine `5f1357d9069`.
 Since Mach9 0.8.0 the installed Wine tree lives at `wine/wine.app/Contents/SharedSupport/wine`
 with `wine/bin`, `wine/lib` and `wine/share` as symlinks into it, so selective `tar -xf`
 extracts `wine/wine.app/Contents/SharedSupport/wine/lib/wine/...` with `--strip-components 5`.
@@ -77,7 +77,7 @@ first table of `UPSTREAM.md` as the list of hooks to carry over. Then each of th
 - The tests that have to fail under the engine's own file, on a bug my file fixes: `engine_bugs` in
   `tests/gw2/matrix.zsh`, and the tests in `winemac.zsh`, `ntdll.zsh`, `mmdevapi.zsh`, `d3dx9.zsh` and `steamclient.zsh` beside it
   that run a program under the tree `engine` and expect it to fail. For every fix the
-  new base has, that run passes now, so it goes. At 0.4.0 that was modeset.exe (#159) and attach.exe (#174). A step left
+  new base has, that run passes now, so it goes. At 0.4.0 that was modeset.exe (#159) and attach.exe (#174), at 0.9.0 mutexall.exe (#44) and putback.exe (#219). A step left
   testing only code the new base has goes too: both steps, with their programs, went in #323.
 - Hooks that applied without a conflict into code athei changed. Read his diff of every file in
   the first table of `UPSTREAM.md`. At 0.4.0 his remote layers became views a client surface can be
@@ -100,11 +100,11 @@ replay it too: athei's old commits and mine on them. The next move takes only my
 one, oldest first, and cherry-picks them onto the new commit:
 
 ```zsh
-git rev-list --reverse --no-merges 501796b0ed1..gw2-on-mac ^4e55fb228c0
+git rev-list --reverse --no-merges 5f1357d9069..gw2-on-mac ^c158b159626
 ```
 
-`501796b0ed1` is the base of 0.4.0 and `4e55fb228c0` the tip of the 0.3.1 line. A later move of
-this kind adds its own old tip to the `^` list.
+`5f1357d9069` is the base of 0.9.0 and `c158b159626` the tip of the 0.8.1 line, which reaches the
+older lines too. A later move of this kind puts its own two in their place.
 
 Since 2026-11-26 the series replaces this command: [`docs/gw2/SERIES.md`](../../docs/gw2/SERIES.md)
 gives each of these commits a topic. The next move builds the series again from that file against
@@ -151,8 +151,9 @@ decision first.
 
 Since 2026-12-25 it is Depot's `depot-macos-27` with Xcode 27.2, and the structural gate applies, since
 GitHub had no xcode-27 runner for me ([ADR 0040](../../docs/gw2/adr/0040-ci-runs-on-depot-macos-27.md)).
-A run of GitHub's copy, `gh workflow run gw2.yml --repo jdrly/wine --ref <branch>`, is on 0.8.1's own
-toolchain, xcode-27 with Xcode 27.2, and gets the strict gate.
+A run of GitHub's copy, `gh workflow run gw2.yml --repo jdrly/wine --ref <branch>`, is on the engine's
+runner, xcode-27, and gets the strict gate when `XCODE_VERSION` is the engine's too. It was for 0.8.1.
+Mach9 0.9.0 was built with Xcode 27.3's release candidate, so both get the structural gate now.
 
 Until 2026-11-12 it ran on macos-26 with Xcode 26.6, and my build of the engine's commit was the
 engine's ntdll.so and winemac.so byte for byte in the header, every section of every loaded
