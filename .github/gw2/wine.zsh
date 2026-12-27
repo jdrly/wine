@@ -1,8 +1,8 @@
 #!/bin/zsh
 # gw2 (jdrly/gw2-on-mac#40, #57, #61, #387, #501): build dlls/ntdll/ntdll.so, dlls/winemac.drv/winemac.so,
 # dlls/win32u/win32u.so and the ARM64X dlls/mmdevapi/aarch64-windows/mmdevapi.dll and
-# dlls/d3dx9_43/aarch64-windows/d3dx9_43.dll (docs/gw2/adr/0036) the way Mach9 0.8.1's CI built the
-# engine's (athei/mach9 at v0.8.1: bin/build-wine.sh, bin/lib/profile.sh, .github/workflows/release.yml),
+# dlls/d3dx9_43/aarch64-windows/d3dx9_43.dll (docs/gw2/adr/0036) the way Mach9 0.9.0's CI built the
+# engine's (athei/mach9 at v0.9.0: bin/build-wine.sh, bin/lib/profile.sh, .github/workflows/release.yml),
 # and, when it is named, my own gw2steamclient.dll and .so (docs/gw2/adr/0037), which the engine lacks.
 #
 #   wine.zsh prepare <commit>    check $SRC out at <commit> and give it its Wine release tag
@@ -25,7 +25,7 @@
 # Vulkan are on without their libraries: of what they set, win32u.so needs only the names it loads
 # EGL and Vulkan by (SONAME_LIBEGL, SONAME_LIBVULKAN), and FreeType's (SONAME_LIBFREETYPE). Mach9
 # found the three in its Mesa build and Homebrew and then rewrote them in config.h to the bundle's
-# paths (athei/mach9 at v0.8.1, bin/build-wine.sh: patch_sonames). Here configure's cache variables
+# paths (athei/mach9 at v0.9.0, bin/build-wine.sh: patch_sonames). Here configure's cache variables
 # give it those paths, so it never links against the libraries, and configure below checks
 # config.h for them. FreeType's headers are Homebrew's, as Mach9's were (2.15.0 in its release
 # run). The baseline compare in .depot/workflows/gw2.yml decides whether that holds.
@@ -63,7 +63,7 @@ prepare() {
     git -C "$SRC" fetch --quiet --no-tags https://github.com/wine-mirror/wine \
       "refs/tags/wine-${version}:refs/tags/wine-${version}"
   fi
-  # The engine's string has 11 digits of the commit (wine-12.0-rc2-99-gba2c1c0c41e). git picks the
+  # The engine's string has 11 digits of the commit (wine-12.0-rc3-185-g5f1357d9069). git picks the
   # length from the repository's object count, which isn't the same in my fork as in athei's.
   git -C "$SRC" config core.abbrev 11
   git -C "$SRC" describe HEAD

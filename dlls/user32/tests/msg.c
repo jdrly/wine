@@ -6389,6 +6389,252 @@ static void test_setwindowpos(void)
     DestroyWindow(hwnd);
 }
 
+static HWND show_mouse_hwnd;
+static UINT show_mouse_moves, show_mouse_other_moves, show_mouse_other_cursor, show_mouse_raw, show_mouse_hook;
+static POINT show_mouse_pos;
+
+static LRESULT WINAPI show_mouse_proc( HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam )
+{
+    switch (message)
+    {
+    case WM_MOUSEMOVE:
+        show_mouse_pos.x = (short)LOWORD(lparam);
+        show_mouse_pos.y = (short)HIWORD(lparam);
+        ClientToScreen( hwnd, &show_mouse_pos );
+        if (hwnd == show_mouse_hwnd) show_mouse_moves++;
+        else show_mouse_other_moves++;
+        break;
+    case WM_NCMOUSEMOVE:
+        if (hwnd == show_mouse_hwnd) show_mouse_moves++;
+        else show_mouse_other_moves++;
+        break;
+    case WM_SETCURSOR:
+        if (hwnd != show_mouse_hwnd) show_mouse_other_cursor++;
+        break;
+    case WM_INPUT:
+        show_mouse_raw++;
+        break;
+    }
+    return DefWindowProcA( hwnd, message, wparam, lparam );
+}
+
+static LRESULT CALLBACK show_mouse_hook_proc( int code, WPARAM wparam, LPARAM lparam )
+{
+    if (code == HC_ACTION) show_mouse_hook++;
+    return CallNextHookEx( 0, code, wparam, lparam );
+}
+
+/* a window that is shown and activated under a cursor at rest gets a WM_MOUSEMOVE, no other window does */
+static void test_show_window_mouse(void)
+{
+    static const struct
+    {
+        const char *name;
+        DWORD style, ex_style;
+        int x;
+        int cmd;
+        BOOL child, below, capture, hide_cursor, twice, moves, any;
+    }
+    tests[] =
+    {
+        /* documented: Windows sends a mouse move when a window is shown under the cursor
+         * https://devblogs.microsoft.com/oldnewthing/20031001-00/?p=42343 */
+        { "popup",             WS_POPUP, 0, 50, SW_SHOW, .moves = TRUE },
+        { "created visible",   WS_POPUP | WS_VISIBLE, 0, 50, SW_SHOW, .moves = TRUE },
+        { "hidden cursor",     WS_POPUP, 0, 50, SW_SHOW, .hide_cursor = TRUE, .moves = TRUE },
+        { "layered",           WS_POPUP, WS_EX_LAYERED, 50, SW_SHOW, .moves = TRUE },
+        /* what Wine does, not checked on Windows */
+        { "beside the cursor", WS_POPUP, 0, 160, SW_SHOW },
+        { "below a window",    WS_POPUP, 0, 50, SW_SHOW, .below = TRUE },
+        { "layered transparent", WS_POPUP, WS_EX_LAYERED | WS_EX_TRANSPARENT, 50, SW_SHOW },
+        { "transparent",       WS_POPUP, WS_EX_TRANSPARENT, 50, SW_SHOW },
+        { "captured mouse",    WS_POPUP, 0, 50, SW_SHOW, .capture = TRUE },
+        { "hidden cursor, captured mouse", WS_POPUP, 0, 50, SW_SHOW, .capture = TRUE, .hide_cursor = TRUE },
+        { "shown twice",       WS_POPUP, 0, 50, SW_SHOW, .twice = TRUE, .moves = TRUE },
+        { "child beside",      WS_CHILD, 0, 160, SW_SHOW, .child = TRUE },
+        /* Wine sends none as its tooltips and menus act on any move, Windows may send one */
+        { "SW_SHOWNA",         WS_POPUP, 0, 50, SW_SHOWNA, .any = TRUE },
+        { "SW_SHOWNOACTIVATE", WS_POPUP, 0, 50, SW_SHOWNOACTIVATE, .any = TRUE },
+        { "child",             WS_CHILD, 0, 50, SW_SHOW, .child = TRUE, .any = TRUE },
+    };
+    RAWINPUTDEVICE device = { .usUsagePage = 1, .usUsage = 2 };
+    LASTINPUTINFO before = { .cbSize = sizeof(before) }, after = { .cbSize = sizeof(after) };
+    WNDCLASSA cls = { .lpfnWndProc = show_mouse_proc, .lpszClassName = "ShowMouseClass" };
+    POINT old_pos, pos;
+    HWND back, hwnd;
+    HHOOK hook;
+    UINT i;
+
+    cls.hInstance = GetModuleHandleA( 0 );
+    cls.hCursor = LoadCursorA( 0, (LPCSTR)IDC_ARROW );
+    RegisterClassA( &cls );
+    GetCursorPos( &old_pos );
+
+    back = CreateWindowExA( WS_EX_TOPMOST, "ShowMouseClass", "back", WS_POPUP | WS_VISIBLE,
+                            200, 200, 300, 300, 0, 0, 0, NULL );
+    ok( !!back, "CreateWindowEx failed, error %lu\n", GetLastError() );
+    SetForegroundWindow( back );
+    SetCursorPos( 300, 300 );
+    flush_events();
+
+    device.hwndTarget = back;
+    ok( RegisterRawInputDevices( &device, 1, sizeof(device) ), "RegisterRawInputDevices failed\n" );
+    hook = SetWindowsHookExA( WH_MOUSE_LL, show_mouse_hook_proc, GetModuleHandleA( 0 ), 0 );
+    ok( !!hook, "SetWindowsHookEx failed, error %lu\n", GetLastError() );
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        int offset = tests[i].child ? 0 : 200;
+
+        winetest_push_context( "%s", tests[i].name );
+        if (tests[i].capture) SetCapture( back );
+        if (tests[i].hide_cursor) ShowCursor( FALSE );
+        flush_events();
+        Sleep( 20 );
+
+        show_mouse_moves = show_mouse_other_moves = show_mouse_raw = show_mouse_hook = 0;
+        GetLastInputInfo( &before );
+
+        hwnd = CreateWindowExA( tests[i].ex_style | (tests[i].child || tests[i].below ? 0 : WS_EX_TOPMOST),
+                                "ShowMouseClass", "test", tests[i].style, offset + tests[i].x, offset + 50,
+                                100, 100, tests[i].child ? back : 0, 0, 0, NULL );
+        ok( !!hwnd, "CreateWindowEx failed, error %lu\n", GetLastError() );
+        if (tests[i].ex_style & WS_EX_LAYERED) SetLayeredWindowAttributes( hwnd, 0, 255, LWA_ALPHA );
+        show_mouse_hwnd = hwnd;
+        ShowWindow( hwnd, tests[i].cmd );
+        if (tests[i].twice)
+        {
+            ShowWindow( hwnd, SW_HIDE );
+            ShowWindow( hwnd, tests[i].cmd );
+        }
+        GetLastInputInfo( &after );
+        flush_events();
+
+        if (tests[i].moves)
+        {
+            ok( show_mouse_moves >= 1, "got no mouse move\n" );
+            /* what Wine does, Windows may send more */
+            ok( show_mouse_moves == 1, "got %u mouse moves\n", show_mouse_moves );
+            ok( show_mouse_pos.x == 300 && show_mouse_pos.y == 300, "got position %s\n",
+                wine_dbgstr_point( &show_mouse_pos ) );
+            /* What Wine does, not checked on Windows. Only for the windows that get a move, as the
+             * time can change without one: it does for the layered transparent window. */
+            ok( after.dwTime == before.dwTime, "the last input time changed\n" );
+        }
+        else ok( !show_mouse_moves || broken( tests[i].any ), "got %u mouse moves\n", show_mouse_moves );
+
+        /* what Wine does, not checked on Windows */
+        ok( !show_mouse_other_moves, "the window behind got %u mouse moves\n", show_mouse_other_moves );
+        ok( !show_mouse_raw, "got %u raw inputs\n", show_mouse_raw );
+        ok( !show_mouse_hook, "got %u hook calls\n", show_mouse_hook );
+        GetCursorPos( &pos );
+        ok( pos.x == 300 && pos.y == 300, "got cursor position %s\n", wine_dbgstr_point( &pos ) );
+
+        if (tests[i].hide_cursor)
+        {
+            CURSORINFO info = { .cbSize = sizeof(info) };
+
+            ok( GetCursorInfo( &info ), "GetCursorInfo failed, error %lu\n", GetLastError() );
+            ok( !(info.flags & CURSOR_SHOWING), "the cursor is shown\n" );
+            ShowCursor( TRUE );
+        }
+        if (tests[i].capture) ReleaseCapture();
+        DestroyWindow( hwnd );
+        winetest_pop_context();
+    }
+
+    UnhookWindowsHookEx( hook );
+    device.dwFlags = RIDEV_REMOVE;
+    device.hwndTarget = 0;
+    RegisterRawInputDevices( &device, 1, sizeof(device) );
+    DestroyWindow( back );
+    SetCursorPos( old_pos.x, old_pos.y );
+    flush_events();
+    UnregisterClassA( "ShowMouseClass", cls.hInstance );
+}
+
+enum hide_mouse_way
+{
+    HIDE_BY_SHOWWINDOW,
+    HIDE_BY_DESTROY,
+    HIDE_BY_THREAD_EXIT,
+};
+
+static HANDLE hide_mouse_shown, hide_mouse_go;
+
+static DWORD WINAPI hide_mouse_thread( void *arg )
+{
+    enum hide_mouse_way way = (ULONG_PTR)arg;
+    HWND hwnd;
+
+    hwnd = CreateWindowExA( WS_EX_TOPMOST, "ShowMouseClass", "splash", WS_POPUP, 250, 250, 100, 100, 0, 0, 0, NULL );
+    ok( !!hwnd, "CreateWindowEx failed, error %lu\n", GetLastError() );
+    show_mouse_hwnd = hwnd;
+    ShowWindow( hwnd, SW_SHOW );
+    flush_events();
+    SetEvent( hide_mouse_shown );
+    WaitForSingleObject( hide_mouse_go, 5000 );
+
+    if (way == HIDE_BY_SHOWWINDOW) ShowWindow( hwnd, SW_HIDE );
+    if (way == HIDE_BY_DESTROY) DestroyWindow( hwnd );
+    if (way != HIDE_BY_THREAD_EXIT) flush_events();
+    return 0;
+}
+
+/* the window behind gets the cursor back when a window of another thread is gone */
+static void test_hide_window_mouse(void)
+{
+    static const char * const names[] = { "hidden", "destroyed", "thread exit" };
+    WNDCLASSA cls = { .lpfnWndProc = show_mouse_proc, .lpszClassName = "ShowMouseClass" };
+    HANDLE thread;
+    POINT old_pos;
+    HWND back;
+    UINT i;
+
+    cls.hInstance = GetModuleHandleA( 0 );
+    cls.hCursor = LoadCursorA( 0, (LPCSTR)IDC_ARROW );
+    RegisterClassA( &cls );
+    GetCursorPos( &old_pos );
+    hide_mouse_shown = CreateEventA( NULL, FALSE, FALSE, NULL );
+    hide_mouse_go = CreateEventA( NULL, FALSE, FALSE, NULL );
+
+    back = CreateWindowExA( WS_EX_TOPMOST, "ShowMouseClass", "back", WS_POPUP | WS_VISIBLE,
+                            200, 200, 300, 300, 0, 0, 0, NULL );
+    ok( !!back, "CreateWindowEx failed, error %lu\n", GetLastError() );
+    SetForegroundWindow( back );
+    SetCursorPos( 300, 300 );
+    flush_events();
+
+    for (i = 0; i < ARRAY_SIZE(names); i++)
+    {
+        winetest_push_context( "%s", names[i] );
+        show_mouse_moves = 0;
+        thread = CreateThread( NULL, 0, hide_mouse_thread, (void *)(ULONG_PTR)i, 0, NULL );
+        while (MsgWaitForMultipleObjects( 1, &hide_mouse_shown, FALSE, 5000, QS_ALLINPUT ) == WAIT_OBJECT_0 + 1)
+            flush_events();
+        flush_events();
+        ok( show_mouse_moves == 1, "got %u mouse moves\n", show_mouse_moves );
+
+        show_mouse_other_moves = show_mouse_other_cursor = 0;
+        SetEvent( hide_mouse_go );
+        while (MsgWaitForMultipleObjects( 1, &thread, FALSE, 5000, QS_ALLINPUT ) == WAIT_OBJECT_0 + 1)
+            flush_events();
+        flush_events();
+        /* documented for a hidden window, see test_show_window_mouse */
+        ok( show_mouse_other_moves, "the window behind got no mouse move\n" );
+        ok( show_mouse_other_cursor, "the window behind got no WM_SETCURSOR\n" );
+        CloseHandle( thread );
+        winetest_pop_context();
+    }
+
+    DestroyWindow( back );
+    CloseHandle( hide_mouse_shown );
+    CloseHandle( hide_mouse_go );
+    SetCursorPos( old_pos.x, old_pos.y );
+    flush_events();
+    UnregisterClassA( "ShowMouseClass", cls.hInstance );
+}
+
 static void invisible_parent_tests(void)
 {
     HWND hparent, hchild;
@@ -17404,6 +17650,219 @@ static void test_unicode_wm_char(void)
     ActivateKeyboardLayout( hkl_orig, 0 );
 }
 
+static WNDPROC ansi_subclass_old_proc;
+static WPARAM ansi_subclass_ansi[4], ansi_subclass_unicode[4];
+static UINT ansi_subclass_ansi_count, ansi_subclass_unicode_count;
+static WPARAM ansi_subclass_replace;
+static WCHAR ansi_subclass_nested;
+static const char *const *ansi_subclass_bytes;
+
+static LRESULT WINAPI ansi_subclass_procW( HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam )
+{
+    if ((message == WM_CHAR || message == WM_IME_CHAR) &&
+        ansi_subclass_unicode_count < ARRAY_SIZE(ansi_subclass_unicode))
+        ansi_subclass_unicode[ansi_subclass_unicode_count++] = wparam;
+    return DefWindowProcW( hwnd, message, wparam, lparam );
+}
+
+static LRESULT WINAPI ansi_subclass_procA( HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam )
+{
+    if ((message == WM_CHAR || message == WM_IME_CHAR) &&
+        ansi_subclass_ansi_count < ARRAY_SIZE(ansi_subclass_ansi))
+    {
+        WCHAR nested = ansi_subclass_nested;
+
+        if (ansi_subclass_bytes)
+        {
+            const char *byte = ansi_subclass_bytes[ansi_subclass_ansi_count++];
+            while (*byte) CallWindowProcA( ansi_subclass_old_proc, hwnd, message, (BYTE)*byte++, lparam );
+            return 0;
+        }
+
+        ansi_subclass_ansi[ansi_subclass_ansi_count++] = wparam;
+        ansi_subclass_nested = 0;
+        if (nested) SendMessageW( hwnd, message, nested, lparam );
+        if (ansi_subclass_replace) wparam = ansi_subclass_replace;
+    }
+    return CallWindowProcA( ansi_subclass_old_proc, hwnd, message, wparam, lparam );
+}
+
+static void ansi_subclass_reset(void)
+{
+    ansi_subclass_ansi_count = ansi_subclass_unicode_count = 0;
+}
+
+/* An ANSI window procedure that doesn't pass on both bytes of a DBCS character as they are. */
+static void test_ansi_subclass_dbcs( HWND hwnd )
+{
+    static const struct
+    {
+        const char *name;
+        WCHAR       ch;        /* sent before an 'x' */
+        const char *bytes[2];  /* passed on when the procedure gets the first and the second byte */
+        WCHAR       expect[4];
+    }
+    tests[] =
+    {
+        { "unchanged",               0xff21, { "\x82", "\x60" }, { 0xff21, 'x' }},
+        { "unchanged, equal bytes",  0xff1d, { "\x81", "\x81" }, { 0xff1d, 'x' }},
+        { "lead byte changed",       0xff21, { "\x83", "\x60" }, { 0x30c1, 'x' }},
+        { "lead byte to single",     0xff21, { "a", "\x60" },    { 'a', '`', 'x' }},
+        { "trail byte changed",      0xff21, { "\x82", "\x81" }, { 0xff41, 'x' }},
+        { "lead byte swallowed",     0x8868, { "", "\x5c" },     { '\\', 'x' }},
+        { "trail byte swallowed",    0xff21, { "\x82", "" },     { 0xff39 }},
+        { "held back",               0xff21, { "", "\x82\x60" }, { 0xff21, 'x' }},
+        { "held back, equal bytes",  0xff1d, { "", "\x81\x81" }, { 0xff1d, 'x' }},
+        { "swapped",                 0xff21, { "", "\x60\x82" }, { '`', 0xff39 }},
+        { "lead byte twice",         0xff21, { "\x82\x82", "\x60" }, { 0xff42, '`', 'x' }},
+        { "single byte between",     0xff21, { "\x82y", "\x60" }, { 0xff3a, '`', 'x' }},
+    };
+    UINT i, j;
+
+    if (!winetest_platform_is_wine || get_input_codepage() != 932 || GetACP() != 932)
+    {
+        skip( "Skipping test of DBCS characters in Wine, it needs code page 932\n" );
+        return;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        winetest_push_context( "%s", tests[i].name );
+        ansi_subclass_reset();
+        ansi_subclass_bytes = tests[i].bytes;
+        SendMessageW( hwnd, WM_CHAR, tests[i].ch, 1 );
+        ansi_subclass_bytes = NULL;
+        ok( ansi_subclass_ansi_count == 2, "got %u messages\n", ansi_subclass_ansi_count );
+        SendMessageW( hwnd, WM_CHAR, 'x', 1 );
+
+        for (j = 0; j < ansi_subclass_unicode_count; j++)
+            ok( ansi_subclass_unicode[j] == tests[i].expect[j], "%u: got %#Ix\n", j, ansi_subclass_unicode[j] );
+        ok( j == ARRAY_SIZE(tests[i].expect) || !tests[i].expect[j], "got %u characters\n", j );
+        winetest_pop_context();
+    }
+
+    /* a WM_IME_CHAR has both bytes, so it has nothing to do with a pending lead byte */
+    ansi_subclass_reset();
+    CallWindowProcA( ansi_subclass_old_proc, hwnd, WM_CHAR, 0x82, 1 );
+    SendMessageW( hwnd, WM_IME_CHAR, 0x1ebf, 1 );
+    CallWindowProcA( ansi_subclass_old_proc, hwnd, WM_CHAR, 0x60, 1 );
+    ok( ansi_subclass_unicode_count == 2, "got %u messages\n", ansi_subclass_unicode_count );
+    ok( ansi_subclass_unicode[0] == 0x1ebf, "got %#Ix\n", ansi_subclass_unicode[0] );
+    ok( ansi_subclass_unicode[1] == 0xff21, "got %#Ix\n", ansi_subclass_unicode[1] );
+    flush_events();
+}
+
+/* characters sent to a Unicode window that is subclassed with an ANSI window procedure */
+static void test_ansi_subclass_wm_char(void)
+{
+    static const WCHAR chars[] = { 'x', 0x00ea, 0x20ac, 0x0103, 0x1ebf, 0x65e5, 0xd83d, 0xde00 };
+    static const UINT messages[] = { WM_CHAR, WM_IME_CHAR };
+    WNDCLASSW cls = { .lpfnWndProc = ansi_subclass_procW, .lpszClassName = L"AnsiSubclassClass" };
+    DWORD cp = get_input_codepage();
+    UINT i, j;
+    HWND hwnd;
+    BOOL ret;
+    MSG msg;
+
+    cls.hInstance = GetModuleHandleW( NULL );
+    RegisterClassW( &cls );
+    hwnd = CreateWindowW( L"AnsiSubclassClass", NULL, WS_OVERLAPPEDWINDOW, 100, 100, 200, 200, 0, 0, 0, NULL );
+    ok( !!hwnd, "CreateWindow failed, error %lu\n", GetLastError() );
+    ok( IsWindowUnicode( hwnd ), "the window is not Unicode\n" );
+    ansi_subclass_old_proc = (WNDPROC)SetWindowLongPtrA( hwnd, GWLP_WNDPROC, (LONG_PTR)ansi_subclass_procA );
+    ok( !IsWindowUnicode( hwnd ), "the subclassed window is Unicode\n" );
+    flush_events();
+
+    for (i = 0; i < ARRAY_SIZE(messages); i++)
+    {
+        for (j = 0; j < ARRAY_SIZE(chars); j++)
+        {
+            BYTE ch[2] = { 0 };
+            WCHAR back[2] = { 0 };
+            BOOL lossy;
+            int len;
+
+            winetest_push_context( "%s %04x", messages[i] == WM_CHAR ? "WM_CHAR" : "WM_IME_CHAR", chars[j] );
+            len = WideCharToMultiByte( cp, 0, &chars[j], 1, (char *)ch, 2, NULL, NULL );
+            MultiByteToWideChar( cp, 0, (char *)ch, len, back, 2 );
+            lossy = back[0] != chars[j];
+
+            /* documented: the ANSI procedure gets the character in the ANSI code page */
+            ansi_subclass_reset();
+            SendMessageW( hwnd, messages[i], chars[j], 1 );
+            if (messages[i] == WM_CHAR)
+            {
+                ok( ansi_subclass_ansi_count == len, "got %u messages\n", ansi_subclass_ansi_count );
+                ok( ansi_subclass_ansi[0] == ch[0], "got %#Ix\n", ansi_subclass_ansi[0] );
+                if (len == 2) ok( ansi_subclass_ansi[1] == ch[1], "got %#Ix\n", ansi_subclass_ansi[1] );
+            }
+            else
+            {
+                ok( ansi_subclass_ansi_count == 1, "got %u messages\n", ansi_subclass_ansi_count );
+                ok( ansi_subclass_ansi[0] == (len == 2 ? MAKEWORD( ch[1], ch[0] ) : ch[0]),
+                    "got %#Ix\n", ansi_subclass_ansi[0] );
+            }
+
+            /* What Wine does for a character that the ANSI code page does not have. Windows is only
+             * documented to convert it for the ANSI procedure, not checked there. */
+            ok( ansi_subclass_unicode_count == 1, "got %u messages\n", ansi_subclass_unicode_count );
+            ok( ansi_subclass_unicode[0] == chars[j] || broken( lossy ), "got %#Ix\n", ansi_subclass_unicode[0] );
+
+            ret = PeekMessageW( &msg, hwnd, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE );
+            if (messages[i] == WM_IME_CHAR)
+            {
+                /* DefWindowProcW posts a WM_CHAR, and no key message */
+                ok( ret, "got no message\n" );
+                ok( msg.message == WM_CHAR, "got message %#x\n", msg.message );
+                ok( msg.wParam == chars[j] || broken( lossy ), "got wparam %#Ix\n", msg.wParam );
+                ok( msg.lParam == 1, "got lparam %#Ix\n", msg.lParam );
+
+                ansi_subclass_reset();
+                DispatchMessageW( &msg );
+                ok( ansi_subclass_unicode_count == 1, "got %u messages\n", ansi_subclass_unicode_count );
+                ok( ansi_subclass_unicode[0] == chars[j] || broken( lossy ), "got %#Ix\n", ansi_subclass_unicode[0] );
+                ret = PeekMessageW( &msg, hwnd, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE );
+            }
+            ok( !ret, "got message %#x\n", msg.message );
+            winetest_pop_context();
+        }
+    }
+
+    /* a character that the ANSI procedure changes is converted */
+    ansi_subclass_reset();
+    ansi_subclass_replace = '!';
+    SendMessageW( hwnd, WM_CHAR, 0xd83d, 1 );
+    ansi_subclass_replace = 0;
+    ok( ansi_subclass_unicode_count == 1, "got %u messages\n", ansi_subclass_unicode_count );
+    ok( ansi_subclass_unicode[0] == '!', "got %#Ix\n", ansi_subclass_unicode[0] );
+
+    /* so is one that was ANSI from the start, with the value of the one before */
+    ansi_subclass_reset();
+    SendMessageW( hwnd, WM_CHAR, 0xd83d, 1 );
+    ok( ansi_subclass_ansi[0] == '?', "got %#Ix\n", ansi_subclass_ansi[0] );
+    ansi_subclass_reset();
+    SendMessageA( hwnd, WM_CHAR, '?', 1 );
+    CallWindowProcA( ansi_subclass_old_proc, hwnd, WM_CHAR, '?', 1 );
+    ok( ansi_subclass_unicode_count == 2, "got %u messages\n", ansi_subclass_unicode_count );
+    ok( ansi_subclass_unicode[0] == '?', "got %#Ix\n", ansi_subclass_unicode[0] );
+    ok( ansi_subclass_unicode[1] == '?', "got %#Ix\n", ansi_subclass_unicode[1] );
+
+    /* another character while the ANSI procedure handles the first one */
+    ansi_subclass_reset();
+    ansi_subclass_nested = 0xde00;
+    SendMessageW( hwnd, WM_CHAR, 0xd83d, 1 );
+    ok( ansi_subclass_ansi_count == 2, "got %u messages\n", ansi_subclass_ansi_count );
+    ok( ansi_subclass_unicode_count == 2, "got %u messages\n", ansi_subclass_unicode_count );
+    /* what Wine does, see above */
+    ok( ansi_subclass_unicode[0] == 0xde00 || broken( TRUE ), "got %#Ix\n", ansi_subclass_unicode[0] );
+    ok( ansi_subclass_unicode[1] == 0xd83d || broken( TRUE ), "got %#Ix\n", ansi_subclass_unicode[1] );
+
+    test_ansi_subclass_dbcs( hwnd );
+
+    DestroyWindow( hwnd );
+    UnregisterClassW( L"AnsiSubclassClass", cls.hInstance );
+}
+
 #define ID_LISTBOX 0x000f
 
 static const struct message wm_lb_setcursel_0[] =
@@ -21911,6 +22370,8 @@ START_TEST(msg)
     test_scrollwindowex();
     test_messages();
     test_setwindowpos();
+    test_show_window_mouse();
+    test_hide_window_mouse();
     test_showwindow();
     invisible_parent_tests();
     test_mdi_messages();
@@ -21964,6 +22425,7 @@ START_TEST(msg)
     test_nullCallback();
     test_dbcs_wm_char();
     test_unicode_wm_char();
+    test_ansi_subclass_wm_char();
     test_defwinproc();
     test_defwinproc_wm_print();
     test_desktop_winproc();

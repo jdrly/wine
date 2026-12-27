@@ -1573,8 +1573,12 @@ static inline BOOL stage_manager_enabled(void)
             maximized = state->maximized;
             [self adjustFeaturesForState];
 
+            /* Not before this request is done: the window's thread waits
+               for it without handling queries. */
             if (!maximized && [self inLiveResize] && !liveResizeForScreen)
-                [self sendResizeStartQuery];
+                OnMainThreadAsync(^{
+                    [self sendResizeStartQuery];
+                });
         }
 
         behavior = NSWindowCollectionBehaviorDefault;
@@ -2391,6 +2395,7 @@ static inline BOOL stage_manager_enabled(void)
         causing_becomeKeyWindow = self;
         [self makeKeyWindow];
         causing_becomeKeyWindow = nil;
+        [[WineApplicationController sharedController] reassertCursorSoon];
 
         /* Windows may have lost its foreground window while this was in
            flight, when the application was deactivated and reactivated for
@@ -3380,6 +3385,8 @@ static inline BOOL stage_manager_enabled(void)
 
         TRACE("win %p/%p\n", self.hwnd, self);
 
+        [controller reassertCursorSoon];
+
         /* A miniaturized window is never also ordered out for a minimize. */
         orderedOutForMinimize = FALSE;
         if (fullscreen && [self isOnActiveSpace])
@@ -4242,7 +4249,10 @@ void macdrv_dispose_view(WineContentView *view)
 {
 @autoreleasepool
 {
-    OnMainThread(^{
+    /* win32u holds its lock for client surfaces across this call.  A query
+       handler can run a window procedure that presents or waits for a
+       thread that does, which takes that lock. */
+    OnMainThreadWithoutQueries(^{
         NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
         WineWindow* window = (WineWindow*)[view window];
 
@@ -4434,7 +4444,8 @@ CAMetalLayer *macdrv_view_get_metal_layer(WineMetalView *view)
 
 void macdrv_view_release_metal_view(WineMetalView *view)
 {
-    OnMainThread(^{
+    /* see macdrv_dispose_view */
+    OnMainThreadWithoutQueries(^{
         [view removeFromSuperview];
         [view release];
     });
@@ -4563,15 +4574,12 @@ static void set_offscreen_layer_bounds(CAMetalLayer *layer, CGRect bounds)
         return nil;
     }
 
+    /* This is the renderer's thread, which has no run loop to commit the
+     * implicit transaction that making the layer and setting its properties
+     * opens. Left open, it keeps every layer the thread changes later. */
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     offscreen_layer = [[WineOffscreenMetalLayer alloc] init];
-    if (!offscreen_layer)
-    {
-        macdrv_release_metal_device(device);
-        device = NULL;
-        [self release];
-        return nil;
-    }
-
     offscreen_layer.device = (id<MTLDevice>)device;
     offscreen_layer.framebufferOnly = YES;
     offscreen_layer.magnificationFilter = kCAFilterNearest;
@@ -4579,6 +4587,14 @@ static void set_offscreen_layer_bounds(CAMetalLayer *layer, CGRect bounds)
     offscreen_layer.contentsScale = retina_on ? 2.0 : 1.0;
     [offscreen_layer setBounds:cgrect_mac_from_win(bounds)];
     [offscreen_layer setAnchorPoint:CGPointMake(0, 0)];
+    [CATransaction commit];
+    if (!offscreen_layer)
+    {
+        macdrv_release_metal_device(device);
+        device = NULL;
+        [self release];
+        return nil;
+    }
     if (follow) offscreen_layer->follow_hwnd = hwnd;
 
     /* Export the CAMetalLayer from the rendering process, then have the

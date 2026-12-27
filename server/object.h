@@ -261,13 +261,13 @@ extern struct keyed_event *create_keyed_event( struct object *root, struct unico
                                                unsigned int attr, const struct security_descriptor *sd );
 extern struct event *get_event_obj( struct process *process, obj_handle_t handle, unsigned int access );
 extern struct keyed_event *get_keyed_event_obj( struct process *process, obj_handle_t handle, unsigned int access );
+extern struct object *get_keyed_event_wait_sync( struct object *obj );
 extern void set_event( struct event *event );
 extern void reset_event( struct event *event );
 
 /* mutex functions */
 
 extern void abandon_mutexes( struct thread *thread );
-extern void abandon_d3dkmt_mutexes( struct thread *thread );
 
 /* in-process synchronization functions */
 
@@ -302,6 +302,7 @@ extern unsigned int supported_machines_count;
 extern unsigned short supported_machines[8];
 extern unsigned short native_machine;
 extern void init_registry(void);
+extern int create_windows_directories(void);
 extern void flush_registry(void);
 
 static inline int is_machine_32bit( unsigned short machine )

@@ -171,40 +171,64 @@ int send_client_mach_port( struct process *process, mach_port_t port, obj_handle
     return 0;
 }
 
-/* receive a mach port from a client process */
-static int receive_mach_port( struct process *process )
+static bool check_mach_sender( struct process *process, mach_port_t port, const audit_token_t *sender )
+{
+    mach_msg_type_number_t count = TASK_AUDIT_TOKEN_COUNT;
+    audit_token_t token;
+    int pid;
+
+    if (process->audit_token)
+        return !memcmp( sender, process->audit_token, sizeof(*sender) );
+
+    if (pid_for_task( port, &pid ) || pid != process->unix_pid)
+        return false;
+
+    if (task_info( port, TASK_AUDIT_TOKEN, (task_info_t)&token, &count ) || count != TASK_AUDIT_TOKEN_COUNT)
+        return false;
+
+    if (memcmp( sender, &token, sizeof(token) )) return false;
+
+    process->audit_token = memdup( &token, sizeof(token) );
+    return true;
+}
+
+/* receive a mach port from any client process */
+static int receive_mach_port(void)
 {
     struct
     {
         mach_msg_header_t           header;
         obj_handle_t                handle;
         unsigned int                tid;
-        mach_msg_trailer_t          trailer; /* only present on receive */
+        mach_msg_audit_trailer_t    trailer; /* only present on receive */
     } msg;
     struct thread *thread;
     mach_msg_return_t ret;
     mach_port_t port;
 
-    msg.header.msgh_bits        = 0;
-    msg.header.msgh_size        = sizeof(msg);
-    msg.header.msgh_remote_port = MACH_PORT_NULL;
-    msg.header.msgh_local_port  = server_mach_port;
+    ret = mach_msg( &msg.header, MACH_RCV_MSG | MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT),
+                    0, sizeof(msg), server_mach_port, 0, 0 );
 
-    if ((ret = mach_msg_receive( &msg.header )) != MACH_MSG_SUCCESS)
+    if (ret != MACH_MSG_SUCCESS)
     {
-        fprintf( stderr, "Protocol error: process %04x: ret 0x%08x", process->id, ret );
-        kill_process( process, 1 );
+        mach_set_error( ret );
         return -1;
     }
 
     /* if anything in the message is invalid, ignore it */
-    if (msg.header.msgh_size != offsetof(typeof(msg), trailer)) return 0;
-    if (!MACH_PORT_VALID(port = msg.header.msgh_remote_port)) return 0;
-
-    if (!(thread = get_thread_from_id( msg.tid )) || thread->process != process || thread->state == TERMINATED)
+    if (msg.header.msgh_size != offsetof(typeof(msg), trailer) ||
+        msg.trailer.msgh_trailer_size < sizeof(msg.trailer) ||
+        !MACH_PORT_VALID(port = msg.header.msgh_remote_port))
     {
-        if (debug_level) fprintf( stderr, "%04x: *port* %d <- %d bad thread id\n", msg.tid, msg.handle, port );
-        mach_port_deallocate( mach_task_self(), port );
+        mach_msg_destroy( &msg.header );
+        return 0;
+    }
+
+    if (!(thread = get_thread_from_id( msg.tid )) || thread->state == TERMINATED ||
+        !check_mach_sender( thread->process, port, &msg.trailer.msgh_audit ))
+    {
+        if (debug_level) fprintf( stderr, "%04x: *port* %d <- %d invalid sender\n", msg.tid, msg.handle, port );
+        mach_msg_destroy( &msg.header );
     }
     else
     {
@@ -234,9 +258,10 @@ mach_port_t thread_get_inflight_mach_port( struct thread *thread, mach_port_t cl
         {
             mach_port_t ret = port->server;
             clear_inflight_port( port );
+            clear_error();
             return ret;
         }
-    } while (!receive_mach_port( thread->process ));  /* in case it is still in the socket buffer */
+    } while (!receive_mach_port());  /* in case it is still in the socket buffer */
     return MACH_PORT_NULL;
 }
 
@@ -254,18 +279,8 @@ void thread_clear_mach_ports( struct thread *thread )
 /* initialize the per-process tracing mechanism */
 void init_process_tracing( struct process *process )
 {
-    struct thread *thread;
-    int pid;
-
     process->process_port = thread_get_inflight_mach_port( current, 1 );
     process->message_port = thread_get_inflight_mach_port( current, 2 );
-
-    if (pid_for_task( process->process_port, &pid ) || !(thread = get_thread_from_pid( pid )) || thread->process != process)
-    {
-        fprintf( stderr, "Protocol error: process %04x: invalid process port %d", process->id, process->process_port );
-        kill_process( process, 1 );
-        return;
-    }
 
     /* On Mach thread priorities depend on having the process port available, so
      * reapply all thread priorities here after process tracing is initialized */
@@ -275,6 +290,8 @@ void init_process_tracing( struct process *process )
 /* terminate the per-process tracing mechanism */
 void finish_process_tracing( struct process *process )
 {
+    free( process->audit_token );
+    process->audit_token = NULL;
     if (process->process_port)
     {
         mach_port_deallocate( mach_task_self(), process->process_port );
@@ -531,9 +548,20 @@ int read_process_memory( struct process *process, client_ptr_t ptr, data_size_t 
     return (ret == KERN_SUCCESS);
 }
 
+/* Drop the old code of a written range from the instruction caches. The client cannot do that for
+ * another process, and a new page protection does not do it either. */
+static void flush_instruction_cache( mach_port_t process_port, mach_vm_address_t addr, mach_vm_size_t size )
+{
+#ifdef __aarch64__
+    vm_machine_attribute_val_t value = MATTR_VAL_ICACHE_FLUSH;
+
+    mach_vm_machine_attribute( process_port, addr, size, MATTR_CACHE, &value );
+#endif
+}
+
 /* write data to a process memory space */
 int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, const char *src,
-                          data_size_t *written )
+                          int exec_write, data_size_t *written )
 {
     kern_return_t ret;
     mach_port_t process_port = process->process_port;
@@ -561,6 +589,7 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
     memcpy( (void *)data, src, size );
 
     ret = mach_vm_write( process_port, (mach_vm_address_t)ptr, data, (mach_msg_type_number_t)size );
+    if (ret == KERN_SUCCESS) flush_instruction_cache( process_port, (mach_vm_address_t)ptr, size );
 
     /*
      * On arm64 macOS, enabling execute permission for a memory region automatically disables write
@@ -599,8 +628,9 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
          * FIXME: Rosetta can turn RWX pages into R-X pages during execution.
          * For now we will just have to ignore failures due to the wrong
          * protection here.
+         * A native ARM64 process does so itself, and the client has asked it.
          */
-        if (!is_rosetta() && !(info.protection & VM_PROT_WRITE))
+        if (!exec_write && !is_rosetta() && !(info.protection & VM_PROT_WRITE))
         {
             partial = 1;
             goto out;
@@ -628,7 +658,7 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
             }
 
             /* FIXME: See the above Rosetta remark. */
-            if (!is_rosetta() && !(info.protection & VM_PROT_WRITE))
+            if (!exec_write && !is_rosetta() && !(info.protection & VM_PROT_WRITE))
             {
                 partial = 1;
                 break;
@@ -643,7 +673,12 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
 
             ret = mach_vm_write( process_port, current_address,
                     data + (current_address - (mach_vm_address_t)ptr), write_size );
-            if (ret != KERN_SUCCESS) break;
+            if (ret != KERN_SUCCESS)
+            {
+                mach_vm_protect( process_port, current_address, write_size, 0, info.protection );
+                break;
+            }
+            flush_instruction_cache( process_port, current_address, write_size );
 
             ret = mach_vm_protect( process_port, current_address, write_size, 0,
                     info.protection );

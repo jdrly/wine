@@ -552,7 +552,7 @@ NTSTATUS WINAPI wow64_NtProtectVirtualMemory( UINT *args )
     HANDLE process = get_handle( &args );
     ULONG *addr32 = get_ptr( &args );
     ULONG *size32 = get_ptr( &args );
-    ULONG new_prot = get_ulong( &args );
+    ULONG new_prot = get_ulong( &args ) & ~PAGE_WINE_TRAP_WRITES;  /* only for the emulator */
     ULONG *old_prot = get_ptr( &args );
 
     void *addr = ULongToPtr( *addr32 );
@@ -731,6 +731,7 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
         break;
     }
     case MemoryWineUnloadUnixLib:
+    case MemoryWineSharedWrite:
         status = NtQueryVirtualMemory( handle, addr, class, ptr, len, &res_len );
         break;
 
@@ -758,11 +759,6 @@ NTSTATUS WINAPI wow64_NtReadVirtualMemory( UINT *args )
     NTSTATUS status;
 
     status = NtReadVirtualMemory( process, addr, buffer, size, &ret_size );
-    if (retry_with_guest_buffer( status, buffer, size ))
-    {
-        status = NtReadVirtualMemory( process, addr, buffer, size, &ret_size );
-        p__wine_notify_memory_write( buffer, size, TRUE );
-    }
     put_size( retlen, ret_size );
     return status;
 }

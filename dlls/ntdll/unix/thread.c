@@ -1060,10 +1060,6 @@ static NTSTATUS context_from_server( void *dst, const struct context_data *from,
                 to->V[i + 16].High = from->vector.arm64_regs.q16[i].high;
             }
         }
-        else if (to_flags & CONTEXT_ARM64_FLOATING_POINT)
-        {
-            memset( &to->V[16], 0, 16 * sizeof(*to->V) );
-        }
         if (from->flags & SERVER_CTX_TLS)
         {
             to->ContextFlags |= CONTEXT_ARM64_X18;
@@ -1164,6 +1160,75 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
 }
 
 
+/* Killed threads whose memory can be freed, oldest first. They add themselves
+ * when they end. The memory of the last ones stays: a thread that has just
+ * read an address of a killed one, in a way unknown here, can then still use
+ * it, and a program that kills only a few threads has nothing freed. */
+#define KILLED_THREADS_KEPT 16
+static struct list killed_threads = LIST_INIT( killed_threads );
+static unsigned int killed_threads_count;
+/* only taken with the server signals blocked, so no thread is killed holding it */
+static pthread_mutex_t killed_threads_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+
+/***********************************************************************
+ *           free_killed_threads
+ *
+ * Free the memory of the killed threads that are gone, except the last keep
+ * ones. A killed thread can hang in pthread_exit() for good, on a lock it
+ * held or one of the host libraries, so join only one that has ended; the
+ * others stay listed.
+ */
+static void free_killed_threads( unsigned int keep )
+{
+    struct list done = LIST_INIT( done );
+    struct thread_data *data, *next;
+    unsigned int count;
+    sigset_t sigset;
+
+    if (*(volatile unsigned int *)&killed_threads_count <= keep) return;
+
+    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
+    mutex_lock( &killed_threads_mutex );
+    count = killed_threads_count;
+    LIST_FOR_EACH_ENTRY_SAFE( data, next, &killed_threads, struct thread_data, killed_entry )
+    {
+        if (count-- <= keep) break;
+        /* the thread is not joined yet, so its id is still valid */
+        if (pthread_kill( data->pthread_id, 0 ) != ESRCH) continue;
+        list_remove( &data->killed_entry );
+        list_add_tail( &done, &data->killed_entry );
+        killed_threads_count--;
+    }
+    mutex_unlock( &killed_threads_mutex );
+    LIST_FOR_EACH_ENTRY_SAFE( data, next, &done, struct thread_data, killed_entry )
+    {
+        pthread_join( data->pthread_id, NULL );
+        virtual_free_thread_data( data );
+    }
+    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
+}
+
+
+/***********************************************************************
+ *           end_killed_thread
+ */
+static DECLSPEC_NORETURN void end_killed_thread( struct thread_data *data, int status )
+{
+#ifdef __aarch64__
+    /* not after a crash of the unix side, which can have been anywhere in it */
+    if (!data->crashed && signal_can_free_thread_data( data ) && virtual_can_free_thread_data( data ))
+    {
+        mutex_lock( &killed_threads_mutex );
+        list_add_tail( &killed_threads, &data->killed_entry );
+        killed_threads_count++;
+        mutex_unlock( &killed_threads_mutex );
+    }
+#endif
+    pthread_exit_wrapper( status );
+}
+
+
 /***********************************************************************
  *           get_machine_context_size
  */
@@ -1239,8 +1304,13 @@ NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE
 
         /* 32-bit stack */
         if (!limit || limit > user_space_wow_limit) limit = user_space_wow_limit;
-        if ((status = virtual_alloc_thread_stack( &stack, 0, limit, reserve_size, commit_size, TRUE )))
-            return status;
+        status = virtual_alloc_thread_stack( &stack, 0, limit, reserve_size, commit_size, TRUE );
+        if (status == STATUS_NO_MEMORY)
+        {
+            free_killed_threads( 0 );
+            status = virtual_alloc_thread_stack( &stack, 0, limit, reserve_size, commit_size, TRUE );
+        }
+        if (status) return status;
         wow_teb->Tib.StackBase = PtrToUlong( stack.StackBase );
         wow_teb->Tib.StackLimit = PtrToUlong( stack.StackLimit );
         wow_teb->DeallocationStack = PtrToUlong( stack.DeallocationStack );
@@ -1458,6 +1528,7 @@ NTSTATUS WINAPI NtCreateThreadEx( HANDLE *handle, ACCESS_MASK access, OBJECT_ATT
     struct thread_data *data;
     TEB *teb;
     WOW_TEB *wow_teb;
+    CLIENT_ID client_id;
     unsigned int status;
 
     if (flags & ~supported_flags)
@@ -1503,6 +1574,8 @@ NTSTATUS WINAPI NtCreateThreadEx( HANDLE *handle, ACCESS_MASK access, OBJECT_ATT
 
     if (!access) access = THREAD_ALL_ACCESS;
 
+    free_killed_threads( KILLED_THREADS_KEPT );
+
     if ((status = create_server_thread( handle, &data, access, attr, start, param, flags, FALSE )))
         return status;
 
@@ -1518,8 +1591,12 @@ NTSTATUS WINAPI NtCreateThreadEx( HANDLE *handle, ACCESS_MASK access, OBJECT_ATT
     {
         wow_teb->SkipThreadAttach = teb->SkipThreadAttach;
         wow_teb->SkipLoaderInit = teb->SkipLoaderInit;
+        data->wow_stack = ULongToPtr( wow_teb->DeallocationStack );
     }
+    data->stack = teb->DeallocationStack;
+    client_id = teb->ClientId;
 
+    /* the thread can end, and its TEB be freed, as soon as it runs */
     status = spawn_thread( data );
 
 done:
@@ -1530,7 +1607,7 @@ done:
         virtual_free_thread_data( data );
         return status;
     }
-    if (attr_list) status = update_attr_list( attr_list, *handle, &teb->ClientId, teb );
+    if (attr_list) status = update_attr_list( attr_list, *handle, &client_id, teb );
     return status;
 }
 
@@ -1562,6 +1639,9 @@ NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT
 
 /***********************************************************************
  *           abort_thread
+ *
+ * End the current thread, which the server has killed. The status is the exit
+ * code of the thread when the server woke it from a wait, so any value.
  */
 void abort_thread( int status )
 {
@@ -1572,7 +1652,7 @@ void abort_thread( int status )
     heat_mach_unlock();  /* I can lose the reply pipe mid-transfer (jdrly/gw2-on-mac#513). */
 #endif
     /* counted when it was killed inside a unix call */
-    if (data->aborted) pthread_exit_wrapper( status );
+    if (data->aborted) end_killed_thread( data, status );
     /* also for the last thread: other processes may share the objects */
     msync_abort_thread( data );
     if (!is_macos_main_thread() && InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
@@ -1580,10 +1660,10 @@ void abort_thread( int status )
      * the server also closes the pipes of a thread it kills, without waiting
      * for a request in flight, and the server call of the section then ends
      * here. Each section of fd_cache_mutex leaves the caches consistent
-     * before it calls the server, and each of virtual_mutex the views. That
-     * end has status 0; status 1 is a crash of the unix side, which may
-     * have been anywhere in a section, so both mutexes stay held then. */
-    if (!status)
+     * before it calls the server, and each of virtual_mutex the views. A
+     * crash of the unix side may have been anywhere in a section, so both
+     * mutexes stay held then. */
+    if (!data->crashed)
     {
         if (data->fd_cache_locked) mutex_unlock( &fd_cache_mutex );
         virtual_abort_thread();
@@ -1595,7 +1675,19 @@ void abort_thread( int status )
         data->aborted = TRUE;
         longjmp( data->abort_jmp, 1 );
     }
-    pthread_exit_wrapper( status );
+    end_killed_thread( data, status );
+}
+
+
+/***********************************************************************
+ *           crash_thread
+ *
+ * End the current thread after an error that the unix side can't handle.
+ */
+void crash_thread(void)
+{
+    get_thread_data()->crashed = TRUE;
+    abort_thread( 1 );
 }
 
 
@@ -1619,6 +1711,8 @@ static DECLSPEC_NORETURN void exit_thread( int status )
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
 
     if (InterlockedDecrement( &nb_threads ) <= 0) exit_process( status );
+
+    free_killed_threads( KILLED_THREADS_KEPT );
 
     if ((data = InterlockedExchangePointer( &prev_data, get_thread_data() )))
     {
@@ -1650,11 +1744,14 @@ void exit_process( int status )
 void wait_suspend( CONTEXT *context )
 {
     int saved_errno = errno;
+    struct thread_data *data = get_thread_data();
     struct context_data server_contexts[2];
+    uint64_t msync_suspended = msync_suspend_wait( data );
 
     contexts_to_server( server_contexts, context );
     /* wait with 0 timeout, will only return once the thread is no longer suspended */
     server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, server_contexts, NULL );
+    msync_resume_wait( data, msync_suspended );
     contexts_from_server( context, server_contexts );
     errno = saved_errno;
 }
@@ -1918,6 +2015,7 @@ NTSTATUS WINAPI NtTerminateThread( HANDLE handle, LONG exit_code )
         server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, NULL, NULL );
         exit_thread( exit_code );
     }
+    free_killed_threads( KILLED_THREADS_KEPT );
     return ret;
 }
 

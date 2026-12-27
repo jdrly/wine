@@ -199,7 +199,7 @@ struct tid_list
 static struct tid_list *tid_map;
 static size_t tid_map_size;
 static int *shm_tid_map;
-static const mach_vm_size_t shm_tid_size = 64 * 1024 * 1024; /* 64 MB to index 24 bit tids */
+static const mach_vm_size_t shm_tid_size = MSYNC_SHM_TID_SIZE;
 
 /* This function should only be called from get_tid_list() */
 static void grow_tid_map( unsigned int shm_idx )
@@ -750,6 +750,7 @@ static void *mach_message_pump( void *args )
             is_mutex = check_bit( 28, receive_message.shm_idx + i );
             obj = get_shm( receive_message.shm_idx[i] );
             val = __atomic_load_n( &obj->low, __ATOMIC_SEQ_CST );
+            if (!is_mutex && obj->msync_type != MSYNC_SEMAPHORE) val &= MSYNC_EVENT_SIGNALED;
             if ((is_mutex && (val == 0 || val == ~0 || val == tid)) || (!is_mutex && val != 0))
             {
                 if (i > 0) unregister_wait( &receive_message, tid, i );
@@ -1137,26 +1138,51 @@ struct msync *create_msync( int low, int high, enum msync_type type )
 /* shm layout for events or event-like objects. */
 struct msync_event
 {
-    int signaled;
-    unsigned int pulse;  /* see msync_pulse_event_obj() in ntdll */
+    int signaled;        /* the lowest bit; see msync.h for the others */
+    unsigned int pulse;  /* see msync_pulse_event_obj() in ntdll; part of the state of an auto-reset event */
     unsigned short msync_type;
     unsigned short refcount;
     int multiple_waiters;
 };
 
+static inline int is_auto_event( const struct msync_event *event )
+{
+    return event->msync_type == MSYNC_AUTO_EVENT || event->msync_type == MSYNC_AUTO_SERVER;
+}
+
 void msync_set_event( struct msync *msync )
 {
     struct msync_event *event = get_shm( msync->shm_idx );
+    uint64_t new, state;
 
-    if (!__atomic_exchange_n( &event->signaled, 1, __ATOMIC_SEQ_CST ))
-        signal_all( msync->shm_idx, (int *)event );
+    /* as msync_set_event_obj() in ntdll, also writes a state that stays the same */
+    do
+    {
+        new = state = __atomic_fetch_or( (uint64_t *)event, 0, __ATOMIC_SEQ_CST );
+        if (msync_set_keeps_state( state )) break;
+        new = is_auto_event( event ) ? msync_set_auto_event( state ) : msync_set_manual_event( state );
+    } while (new != state && !__atomic_compare_exchange_n( (uint64_t *)event, &state, new,
+                                                           0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ));
+    if (new != state) signal_all( msync->shm_idx, (int *)event );
 }
 
 void msync_reset_event( struct msync *msync )
 {
     struct msync_event *event = get_shm( msync->shm_idx );
 
-    __atomic_store_n( &event->signaled, 0, __ATOMIC_SEQ_CST );
+    if (is_auto_event( event ))
+    {
+        uint64_t new, state;
+
+        do
+        {
+            state = __atomic_fetch_or( (uint64_t *)event, 0, __ATOMIC_SEQ_CST );
+            new = msync_reset_auto_event( state, 0 );
+        } while (new != state && !__atomic_compare_exchange_n( (uint64_t *)event, &state, new,
+                                                               0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ));
+    }
+    else
+        __atomic_store_n( &event->signaled, 0, __ATOMIC_SEQ_CST );
 }
 
 struct mutex
@@ -1168,18 +1194,56 @@ struct mutex
     int multiple_waiters;
 };
 
-static void abandon_mutex( struct msync *msync, thread_id_t tid )
+/* as msync_release_mutex_obj() in ntdll, for a thread that waits for the server */
+unsigned int msync_release_mutex( struct msync *msync, thread_id_t tid )
 {
     struct mutex *mutex = get_shm( msync->shm_idx );
 
+    if (__atomic_load_n( &mutex->tid, __ATOMIC_SEQ_CST ) != tid) return STATUS_MUTANT_NOT_OWNED;
+    if (!--mutex->count)
+    {
+        __atomic_store_n( &mutex->tid, 0, __ATOMIC_SEQ_CST );
+        signal_all( msync->shm_idx, (int *)mutex );
+    }
+    return STATUS_SUCCESS;
+}
+
+struct semaphore
+{
+    int count;
+    int max;
+    unsigned short msync_type;
+    unsigned short refcount;
+    int multiple_waiters;
+};
+
+/* as msync_release_semaphore_obj() in ntdll, by one */
+unsigned int msync_release_semaphore( struct msync *msync )
+{
+    struct semaphore *semaphore = get_shm( msync->shm_idx );
+    int count = __atomic_load_n( &semaphore->count, __ATOMIC_SEQ_CST );
+
+    do
+    {
+        if (count >= semaphore->max) return STATUS_SEMAPHORE_LIMIT_EXCEEDED;
+    } while (!__atomic_compare_exchange_n( &semaphore->count, &count, count + 1,
+                                            0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ));
+    signal_all( msync->shm_idx, (int *)semaphore );
+    return STATUS_SUCCESS;
+}
+
+static void abandon_mutex( struct msync *msync, thread_id_t tid )
+{
+    struct mutex *mutex = get_shm( msync->shm_idx );
+    int owner = tid;
+
     if (mutex->msync_type != MSYNC_MUTEX || !__atomic_load_n( &mutex->refcount, __ATOMIC_SEQ_CST ))
         return;
-    if (mutex->tid == tid)
+    /* the count is the next owner's to set, it may have the mutex already */
+    if (__atomic_compare_exchange_n( &mutex->tid, &owner, ~0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ))
     {
         if (debug_level)
             fprintf( stderr, "msync_abandon_mutexes() idx=%d\n", msync->shm_idx );
-        mutex->tid = ~0;
-        mutex->count = 0;
         signal_all ( msync->shm_idx, (int *)mutex );
     }
 }
@@ -1194,6 +1258,41 @@ void msync_abandon_mutexes( thread_id_t tid )
     prune_closed_mutexes();
     LIST_FOR_EACH_ENTRY( msync, &closed_mutex_list, struct msync, mutex_entry )
         abandon_mutex( msync, tid );
+}
+
+/* The thread has ended or is about to, so it no longer waits: take back its
+ * counts, or later sets of the events would be for it. It may still run for a
+ * moment, but no event counts it any more from here on. */
+void msync_abandon_waits( thread_id_t tid )
+{
+    uint64_t *counts = msync_thread_counts( shm_tid_map, tid );
+    uint64_t count, state, new;
+    struct msync_event *event;
+    unsigned int i, idx;
+
+    if (!counts) return;
+    __atomic_store_n( shm_tid_map + tid + 1, 1, __ATOMIC_SEQ_CST );
+    for (i = 0; i < MAXIMUM_WAIT_OBJECTS; i++)
+    {
+        if (!__atomic_load_n( &counts[i], __ATOMIC_SEQ_CST )) continue;
+        count = __atomic_exchange_n( &counts[i], 0, __ATOMIC_SEQ_CST );
+        idx = count & (MSYNC_MAX_SLOTS - 1);
+        if (!(count & MSYNC_COUNT_VALID) || !valid_message_idx( idx )) continue;
+        event = get_shm( idx );
+        if (!is_auto_event( event )) continue;
+
+        state = __atomic_load_n( (uint64_t *)event, __ATOMIC_SEQ_CST );
+        do new = msync_event_leave( state, count >> 32 );
+        while (!__atomic_compare_exchange_n( (uint64_t *)event, &state, new, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ));
+        /* the thread may be the only one that was woken for it */
+        if ((new & MSYNC_EVENT_SIGNALED) || msync_event_releases( new )) signal_all( idx, (int *)event );
+    }
+}
+
+/* the tid may have been that of a thread that ended */
+void msync_thread_created( unsigned int tid )
+{
+    if (do_msync()) __atomic_store_n( shm_tid_map + tid + 1, 0, __ATOMIC_SEQ_CST );
 }
 
 /* process pid gets a reference to the object, which its ntdll releases when
@@ -1214,6 +1313,10 @@ void msync_process_exited( unsigned int pid )
 #else /* __APPLE__ */
 
 void msync_process_exited( unsigned int pid )
+{
+}
+
+void msync_thread_created( unsigned int tid )
 {
 }
 

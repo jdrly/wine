@@ -110,6 +110,14 @@ static inline ULONG_PTR get_system_affinity_mask(void)
 
 /* per-thread data for the Unix side, stored at the bottom of the signal stack */
 
+/* what a killed thread was in, for signal_can_free_thread_data() */
+enum killed_in
+{
+    KILLED_IN_CALL,       /* see its syscall frame */
+    KILLED_IN_CALLBACK,   /* a user mode callback of win32u or a unix library */
+    KILLED_IN_USER_MODE,
+};
+
 struct thread_data
 {
     TEB         *teb;               /* TEB */
@@ -130,8 +138,17 @@ struct thread_data
     ULONG_PTR    breakpoint_pc;     /* instruction pointer of an x64 breakpoint backed up for the handlers */
     BOOL         fd_cache_locked;   /* the thread holds fd_cache_mutex */
     const struct msync_wait *msync_wait; /* wait the thread has registered with the msync server */
+    struct msync_any_wait *msync_any_wait; /* wait in which msync events may count the thread */
+    int          msync_changing;    /* the thread changes an msync object, see defer_signals() */
+    int          msync_deferred;    /* signal that came meanwhile, see msync_defer_signal() */
     void        *abort_jmp;         /* setjmp buffer abort_thread() returns to instead of ending the thread */
     BOOL         aborted;           /* the thread was killed and ends when its unix call returns */
+    BOOL         crashed;           /* the unix side crashed in the thread, see crash_thread() */
+    enum killed_in killed_in;
+    BOOL         async_io;          /* the thread has started asynchronous I/O */
+    void        *stack;             /* stacks from NtCreateThreadEx(), the TEB can name others later */
+    void        *wow_stack;
+    struct list  killed_entry;      /* entry in killed_threads */
     char         debug_info[0x800]; /* debug_info structure */
     char         signal_stack[];    /* signal stack */
     /* char kernel_stack[] */
@@ -320,6 +337,7 @@ extern void set_process_instrumentation_callback( void *callback );
 extern void *get_cpu_area( struct thread_data *data, USHORT machine );
 extern NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE_T commit_size );
 extern void DECLSPEC_NORETURN abort_thread( int status );
+extern void DECLSPEC_NORETURN crash_thread(void);
 extern void DECLSPEC_NORETURN abort_process( int status );
 extern void DECLSPEC_NORETURN exit_process( int status );
 extern void wait_suspend( CONTEXT *context );
@@ -352,7 +370,10 @@ extern NTSTATUS virtual_alloc_teb( struct thread_data *data );
 struct thread_data *virtual_alloc_thread_data(void);
 extern void virtual_free_thread_data( struct thread_data *data );
 extern void virtual_abort_thread(void);
+extern BOOL virtual_can_free_thread_data( struct thread_data *data );
+extern BOOL signal_can_free_thread_data( struct thread_data *data );
 extern NTSTATUS virtual_clear_tls_index( ULONG index );
+extern void virtual_finish_msync_changes(void);
 extern NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, ULONG_PTR limit_high,
                                             SIZE_T reserve_size, SIZE_T commit_size, BOOL guard_page );
 extern void virtual_map_user_shared_data(void);
@@ -538,6 +559,8 @@ static inline struct async_data server_async( HANDLE handle, struct async_fileio
                                               PIO_APC_ROUTINE apc, void *apc_context, client_ptr_t iosb )
 {
     struct async_data async;
+
+    get_thread_data()->async_io = TRUE;
     heat_evpool_forget( event );  /* the server sets it when the I/O completes */
     async.handle      = wine_server_obj_handle( handle );
     async.user        = wine_server_client_ptr( user );

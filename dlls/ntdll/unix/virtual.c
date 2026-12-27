@@ -138,6 +138,7 @@ struct file_view
 #define VPROT_PLACEHOLDER      0x0400
 #define VPROT_FREE_PLACEHOLDER 0x0800
 #define VPROT_JIT              0x1000  /* W^X hosts: view backed by MAP_JIT memory */
+#define VPROT_SHARED_WRITE     0x2000  /* view another mapping may write, see MemoryWineSharedWrite */
 
 /* Conversion from VPROT_* to Win32 flags */
 static const BYTE VIRTUAL_Win32Flags[16] =
@@ -229,6 +230,9 @@ static const size_t pages_vprot_shift = 20;
 static const size_t pages_vprot_mask = (1 << 20) - 1;
 static size_t pages_vprot_size;
 static BYTE **pages_vprot;
+/* The access bits that the pages write-protected with PAGE_WINE_TRAP_WRITES had before, 0 for all other
+ * pages. Same layout as pages_vprot, allocated when the first page is trapped. */
+static BYTE **pages_trap;
 #else  /* on 32-bit we use a simple array with one byte per page */
 static BYTE *pages_vprot;
 #endif
@@ -943,6 +947,83 @@ static BYTE get_host_page_vprot( const void *addr )
 
 
 /***********************************************************************
+ *           get_host_page_trap
+ *
+ * Return the access bits that the pages making up the host page had before an emulator
+ * write-protected them, 0 if it didn't.
+ */
+static BYTE get_host_page_trap( const void *addr )
+{
+    BYTE vprot = 0;
+#ifdef _WIN64
+    size_t i, idx = (size_t)ROUND_ADDR( addr, host_page_mask ) >> page_shift;
+    const BYTE *ptr;
+
+    if (!pages_trap || (idx >> pages_vprot_shift) >= pages_vprot_size) return 0;
+    if (!(ptr = pages_trap[idx >> pages_vprot_shift])) return 0;
+    ptr += idx & pages_vprot_mask;
+    for (i = 0; i < host_page_size / page_size; i++) vprot |= ptr[i];
+#endif
+    return vprot;
+}
+
+
+/***********************************************************************
+ *           set_page_traps
+ *
+ * Record the access bits of the writable pages in a range that an emulator is about to write-protect.
+ * A page that already is trapped isn't writable, and keeps its bits.
+ */
+static BOOL set_page_traps( const void *addr, size_t size )
+{
+#ifdef _WIN64
+    size_t idx = (size_t)addr >> page_shift;
+    size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+    void *ptr;
+
+    if (!pages_trap && !(pages_trap = calloc( pages_vprot_size, sizeof(*pages_trap) ))) return FALSE;
+    for ( ; idx < end; idx++)
+    {
+        BYTE **dir = &pages_trap[idx >> pages_vprot_shift];
+        BYTE vprot = get_page_vprot( (void *)(idx << page_shift) );
+
+        if (!(vprot & (VPROT_WRITE | VPROT_WRITECOPY))) continue;
+        if (!*dir)
+        {
+            if ((ptr = anon_mmap_alloc( pages_vprot_mask + 1, PROT_READ | PROT_WRITE )) == MAP_FAILED)
+                return FALSE;
+            *dir = ptr;
+        }
+        (*dir)[idx & pages_vprot_mask] = vprot & (VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY | VPROT_EXEC);
+    }
+#endif
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           clear_page_traps
+ */
+static void clear_page_traps( const void *addr, size_t size )
+{
+#ifdef _WIN64
+    size_t idx = (size_t)addr >> page_shift;
+    size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+
+    if (!pages_trap) return;
+    while (idx < end)
+    {
+        size_t count = min( end - idx, pages_vprot_mask + 1 - (idx & pages_vprot_mask) );
+        BYTE *ptr = pages_trap[idx >> pages_vprot_shift];
+
+        if (ptr) memset( ptr + (idx & pages_vprot_mask), 0, count );
+        idx += count;
+    }
+#endif
+}
+
+
+/***********************************************************************
  *           get_vprot_range_size
  *
  * Return the size of the region with equal masked vprot byte.
@@ -1058,6 +1139,7 @@ static void reset_page_vprot( const void *addr, size_t size )
 #else
     memset( pages_vprot + idx, 0, end - idx );
 #endif
+    clear_page_traps( addr, size );
 }
 
 
@@ -1881,7 +1963,7 @@ static inline BOOL jit_page_wanted( BYTE vprot )
            !(vprot & (VPROT_GUARD | VPROT_WRITEWATCH));
 }
 
-static BOOL is_host_page_readable( const void *addr )
+static vm_prot_t get_host_page_prot( const void *addr )
 {
     mach_vm_address_t region = (mach_vm_address_t)addr;
     mach_vm_size_t size;
@@ -1890,8 +1972,8 @@ static BOOL is_host_page_readable( const void *addr )
     mach_port_t object;
 
     if (mach_vm_region( mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
-                        (vm_region_info_t)&info, &count, &object )) return FALSE;
-    return region <= (mach_vm_address_t)addr && (info.protection & VM_PROT_READ);
+                        (vm_region_info_t)&info, &count, &object )) return VM_PROT_NONE;
+    return region <= (mach_vm_address_t)addr ? info.protection : VM_PROT_NONE;
 }
 
 /* save the contents of a host page range that is about to be replaced, zero-filling unmapped
@@ -1903,7 +1985,7 @@ static void *save_host_pages( char *base, size_t size )
 
     if (save == MAP_FAILED) return NULL;
     for (i = 0; i < size; i += host_page_size)
-        if (is_host_page_readable( base + i ) || !mprotect( base + i, host_page_size, PROT_READ ))
+        if ((get_host_page_prot( base + i ) & VM_PROT_READ) || !mprotect( base + i, host_page_size, PROT_READ ))
             memcpy( save + i, base + i, host_page_size );
     return save;
 }
@@ -2100,11 +2182,51 @@ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vpr
 
 
 /***********************************************************************
+ *           make_pages_private
+ *
+ * Replace the shared pages in a range of a view without write access with a private copy-on-write
+ * mapping of the same pages. virtual_mutex must be held by caller.
+ */
+static BOOL make_pages_private( void *base, size_t size )
+{
+#ifdef __APPLE__
+    char *start, *addr = ROUND_ADDR( base, host_page_mask );
+    char *end = addr + ROUND_SIZE( base, size, host_page_mask );
+    kern_return_t kr;
+
+    while (addr < end)
+    {
+        /* VM_PROT_COPY loses writes that other threads make to the page during the call. A page that is
+         * copy-on-write already is private and may be written, any other page of such a view is not
+         * writable. */
+        for (start = addr; addr < end; addr += host_page_size)
+            if (get_host_page_vprot( addr ) & VPROT_WRITECOPY) break;
+
+        if (start == addr)
+        {
+            addr += host_page_size;
+            continue;
+        }
+        if ((kr = mach_vm_protect( mach_task_self(), (mach_vm_address_t)start, addr - start, FALSE,
+                                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY )))
+        {
+            ERR( "failed to make %p-%p private, error %d\n", start, addr, kr );
+            mprotect_range( base, size, 0, 0 );
+            return FALSE;
+        }
+    }
+#endif
+    return TRUE;
+}
+
+
+/***********************************************************************
  *           set_protection
  *
- * Set page protections on a range of pages
+ * Set page protections on a range of pages. trap is set when an emulator write-protects them to see
+ * the writes to its code, see PAGE_WINE_TRAP_WRITES.
  */
-static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size, ULONG protect )
+static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size, ULONG protect, BOOL trap )
 {
     unsigned int vprot;
     NTSTATUS status;
@@ -2121,8 +2243,88 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
     }
 
     if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
+    /* map_file_into_view() may have mapped a view without write access shared, and a write to its
+     * copy-on-write pages would then reach the file and the other views */
+    if ((vprot & VPROT_WRITECOPY) && !(view->protect & (VPROT_WRITE | VPROT_WRITECOPY)) &&
+        !make_pages_private( base, size ))
+        return STATUS_ACCESS_DENIED;
+    if (!trap) clear_page_traps( base, size );
+    else if (!set_page_traps( base, size )) return STATUS_NO_MEMORY;
     if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED )) return STATUS_ACCESS_DENIED;
     return STATUS_SUCCESS;
+}
+
+
+/***********************************************************************
+ *           get_cross_process_work_list
+ *
+ * Return the list of the work that other processes queue for the emulator of this one.
+ */
+static CROSS_PROCESS_WORK_LIST *get_cross_process_work_list(void)
+{
+#ifdef _WIN64
+    if (wow_peb) return (void *)(ULONG_PTR)((WOW64INFO *)(wow_peb + 1))->CrossProcessWorkList;
+    if (is_arm64ec() && peb->ChpeV2ProcessInfo) return peb->ChpeV2ProcessInfo->CrossProcessWorkList;
+#endif
+    return NULL;
+}
+
+
+/***********************************************************************
+ *           queue_emulator_write
+ *
+ * Tell the emulator that the Unix side writes to pages it trapped, so that it drops the code it compiled
+ * from them. Only changes the shared list, without a lock, so it can be called from a signal handler.
+ */
+static void queue_emulator_write( void *addr, size_t size )
+{
+    CROSS_PROCESS_WORK_LIST *list = get_cross_process_work_list();
+    CROSS_PROCESS_WORK_ENTRY *entry;
+    CROSS_PROCESS_WORK_HDR prev, new;
+
+    if (!list) return;
+    TRACE( "%p-%p\n", addr, (char *)addr + size );
+    do
+    {
+        prev.hdr = list->free_list.hdr;
+        entry = prev.first ? CROSS_PROCESS_LIST_ENTRY( &list->free_list, prev.first ) : NULL;
+        if (!entry) break;
+        new.first = entry->next;
+        new.counter = prev.counter + 1;
+    } while (InterlockedCompareExchange64( &list->free_list.hdr, new.hdr, prev.hdr ) != prev.hdr);
+
+    if (entry)
+    {
+        entry->id   = CrossProcessMemoryWrite;
+        entry->addr = (ULONG_PTR)addr;
+        entry->size = size;
+    }
+    do
+    {
+        prev.hdr = list->work_list.hdr;
+        if (entry)
+        {
+            entry->next = prev.first & ~CROSS_PROCESS_LIST_FLUSH;
+            new.first = ((char *)entry - (char *)&list->work_list) | (prev.first & CROSS_PROCESS_LIST_FLUSH);
+        }
+        else new.first = prev.first | CROSS_PROCESS_LIST_FLUSH;  /* no free entry, drop all code */
+        new.counter = prev.counter + 1;
+    } while (InterlockedCompareExchange64( &list->work_list.hdr, new.hdr, prev.hdr ) != prev.hdr);
+}
+
+
+/***********************************************************************
+ *           release_page_trap
+ *
+ * Give a page that an emulator write-protected its write access back, for a store of the Unix side.
+ * The emulator traps it again when it next compiles code from it. virtual_mutex must be held by caller.
+ */
+static void release_page_trap( char *page, BYTE trap )
+{
+    set_page_vprot_bits( page, host_page_size, trap, VPROT_EXECMODE );
+    clear_page_traps( page, host_page_size );
+    mprotect_range( page, host_page_size, 0, 0 );
+    queue_emulator_write( page, host_page_size );
 }
 
 
@@ -2145,6 +2347,36 @@ static void commit_arm64ec_map( struct file_view *view )
 
 
 /***********************************************************************
+ *           queue_trapped_writes
+ *
+ * Queue the trapped pages of a range that was writable for a while. All of them, whatever was written:
+ * a store of another thread took no fault meanwhile.
+ */
+static void queue_trapped_writes( void *base, size_t size )
+{
+#ifdef _WIN64
+    char *start = NULL, *addr = ROUND_ADDR( base, host_page_mask );
+    char *end = addr + ROUND_SIZE( base, size, host_page_mask );
+
+    if (!pages_trap) return;
+    for ( ; addr < end; addr += host_page_size)
+    {
+        if (get_host_page_trap( addr ))
+        {
+            if (!start) start = addr;
+        }
+        else if (start)
+        {
+            queue_emulator_write( start, addr - start );
+            start = NULL;
+        }
+    }
+    if (start) queue_emulator_write( start, end - start );
+#endif
+}
+
+
+/***********************************************************************
  *           update_write_watches
  */
 static void update_write_watches( void *base, size_t size, size_t accessed_size )
@@ -2154,6 +2386,7 @@ static void update_write_watches( void *base, size_t size, size_t accessed_size 
     set_page_vprot_bits( base, accessed_size, 0, VPROT_WRITEWATCH );
     /* restore page protections on the entire range */
     mprotect_range( base, size, 0, 0 );
+    queue_trapped_writes( base, size );
 }
 
 
@@ -3741,6 +3974,12 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
 
     res = map_view( &view, base, size, alloc_type, vprot, limit_low, limit_high, 0 );
     if (res) goto done;
+    /* The server opens a section's file for writing only when the file handle the section was made
+     * from can write it, and every view of the section, in any process, maps that file. Another view
+     * can write the pages then, as one of a section without a file always can as long as that section
+     * exists, see get_shared_write(). Left out: writes to the file through another handle, or a section
+     * made from one. */
+    if ((fcntl( unix_handle, F_GETFL ) & O_ACCMODE) != O_RDONLY) view->protect |= VPROT_SHARED_WRITE;
 
     TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
     res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
@@ -3756,6 +3995,8 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
             req->base    = wine_server_client_ptr( view->base );
             req->size    = size;
             req->start   = offset.QuadPart;
+            /* map_file_into_view() maps such a view, and no other, with private pages */
+            req->copy    = (vprot & (VPROT_WRITE | VPROT_WRITECOPY)) == VPROT_WRITECOPY;
             res = wine_server_call( req );
         }
         SERVER_END_REQ;
@@ -4387,7 +4628,7 @@ void virtual_alloc_first_teb(void)
         peb = (PEB *)((char *)peb + page_size);
 #endif
     }
-    set_protection( view, ptr, 2 * teb_block_size, PAGE_READWRITE );
+    set_protection( view, ptr, 2 * teb_block_size, PAGE_READWRITE, FALSE );
 
     if (arm64ec_view) peb->EcCodeBitMap = arm64ec_view->base;
     init_teb( data, ptr );
@@ -4481,6 +4722,29 @@ void virtual_abort_thread(void)
 
 
 /***********************************************************************
+ *           virtual_can_free_thread_data
+ *
+ * Check whether the stacks of a thread that is killed can be freed. They
+ * must be the ones NtCreateThreadEx() gave it, as a fiber or a coroutine
+ * library puts stacks of its own into the TEB, and no other thread may have
+ * a pointer into them: the thread that completes a request of asynchronous
+ * I/O writes the IOSB, also after it was cancelled at the kill.
+ */
+BOOL virtual_can_free_thread_data( struct thread_data *data )
+{
+    TEB *teb = data->teb;
+    WOW_TEB *wow_teb;
+
+    if (!teb || !data->stack || data->async_io) return FALSE;
+    if (teb->HasFiberData || teb->DeallocationStack != data->stack) return FALSE;
+    if ((wow_teb = get_wow_teb( teb )) &&
+        (wow_teb->HasFiberData || ULongToPtr( wow_teb->DeallocationStack ) != data->wow_stack)) return FALSE;
+    /* the counts of get_stack_users() on the PE side */
+    return !*(ULONG64 *)((char *)teb + teb_block_size - page_size + 0x800);
+}
+
+
+/***********************************************************************
  *           virtual_free_thread_data
  */
 void virtual_free_thread_data( struct thread_data *data )
@@ -4501,7 +4765,7 @@ void virtual_free_thread_data( struct thread_data *data )
         NtFreeVirtualMemory( GetCurrentProcess(), &teb->DeallocationStack, &size, MEM_RELEASE );
     }
 #ifdef __aarch64__
-    if (teb->ChpeV2CpuAreaInfo)
+    if (is_arm64ec() && teb->ChpeV2CpuAreaInfo)
     {
         size = 0;
         NtFreeVirtualMemory( GetCurrentProcess(), (void **)&teb->ChpeV2CpuAreaInfo, &size, MEM_RELEASE );
@@ -4651,6 +4915,44 @@ NTSTATUS WINAPI NtSetLdtEntries( ULONG sel1, ULONG entry1_low, ULONG entry1_high
 }
 
 #endif /* defined(__i386__) || defined(__x86_64__) */
+
+
+/* sleep a little, unless the end has passed */
+static BOOL sleep_before( const LARGE_INTEGER *end )
+{
+    LARGE_INTEGER now;
+
+    NtQueryPerformanceCounter( &now, NULL );
+    if (now.QuadPart >= end->QuadPart) return FALSE;
+    usleep( 100 );
+    return TRUE;
+}
+
+
+/***********************************************************************
+ *           virtual_finish_msync_changes
+ *
+ * Called before the process exits, once the server has ended its other
+ * threads. If one of them was changing an msync object, it has to finish first:
+ * the server left its count in an event to it, or it still has to wake the
+ * waiters of the object. The signal that ends it was put off until then, so it
+ * starts no other change. A thread that is stuck keeps the process for a second.
+ */
+void virtual_finish_msync_changes(void)
+{
+    struct thread_data *data, *self = get_thread_data();
+    LARGE_INTEGER end;
+
+    NtQueryPerformanceCounter( &end, NULL );
+    end.QuadPart += TICKSPERSEC;
+    while (pthread_mutex_trylock( &virtual_mutex )) if (!sleep_before( &end )) return;
+    LIST_FOR_EACH_ENTRY( data, &teb_list, struct thread_data, entry )
+    {
+        if (data == self) continue;
+        while (__atomic_load_n( &data->msync_changing, __ATOMIC_ACQUIRE ) && sleep_before( &end )) {}
+    }
+    pthread_mutex_unlock( &virtual_mutex );
+}
 
 
 /***********************************************************************
@@ -4858,7 +5160,7 @@ static BOOL is_inside_thread_stack( struct thread_data *data, void *ptr, struct 
     stack->end   = teb->Tib.StackBase;
     stack->guaranteed = max( teb->GuaranteedStackBytes, min_guaranteed );
     stack->is_wow = FALSE;
-    if ((char *)ptr > stack->start && (char *)ptr <= stack->end) return TRUE;
+    if ((char *)ptr >= stack->start && (char *)ptr < stack->end) return TRUE;
 
     if (!(wow_teb = get_wow_teb( teb ))) return FALSE;
     stack->start = ULongToPtr( wow_teb->DeallocationStack );
@@ -4866,7 +5168,7 @@ static BOOL is_inside_thread_stack( struct thread_data *data, void *ptr, struct 
     stack->end   = ULongToPtr( wow_teb->Tib.StackBase );
     stack->guaranteed = max( wow_teb->GuaranteedStackBytes, min_guaranteed );
     stack->is_wow = TRUE;
-    return ((char *)ptr > stack->start && (char *)ptr <= stack->end);
+    return ((char *)ptr >= stack->start && (char *)ptr < stack->end);
 }
 
 
@@ -4911,9 +5213,22 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
     ULONG_PTR err = rec->ExceptionInformation[0];
     void *addr = (void *)rec->ExceptionInformation[1];
     char *page = ROUND_ADDR( addr, host_page_mask );
-    BYTE vprot;
+    BYTE vprot, trap;
 
     mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
+
+    if (err == EXCEPTION_WRITE_FAULT && (trap = get_host_page_trap( page )) &&
+        (!data || is_inside_syscall( data, (ULONG_PTR)stack ) || is_inside_signal_stack( data, stack )))
+    {
+        TRACE( "releasing the write trap of %p\n", page );
+        release_page_trap( page, trap );
+        if (get_unix_prot( get_host_page_vprot( page )) & PROT_WRITE)
+        {
+            ret = STATUS_SUCCESS;
+            goto done;
+        }
+        /* still write-watched, handled below */
+    }
     vprot = get_host_page_vprot( page );
 
 #if defined(__APPLE__) && defined(__x86_64__)
@@ -4926,6 +5241,9 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
 #endif
 
 #ifdef WX_EXCLUSIVE_HOST
+    /* a jump to a misaligned address faults on any page, so a retry would never end */
+    if (err == EXCEPTION_EXECUTE_FAULT && ((ULONG_PTR)addr & 3)) goto done;
+
     if (jit_view_count && is_vprot_exec_write( vprot ) && !(vprot & VPROT_GUARD) &&
         (err == EXCEPTION_WRITE_FAULT || err == EXCEPTION_EXECUTE_FAULT))
     {
@@ -5026,10 +5344,15 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
             mprotect_range( page, host_page_size, 0, VPROT_WRITE | VPROT_WRITECOPY );
             ret = STATUS_SUCCESS;
         }
-    }
 #ifdef WX_EXCLUSIVE_HOST
-done:
+        /* The page can have been exec+write, mapped writable, and another thread took its write access
+         * since. Ask the host, so that a page it doesn't let run can't fault forever. MAP_JIT memory,
+         * which is executable per thread, always is writable there too. */
+        else if ((get_host_page_prot( page ) & (VM_PROT_WRITE | VM_PROT_EXECUTE)) == VM_PROT_EXECUTE)
+            ret = STATUS_SUCCESS;
 #endif
+    }
+done:
     mutex_unlock( &virtual_mutex );
     rec->ExceptionCode = ret;
     return ret;
@@ -5049,7 +5372,7 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
         if (is_inside_signal_stack( data, stack ))
         {
             ERR( "nested exception on signal stack addr %p stack %p\n", rec->ExceptionAddress, stack );
-            abort_thread(1);
+            crash_thread();
         }
         WARN( "exception outside of stack limits addr %p stack %p (%p-%p-%p)\n",
               rec->ExceptionAddress, stack, data->teb->DeallocationStack,
@@ -5065,7 +5388,7 @@ void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t
         UINT diff = stack_info.start + host_page_size - stack;
         ERR( "stack overflow %u bytes addr %p stack %p (%p-%p-%p)\n",
              diff, rec->ExceptionAddress, stack, stack_info.start, stack_info.limit, stack_info.end );
-        abort_thread(1);
+        crash_thread();
     }
     else if (stack < stack_info.limit)
     {
@@ -5114,12 +5437,15 @@ static void make_exec_write_page_writable( char *page, BYTE *vprot )
 /***********************************************************************
  *           check_write_access
  *
- * Check if the memory range is writable, temporarily disabling write watches if necessary.
+ * Check if the memory range is writable, temporarily disabling write watches and an emulator's write
+ * traps if necessary.
  */
 static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_watch )
 {
     size_t i;
     char *addr = ROUND_ADDR( base, host_page_mask );
+    BOOL has_trap = FALSE;
+    BYTE trap;
 
     size = ROUND_SIZE( base, size, host_page_mask );
     for (i = 0; i < size; i += host_page_size)
@@ -5128,13 +5454,41 @@ static NTSTATUS check_write_access( void *base, size_t size, BOOL *has_write_wat
 #ifdef WX_EXCLUSIVE_HOST
         make_exec_write_page_writable( addr + i, &vprot );
 #endif
+        if ((trap = get_host_page_trap( addr + i ))) has_trap = TRUE;
         if (vprot & VPROT_WRITEWATCH) *has_write_watch = TRUE;
-        if (!(get_unix_prot( vprot & ~VPROT_WRITEWATCH ) & PROT_WRITE))
+        if (!(get_unix_prot( (vprot | trap) & ~VPROT_WRITEWATCH ) & PROT_WRITE))
             return STATUS_INVALID_USER_BUFFER;
     }
+    if (has_trap) *has_write_watch = TRUE;
     if (*has_write_watch)
         mprotect_range( addr, size, 0, VPROT_WRITEWATCH );  /* temporarily enable write access */
+    if (has_trap)
+        for (i = 0; i < size; i += host_page_size)
+            if ((trap = get_host_page_trap( addr + i )))
+                mprotect_range( addr + i, host_page_size, trap, VPROT_WRITEWATCH );
     return STATUS_SUCCESS;
+}
+
+
+/***********************************************************************
+ *           kernel_write_may_fail
+ *
+ * Whether the kernel may not be able to write to a range that the application can write to: a page in it
+ * is write-watched, trapped by an emulator, or exec+write, which an emulator can trap and W^X can map
+ * executable at any time. Doesn't take virtual_mutex.
+ */
+static BOOL kernel_write_may_fail( const void *base, size_t size )
+{
+    const char *addr = ROUND_ADDR( base, host_page_mask );
+    const char *end = addr + ROUND_SIZE( base, size, host_page_mask );
+
+    for ( ; addr < end; addr += host_page_size)
+    {
+        BYTE vprot = get_host_page_vprot( addr );
+        if ((vprot & VPROT_WRITEWATCH) || is_vprot_exec_write( vprot ) || get_host_page_trap( addr ))
+            return TRUE;
+    }
+    return FALSE;
 }
 
 
@@ -5165,27 +5519,69 @@ unsigned int virtual_locked_server_call( void *req_ptr )
 
 
 /***********************************************************************
+ *           alloc_bounce_buffer
+ *
+ * Allocate memory for a read() or recvmsg() into buffers that the kernel may not be able to write to.
+ * When it can't, the call fails, but what it read is gone from the pipe or socket, and the position of
+ * a file has moved, so the call can't be made again. Returns NULL if the buffers can be used directly.
+ * Called in signal handlers too, so it doesn't use malloc().
+ */
+static void *alloc_bounce_buffer( const struct iovec *iov, int count, size_t *size )
+{
+    static const size_t max_size = 0x100000;  /* more than a pipe or a datagram holds */
+    BOOL needed = FALSE;
+    size_t total = 0;
+    void *ptr;
+    int i;
+
+    for (i = 0; i < count; i++)
+    {
+        if (!needed) needed = kernel_write_may_fail( iov[i].iov_base, iov[i].iov_len );
+        total += min( iov[i].iov_len, max_size );
+    }
+    if (!needed || !total) return NULL;
+    *size = ROUND_SIZE( 0, min( total, max_size ), host_page_mask );
+    if ((ptr = anon_mmap_alloc( *size, PROT_READ | PROT_WRITE )) == MAP_FAILED) return NULL;
+    return ptr;
+}
+
+
+/***********************************************************************
+ *           copy_bounce_buffer
+ *
+ * Copy the result of a call to the buffers it is for and free the bounce buffer. Returns the result.
+ */
+static ssize_t copy_bounce_buffer( const struct iovec *iov, int count, void *bounce, size_t size, ssize_t ret )
+{
+    int i, err = errno;
+    size_t len, pos = 0;
+
+    for (i = 0; ret > 0 && i < count && pos < (size_t)ret; i++, pos += len)
+    {
+        len = min( iov[i].iov_len, (size_t)ret - pos );
+        if (virtual_uninterrupted_write_memory( iov[i].iov_base, (char *)bounce + pos, len ))
+        {
+            ret = -1;
+            err = EFAULT;
+        }
+    }
+    munmap( bounce, size );
+    errno = err;
+    return ret;
+}
+
+
+/***********************************************************************
  *           virtual_locked_read
  */
 ssize_t virtual_locked_read( int fd, void *addr, size_t size )
 {
-    sigset_t sigset;
-    BOOL has_write_watch = FALSE;
-    int err = EFAULT;
+    struct iovec iov = { addr, size };
+    size_t bounce_size;
+    void *bounce;
 
-    ssize_t ret = read( fd, addr, size );
-    if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
-
-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    if (!check_write_access( addr, size, &has_write_watch ))
-    {
-        ret = read( fd, addr, size );
-        err = errno;
-        if (has_write_watch) update_write_watches( addr, size, max( 0, ret ));
-    }
-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
-    errno = err;
-    return ret;
+    if (!(bounce = alloc_bounce_buffer( &iov, 1, &bounce_size ))) return read( fd, addr, size );
+    return copy_bounce_buffer( &iov, 1, bounce, bounce_size, read( fd, bounce, min( size, bounce_size )));
 }
 
 
@@ -5219,29 +5615,23 @@ ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset )
  */
 ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags )
 {
-    sigset_t sigset;
-    size_t i;
-    BOOL has_write_watch = FALSE;
-    int err = EFAULT;
+    struct iovec bounce, *iov = hdr->msg_iov;
+    int count = hdr->msg_iovlen;
+    size_t bounce_size;
+    ssize_t ret;
 
-    ssize_t ret = recvmsg( fd, hdr, flags );
-    if (ret != -1 || use_kernel_writewatch || errno != EFAULT) return ret;
+    if (!(bounce.iov_base = alloc_bounce_buffer( iov, count, &bounce_size )))
+        return recvmsg( fd, hdr, flags );
 
-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    for (i = 0; i < hdr->msg_iovlen; i++)
-        if (check_write_access( hdr->msg_iov[i].iov_base, hdr->msg_iov[i].iov_len, &has_write_watch ))
-            break;
-    if (i == hdr->msg_iovlen)
-    {
-        ret = recvmsg( fd, hdr, flags );
-        err = errno;
-    }
-    if (has_write_watch)
-        while (i--) update_write_watches( hdr->msg_iov[i].iov_base, hdr->msg_iov[i].iov_len, 0 );
-
-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
-    errno = err;
-    return ret;
+    for (bounce.iov_len = 0; count; count--) bounce.iov_len += iov[count - 1].iov_len;
+    bounce.iov_len = min( bounce.iov_len, bounce_size );
+    count = hdr->msg_iovlen;
+    hdr->msg_iov = &bounce;
+    hdr->msg_iovlen = 1;
+    ret = recvmsg( fd, hdr, flags );
+    hdr->msg_iov = iov;
+    hdr->msg_iovlen = count;
+    return copy_bounce_buffer( iov, count, bounce.iov_base, bounce_size, ret );
 }
 
 
@@ -5561,7 +5951,8 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
         else if (view->protect & SEC_FILE) status = STATUS_ALREADY_COMMITTED;
         else if (view->protect & VPROT_FREE_PLACEHOLDER) status = STATUS_CONFLICTING_ADDRESSES;
-        else if (!(status = set_protection( view, base, size, protect )) && (view->protect & SEC_RESERVE))
+        else if (!(status = set_protection( view, base, size, protect, FALSE )) &&
+                 (view->protect & SEC_RESERVE))
         {
             SERVER_START_REQ( add_mapping_committed_range )
             {
@@ -5919,7 +6310,7 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
         call.virtual_protect.type = APC_VIRTUAL_PROTECT;
         call.virtual_protect.addr = wine_server_client_ptr( addr );
         call.virtual_protect.size = size;
-        call.virtual_protect.prot = new_prot;
+        call.virtual_protect.prot = new_prot & ~PAGE_WINE_TRAP_WRITES;
         status = server_queue_process_apc( process, &call, &result );
         if (status != STATUS_SUCCESS) return status;
 
@@ -5946,7 +6337,8 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
         if (get_committed_size( view, base, size, &vprot, VPROT_COMMITTED ) >= size && (vprot & VPROT_COMMITTED))
         {
             old = get_win32_prot( vprot, view->protect );
-            status = set_protection( view, base, size, new_prot );
+            status = set_protection( view, base, size, new_prot,
+                                     (new_prot & PAGE_WINE_TRAP_WRITES) && get_cross_process_work_list() );
         }
         else status = STATUS_NOT_COMMITTED;
     }
@@ -6557,6 +6949,41 @@ static unsigned int get_memory_image_info( HANDLE process, LPCVOID addr, MEMORY_
 }
 
 
+/* MemoryWineSharedWrite: whether a mapping other than the view at addr can write its pages, here or
+ * in another process, now or later. An x86 emulator then can't find writes to the code it compiled
+ * from the view by write-protecting it. 0 for a private allocation or an image. For a section without
+ * a file the server knows whether the section is gone and no other view of these pages is left. That
+ * is final, so the view loses its flag and is not asked about again. The answer and the unmap of
+ * another view in this process both hold virtual_mutex. */
+static NTSTATUS get_shared_write( const void *addr, ULONG *ret )
+{
+    struct file_view *view;
+    unsigned int status = STATUS_SUCCESS;
+    ULONG shared = 0;
+    sigset_t sigset;
+
+    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!(view = find_view( addr, 0 ))) status = STATUS_INVALID_ADDRESS;
+    else if (view->protect & VPROT_SHARED_WRITE)
+    {
+        shared = 1;
+        if (!(view->protect & SEC_FILE))
+        {
+            SERVER_START_REQ( get_view_shared_write )
+            {
+                req->base = wine_server_client_ptr( view->base );
+                if (!wine_server_call( req )) shared = reply->shared;
+            }
+            SERVER_END_REQ;
+            if (!shared) view->protect &= ~VPROT_SHARED_WRITE;
+        }
+    }
+    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    if (!status) *ret = shared;
+    return status;
+}
+
+
 /***********************************************************************
  *             NtQueryVirtualMemory   (NTDLL.@)
  *             ZwQueryVirtualMemory   (NTDLL.@)
@@ -6636,6 +7063,11 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
 
                 if (!heat_dlclose( (void *)(UINT_PTR)*handle )) return STATUS_SUCCESS;
             }
+            return STATUS_INVALID_HANDLE;
+
+        case MemoryWineSharedWrite:
+            if (len != sizeof(ULONG)) return STATUS_INFO_LENGTH_MISMATCH;
+            if (process == GetCurrentProcess()) return get_shared_write( addr, buffer );
             return STATUS_INVALID_HANDLE;
 
         default:
@@ -6881,6 +7313,19 @@ NTSTATUS WINAPI NtMapViewOfSectionEx( HANDLE handle, HANDLE process, PVOID *addr
 
 
 /***********************************************************************
+ *             free_section_view
+ *
+ * Free the memory of a section view, or turn it into a placeholder.
+ * virtual_mutex must be held by caller.
+ */
+static void free_section_view( struct file_view *view, ULONG flags )
+{
+    if (flags & MEM_PRESERVE_PLACEHOLDER) free_pages_preserve_placeholder( view, view->base, view->size );
+    else delete_view( view );
+}
+
+
+/***********************************************************************
  *             unmap_view_of_section
  *
  * NtUnmapViewOfSection[Ex] implementation.
@@ -6891,6 +7336,8 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
     struct file_view *view;
     unsigned int status = STATUS_NOT_MAPPED_VIEW;
     sigset_t sigset;
+    void *base;
+    BOOL image;
 
     if (process != NtCurrentProcess())
     {
@@ -6928,19 +7375,24 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
         }
     }
 
+    /* Once the server has dropped the last view that can write a section, it tells other processes
+     * that nothing writes it, see get_shared_write(), so no thread may write this one then. */
+    base = view->base;
+    image = !!(view->protect & SEC_IMAGE);
+    if (!image) free_section_view( view, flags );
+
     SERVER_START_REQ( unmap_view )
     {
-        req->base = wine_server_client_ptr( view->base );
+        req->base = wine_server_client_ptr( base );
         status = wine_server_call( req );
     }
     SERVER_END_REQ;
-    if (!status)
+    if (status) FIXME( "failed to unmap %p %x\n", base, status );
+    else if (image)
     {
-        if (view->protect & SEC_IMAGE) released = release_builtin_module( view->base );
-        if (flags & MEM_PRESERVE_PLACEHOLDER) free_pages_preserve_placeholder( view, view->base, view->size );
-        else delete_view( view );
+        released = release_builtin_module( base );
+        free_section_view( view, flags );
     }
-    else FIXME( "failed to unmap %p %x\n", view->base, status );
 done:
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     if (released) free_builtin_module( released );
@@ -7246,7 +7698,8 @@ NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, const void *addr, void *buf
 }
 
 
-static unsigned int server_write_memory( HANDLE process, void *addr, const void *buffer, SIZE_T *size )
+static unsigned int server_write_memory( HANDLE process, void *addr, const void *buffer, SIZE_T *size,
+                                         BOOL exec_write )
 {
     unsigned int status;
 
@@ -7254,6 +7707,7 @@ static unsigned int server_write_memory( HANDLE process, void *addr, const void 
     {
         req->handle     = wine_server_obj_handle( process );
         req->addr       = wine_server_client_ptr( addr );
+        req->exec_write = exec_write;
         wine_server_add_data( req, buffer, *size );
         status = wine_server_call( req );
         *size = reply->written;
@@ -7290,8 +7744,45 @@ static unsigned int retry_own_write( HANDLE process, void *addr, const void *buf
         vprot = get_host_page_vprot( page );
         make_exec_write_page_writable( page, &vprot );
     }
-    status = server_write_memory( process, addr, buffer, size );
+    status = server_write_memory( process, addr, buffer, size, FALSE );
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    return status;
+}
+
+
+/***********************************************************************
+ *           retry_exec_write
+ *
+ * The same for another process. Only that process knows whether a page without host write access
+ * is exec+write or read-only, so query it, and have the server write exec+write pages through the
+ * host protection. The server does that with the process suspended, so no thread can flip a page
+ * back before the write.
+ */
+static unsigned int retry_exec_write( HANDLE process, char *addr, const char *buffer, SIZE_T *size )
+{
+    unsigned int status = STATUS_PARTIAL_COPY;
+    MEMORY_BASIC_INFORMATION info;
+    SIZE_T len, done;
+    ULONG prot;
+
+    for (done = 0; done < *size; done += len)
+    {
+        if (NtQueryVirtualMemory( process, addr + done, MemoryBasicInformation, &info, sizeof(info), NULL ))
+        {
+            status = STATUS_PARTIAL_COPY;
+            break;
+        }
+        len = min( *size - done, info.RegionSize - (addr + done - (char *)info.BaseAddress) );
+        prot = info.Protect & ~(PAGE_NOCACHE | PAGE_WRITECOMBINE);  /* a guard page keeps failing */
+        status = server_write_memory( process, addr + done, buffer + done, &len,
+                                      prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY );
+        if (status)
+        {
+            done += len;
+            break;
+        }
+    }
+    *size = done;
     return status;
 }
 #endif
@@ -7321,15 +7812,17 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
             else can_retry = FALSE;
         }
 #endif
-        status = server_write_memory( process, addr, buffer, &size );
+        status = server_write_memory( process, addr, buffer, &size, FALSE );
 #ifdef WX_EXCLUSIVE_HOST
-        if (status == STATUS_PARTIAL_COPY && can_retry &&
-            (process == NtCurrentProcess() || !NtCompareObjects( process, NtCurrentProcess() )))
+        if (status == STATUS_PARTIAL_COPY && can_retry)
         {
             SIZE_T done = size;
 
             size = total - done;
-            status = retry_own_write( process, (char *)addr + done, (const char *)buffer + done, &size );
+            if (process == NtCurrentProcess() || !NtCompareObjects( process, NtCurrentProcess() ))
+                status = retry_own_write( process, (char *)addr + done, (const char *)buffer + done, &size );
+            else
+                status = retry_exec_write( process, (char *)addr + done, (const char *)buffer + done, &size );
             size += done;
         }
         free( copy );

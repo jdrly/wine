@@ -54,11 +54,14 @@ static NSString* const WineActivatingAppPIDKey = @"ActivatingAppPID";
 static NSString* const WineActivatingAppPrefixKey = @"ActivatingAppPrefix";
 static NSString* const WineActivatingAppConfigDirKey = @"ActivatingAppConfigDir";
 
-/* How long after activation or a full-screen or display change the cursor
-   is set again without trusting +[NSCursor currentCursor], and the least
-   time between two such sets driven by mouse moves. */
+/* How long after activation or a window, full-screen or display change the
+   cursor is set again without trusting +[NSCursor currentCursor], and the
+   least time between two such sets driven by mouse moves. */
 static const NSTimeInterval WineCursorReassertInterval = 0.5;
 static const NSTimeInterval WineCursorReassertMoveSpacing = 0.05;
+
+/* How often the cursor on the screen is checked while the program hides it. */
+static const NSTimeInterval WineHiddenCursorCheckInterval = 0.25;
 
 
 #if !defined(MAC_OS_VERSION_14_0) || MAC_OS_X_VERSION_MAX_ALLOWED < MAC_OS_VERSION_14_0
@@ -781,6 +784,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
     - (void) adjustWindowLevels
     {
         [self adjustWindowLevels:[NSApp isActive]];
+        /* Runs after windows were ordered in or out. */
+        [self reassertCursorSoon];
     }
 
     - (void) updateFullscreenWindows
@@ -1195,9 +1200,11 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
     /* The window server may still be finishing an activation or a
        full-screen or display change when the first mouse move arrives, and
-       a game driven by keyboard or gamepad sends none.  So for a short time
-       after such a change, moves over a Wine window force the cursor, and
-       one deferred update forces it once more after that time.  A burst of
+       a game driven by keyboard or gamepad sends none.  Shortly after a
+       window was ordered in or out, minimized or made key, AppKit can set
+       the arrow, also over the blank cursor.  So for a short time after
+       such a change, moves over a Wine window force the cursor, and one
+       deferred update forces it once more after that time.  A burst of
        changes shares the deferred update, which waits for the last one. */
     - (void) reassertCursorSoon
     {
@@ -1228,12 +1235,51 @@ static NSString* WineLocalizedString(unsigned int stringID)
         });
     }
 
+    /* Whether the window server shows blank_cursor().  No system cursor has
+       that size.  +[NSCursor currentSystemCursor] is deprecated and documented
+       to return nil in a future macOS.  That counts as not blank, so the
+       caller then sets the cursor at every check. */
+    - (BOOL) screenShowsBlankCursor
+    {
+        NSImage* shown = [[NSCursor currentSystemCursor] image];
+        return shown && NSEqualSizes([shown size], [[blank_cursor() image] size]);
+    }
+
+    /* The window server can show the arrow while AppKit still records the
+       blank cursor (see updateCursor:), also with the pointer at rest and with
+       no event that tells us.  So the cursor on the screen is checked for as
+       long as the program hides it and no other application is active.
+       hideCursor and applicationDidBecomeActive: start the checks. */
+    - (void) checkHiddenCursor
+    {
+        if (hiddenCursorCheckScheduled || !clientWantsCursorHidden || ![NSApp isActive]) return;
+
+        hiddenCursorCheckScheduled = TRUE;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(WineHiddenCursorCheckInterval * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            hiddenCursorCheckScheduled = FALSE;
+            /* The run loop's own pool can wait for the next event, and there
+               may be none for as long as the game is played with a gamepad. */
+            @autoreleasepool
+            {
+                if (clientWantsCursorHidden && [NSApp isActive] && ![self screenShowsBlankCursor] &&
+                    [self wineWindowUnderPoint:[NSEvent mouseLocation]])
+                {
+                    TRACE("setting the blank cursor again\n");
+                    [self updateCursor:TRUE];
+                }
+            }
+            [self checkHiddenCursor];
+        });
+    }
+
     - (void) hideCursor
     {
         if (!clientWantsCursorHidden)
         {
             clientWantsCursorHidden = TRUE;
             [self updateCursor:TRUE];
+            [self checkHiddenCursor];
             if (raw_mouse_when_cursor_hidden) /* GW2 on Mac (docs/gw2/adr/0035) */
                 [self swtorMouseUpdate];
         }
@@ -1396,6 +1442,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
         for (displayID in originalDisplayModes)
         {
             CGDisplayModeRef mode = CGDisplayCopyDisplayMode([displayID unsignedIntValue]);
+            if (!mode) // The display is gone
+                continue;
             [latentDisplayModes setObject:(id)mode forKey:displayID];
             CGDisplayModeRelease(mode);
         }
@@ -1788,9 +1836,9 @@ static NSString* WineLocalizedString(unsigned int stringID)
         if (wasOnWineWindow != (lastTargetWindow != nil))
             [self updateCursorLocationAssistance];
 
-        /* Shortly after activation or a full-screen or display change the
-           window server can show a cursor other than the one AppKit last
-           recorded (see reassertCursorSoon). */
+        /* Shortly after activation or a window, full-screen or display
+           change the window server can show a cursor other than the one we
+           set or AppKit last recorded (see reassertCursorSoon). */
         if (lastTargetWindow &&
             [anEvent timestamp] - cursorReassertTime < WineCursorReassertInterval &&
             [anEvent timestamp] - lastCursorReassertMoveTime >= WineCursorReassertMoveSpacing)
@@ -2678,6 +2726,7 @@ static NSString* WineLocalizedString(unsigned int stringID)
            elsewhere, such as over the Dock, put the arrow back. */
         lastTargetWindow = [self wineWindowUnderPoint:[NSEvent mouseLocation]];
         [self updateCursor:lastTargetWindow != nil];
+        [self checkHiddenCursor];
         [self updateCursorLocationAssistance];
 
         if (native_fullscreen) /* GW2 on Mac (jdrly/gw2-on-mac#422) */

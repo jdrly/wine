@@ -943,6 +943,7 @@ static void dump_map_view_request( const struct map_view_request *req )
     dump_uint64( ", base=", &req->base );
     dump_uint64( ", size=", &req->size );
     dump_uint64( ", start=", &req->start );
+    fprintf( stderr, ", copy=%d", req->copy );
 }
 
 static void dump_map_image_view_request( const struct map_image_view_request *req )
@@ -976,6 +977,16 @@ static void dump_get_image_view_info_reply( const struct get_image_view_info_rep
 static void dump_unmap_view_request( const struct unmap_view_request *req )
 {
     dump_uint64( " base=", &req->base );
+}
+
+static void dump_get_view_shared_write_request( const struct get_view_shared_write_request *req )
+{
+    dump_uint64( " base=", &req->base );
+}
+
+static void dump_get_view_shared_write_reply( const struct get_view_shared_write_reply *req )
+{
+    fprintf( stderr, " shared=%d", req->shared );
 }
 
 static void dump_get_mapping_committed_range_request( const struct get_mapping_committed_range_request *req )
@@ -1109,6 +1120,7 @@ static void dump_write_process_memory_request( const struct write_process_memory
 {
     fprintf( stderr, " handle=%04x", req->handle );
     dump_uint64( ", addr=", &req->addr );
+    fprintf( stderr, ", exec_write=%d", req->exec_write );
     dump_varargs_bytes( ", data=", cur_size );
 }
 
@@ -3501,7 +3513,7 @@ static void dump_d3dkmt_object_open_name_reply( const struct d3dkmt_object_open_
 
 static void dump_d3dkmt_mutex_acquire_request( const struct d3dkmt_mutex_acquire_request *req )
 {
-    fprintf( stderr, " mutex=%08x", req->mutex );
+    fprintf( stderr, " handle=%04x", req->handle );
     fprintf( stderr, ", key_value=%08x", req->key_value );
     fprintf( stderr, ", wait_handle=%04x", req->wait_handle );
     fprintf( stderr, ", wait_status=%08x", req->wait_status );
@@ -3517,8 +3529,7 @@ static void dump_d3dkmt_mutex_acquire_reply( const struct d3dkmt_mutex_acquire_r
 
 static void dump_d3dkmt_mutex_release_request( const struct d3dkmt_mutex_release_request *req )
 {
-    fprintf( stderr, " mutex=%08x", req->mutex );
-    fprintf( stderr, ", abandon=%d", req->abandon );
+    fprintf( stderr, " handle=%04x", req->handle );
     fprintf( stderr, ", key_value=%08x", req->key_value );
     dump_uint64( ", fence_value=", &req->fence_value );
     fprintf( stderr, ", runtime_size=%u", req->runtime_size );
@@ -3635,6 +3646,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_map_builtin_view_request,
     (dump_func)dump_get_image_view_info_request,
     (dump_func)dump_unmap_view_request,
+    (dump_func)dump_get_view_shared_write_request,
     (dump_func)dump_get_mapping_committed_range_request,
     (dump_func)dump_add_mapping_committed_range_request,
     (dump_func)dump_is_same_mapping_request,
@@ -3949,6 +3961,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     NULL,
     (dump_func)dump_get_image_view_info_reply,
     NULL,
+    (dump_func)dump_get_view_shared_write_reply,
     (dump_func)dump_get_mapping_committed_range_reply,
     NULL,
     NULL,
@@ -4263,6 +4276,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "map_builtin_view",
     "get_image_view_info",
     "unmap_view",
+    "get_view_shared_write",
     "get_mapping_committed_range",
     "add_mapping_committed_range",
     "is_same_mapping",

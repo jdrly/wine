@@ -2281,6 +2281,11 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
     case WM_WINE_SETPIXELFORMAT:
         set_window_pixel_format( hwnd, wparam, lparam );
         return 0;
+    case WM_WINE_SURFACE_SHARE:
+        return share_window_surface( hwnd, wparam );
+    case WM_WINE_SURFACE_FLUSH:
+        flush_shared_window_surface( hwnd, wparam, lparam );
+        return 0;
     case WM_WINE_TRACKMOUSEEVENT:
     {
         TRACKMOUSEEVENT info;
@@ -3542,6 +3547,7 @@ DWORD WINAPI NtUserWaitForInputIdle( HANDLE process, DWORD timeout, BOOL wow )
         LARGE_INTEGER time;
 
         status = NtWaitForMultipleObjects( 2, handles, WaitAny, FALSE, get_nt_timeout( &time, timeout ) );
+        NtClose( handles[1] );
         if (NT_ERROR(status))
         {
             SetLastError( RtlNtStatusToDosError( status ));
@@ -3555,28 +3561,30 @@ DWORD WINAPI NtUserWaitForInputIdle( HANDLE process, DWORD timeout, BOOL wow )
         ret = NtUserMsgWaitForMultipleObjectsEx( 2, handles, timeout - elapsed, QS_SENDMESSAGE, 0 );
         switch (ret)
         {
-        case WAIT_OBJECT_0:
-            return 0;
         case WAIT_OBJECT_0+2:
             process_sent_messages();
-            break;
+            if (timeout != INFINITE)
+            {
+                elapsed = NtGetTickCount() - start_time;
+                if (elapsed > timeout)
+                {
+                    ret = WAIT_TIMEOUT;
+                    break;
+                }
+            }
+            continue;
         case WAIT_TIMEOUT:
         case WAIT_FAILED:
             TRACE("timeout or error\n");
-            return ret;
-        default:
+            break;
+         default:
             TRACE("finished\n");
-            return 0;
+            ret = 0;
+            break;
         }
-        if (timeout != INFINITE)
-        {
-            elapsed = NtGetTickCount() - start_time;
-            if (elapsed > timeout)
-                break;
-        }
+        NtClose( handles[1] );
+        return ret;
     }
-
-    return WAIT_TIMEOUT;
 }
 
 /***********************************************************************

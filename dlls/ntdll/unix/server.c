@@ -28,6 +28,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #ifdef HAVE_LWP_H
 #include <lwp.h>
 #endif
@@ -65,6 +66,7 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <crt_externs.h>
+#include <dispatch/dispatch.h>
 #include <spawn.h>
 #include "heatmach.h"
 #ifndef _POSIX_SPAWN_DISABLE_ASLR
@@ -164,7 +166,7 @@ static DECLSPEC_NORETURN void server_protocol_error( const char *err, ... )
     fprintf( stderr, "wine client error:%x: ", GetCurrentThreadId() );
     vfprintf( stderr, err, args );
     va_end( args );
-    abort_thread(1);
+    crash_thread();
 }
 
 
@@ -175,7 +177,7 @@ static DECLSPEC_NORETURN void server_protocol_perror( const char *err )
 {
     fprintf( stderr, "wine client error:%x: ", GetCurrentThreadId() );
     perror( err );
-    abort_thread(1);
+    crash_thread();
 }
 
 
@@ -265,29 +267,97 @@ static unsigned int send_request( int request_fd, const struct __server_request_
 
 
 /***********************************************************************
+ *           read_reply_pipe
+ *
+ * Read from the reply pipe until size is 0. Return an errno value, EPIPE at the end of the pipe.
+ */
+static int read_reply_pipe( int reply_fd, char **buffer, size_t *size )
+{
+    while (*size)
+    {
+        ssize_t ret = read( reply_fd, *buffer, *size );
+
+        if (!ret) return EPIPE;
+        if (ret < 0)
+        {
+            if (errno == EINTR) continue;
+            return errno;
+        }
+        *buffer += ret;
+        *size -= ret;
+    }
+    return 0;
+}
+
+
+/***********************************************************************
+ *           copy_reply_data
+ *
+ * Read reply data through a buffer on the stack. A page the host maps read-only, for example
+ * because of a write watch, is opened by the fault of the memcpy. If the application can't write it
+ * either, set *status, but read all of the data: the next call would take the rest for its reply.
+ */
+static DECLSPEC_NOINLINE int copy_reply_data( int reply_fd, char *buffer, size_t size, unsigned int *status )
+{
+    struct thread_data *thread = get_thread_data();
+    void *prev_jmp = thread->jmp_buf;
+    volatile size_t left = size;
+    volatile int err = 0;
+    char data[4096];
+
+    /* the signal handler that suspends a thread gets here too, and may have interrupted a __TRY */
+    thread->jmp_buf = NULL;
+    __TRY
+    {
+        while (left)
+        {
+            char *dst = buffer + size - left, *ptr = data;
+            /* end at a page boundary, so that nothing after a page that can't be written changes */
+            size_t len = min( left, sizeof(data) - ((UINT_PTR)dst & (sizeof(data) - 1)) ), rest = len;
+
+            if ((err = read_reply_pipe( reply_fd, &ptr, &rest ))) break;
+            left -= len;
+            memcpy( dst, data, len );
+        }
+    }
+    __EXCEPT
+    {
+        *status = STATUS_ACCESS_VIOLATION;
+    }
+    __ENDTRY
+    thread->jmp_buf = prev_jmp;
+
+    while (left && !err)
+    {
+        char *ptr = data;
+        size_t len = min( left, sizeof(data) ), rest = len;
+
+        err = read_reply_pipe( reply_fd, &ptr, &rest );
+        left -= len;
+    }
+    return err;
+}
+
+
+/***********************************************************************
  *           read_reply_data
  *
  * Read data from the reply buffer; helper for wait_reply.
  */
 static unsigned int read_reply_data( int reply_fd, void *buffer, size_t size )
 {
-    int ret;
+    unsigned int status = STATUS_SUCCESS;
+    char *ptr = buffer;
+    int err = EFAULT;
 
-    for (;;)
-    {
-        if ((ret = read( reply_fd, buffer, size )) > 0)
-        {
-            if (!(size -= ret)) return STATUS_SUCCESS;
-            buffer = (char *)buffer + ret;
-            continue;
-        }
-        if (!ret) break;
-        if (errno == EINTR) continue;
-        if (errno == EPIPE) break;
-        server_protocol_perror("read");
-    }
-    /* the server closed the connection; time to die... */
-    return server_ended_thread( 0 );
+    /* On macOS a read that faults in its second piece of the pipe's contents has lost the first one.
+     * The server writes a small reply at once into the empty pipe, so that one is in one piece. */
+    if (size + sizeof(union generic_reply) <= PIPE_BUF) err = read_reply_pipe( reply_fd, &ptr, &size );
+    if (err == EFAULT) err = copy_reply_data( reply_fd, ptr, size, &status );
+    if (!err) return status;
+    if (err == EPIPE) return server_ended_thread( 0 );  /* the server closed the connection; time to die... */
+    errno = err;
+    server_protocol_perror("read");
 }
 
 
@@ -1402,6 +1472,31 @@ static const char *init_server_dir( dev_t dev, ino_t ino )
 
 
 /***********************************************************************
+ *           check_c_drive_link
+ *
+ * Exit if the C: drive is a link whose target is not a directory, for instance
+ * on a disk that is not connected. A missing link is no error: another process
+ * may be creating the prefix. It creates the target before the link, so look
+ * at the target once more after the link was there.
+ */
+static void check_c_drive_link(void)
+{
+    char target[PATH_MAX];
+    struct stat st;
+    ssize_t len = readlink( "dosdevices/c:", target, sizeof(target) - 1 );
+
+    if (len == -1) return;
+    if (!stat( "dosdevices/c:", &st ))
+    {
+        if (S_ISDIR( st.st_mode )) return;
+        errno = ENOTDIR;
+    }
+    target[len] = 0;
+    fatal_error( "the C: drive '%s/dosdevices/c:' points to '%s': %s\n", config_dir, target, strerror( errno ));
+}
+
+
+/***********************************************************************
  *           setup_config_dir
  *
  * Setup the wine configuration dir.
@@ -1441,6 +1536,7 @@ static int setup_config_dir(void)
         symlink( "/", "dosdevices/z:" );
     }
     else if (errno != EEXIST) fatal_perror( "cannot create %s/dosdevices", config_dir );
+    else if (stat( "dosdevices/c:", &st ) == -1 || !S_ISDIR( st.st_mode )) check_c_drive_link();
 
     if (fd_cwd == -1) fd_cwd = open( "dosdevices/c:", O_RDONLY );
     fcntl( fd_cwd, F_SETFD, FD_CLOEXEC );
@@ -1608,7 +1704,44 @@ static mach_port_t receive_mach_port( obj_handle_t *handle )
     return MACH_PORT_VALID(msg.header.msgh_remote_port) ? msg.header.msgh_remote_port : MACH_PORT_NULL;
 }
 
-/* I prepare both ports here and send them at init_process_done (jdrly/gw2-on-mac#513). */
+/* Runs on a libdispatch thread, not a Wine thread, so it must not use the
+ * TEB, debug channels included. */
+static void server_port_dead( void *arg )
+{
+    /* The wineserver is gone. A thread that talks to it then finds the
+     * connection closed and exits, and the process with its last thread, but
+     * a waiting thread would never notice: it sleeps in msync's shared memory
+     * or in a read of its wait pipe, whose write end this process holds too.
+     * End the process as those threads would. */
+    abort_process( 0 );
+}
+
+/* Have the kernel tell us when wineserver's port dies, which it does
+ * whenever the wineserver process ends, however it ends. */
+static void watch_server_port(void)
+{
+    dispatch_queue_t queue;
+    dispatch_source_t source = NULL;
+
+    /* A private serial queue runs on an overcommit thread, which the limit
+     * of the process's dispatch worker pool does not hold back; the handler
+     * has to run even when other code has used up that pool. */
+    queue = dispatch_queue_create( "wine-server-watch",
+                                   dispatch_queue_attr_make_with_qos_class( DISPATCH_QUEUE_SERIAL,
+                                                                            QOS_CLASS_UTILITY, 0 ));
+    if (queue)
+        source = dispatch_source_create( DISPATCH_SOURCE_TYPE_MACH_SEND, wineserver_port,
+                                         DISPATCH_MACH_SEND_DEAD, queue );
+    if (!source)
+    {
+        ERR( "cannot watch the wineserver port; this process will not notice when wineserver ends\n" );
+        return;
+    }
+    dispatch_source_set_event_handler_f( source, server_port_dead );
+    dispatch_resume( source );
+}
+
+/* look up the server's port and watch it */
 static void init_wineserver_port(void)
 {
     mach_port_t bootstrap_port;
@@ -1627,6 +1760,13 @@ static void init_wineserver_port(void)
         fatal_error( "cannot find the server port: 0x%08x\n", kret );
 
     mach_port_deallocate(mach_task_self(), bootstrap_port);
+    watch_server_port();
+}
+
+/* I prepare both ports here and send them at init_process_done (jdrly/gw2-on-mac#513). */
+static void send_task_port(void)
+{
+    if (!wineserver_port) return;
 
     if (mach_port_allocate( mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &message_port ) != KERN_SUCCESS)
         fatal_error( "Can't allocate port\n" );
@@ -1920,6 +2060,12 @@ void server_init_process( struct thread_data *data )
 
     if (ret) server_protocol_error( "init_first_thread failed with status %x\n", ret );
 
+#ifdef __APPLE__
+    /* Before msync_init(): it waits for a mach message from the server, and
+     * nothing but the watch ends that wait when the server dies. */
+    init_wineserver_port();
+#endif
+
     if (!supported_machines_count)
         fatal_error( "'%s' is a 64-bit installation, it cannot be used with a 32-bit wineserver.\n",
                      config_dir );
@@ -1960,7 +2106,7 @@ void server_init_process_done(void)
     close( initial_cwd );
 
 #ifdef __APPLE__
-    init_wineserver_port();
+    send_task_port();
     if ((status = apple_spawn_main_thread()))
         ERR("Failed to spawn main thread, status %x\n", status);
 #endif

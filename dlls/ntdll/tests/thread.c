@@ -43,6 +43,7 @@ static NTSTATUS  (WINAPI *pNtQueueApcThreadEx)(HANDLE handle, HANDLE reserve_han
 static NTSTATUS  (WINAPI *pNtQueueApcThreadEx2)(HANDLE handle, HANDLE reserve_handle, ULONG flags, PNTAPCFUNC func,
                                                 ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3);
 static NTSTATUS  (WINAPI *pRtlWow64GetProcessMachines)(HANDLE, WORD*, WORD*);
+static LONGLONG  (WINAPI *pRtlGetSystemTimePrecise)(void);
 
 #ifdef __x86_64__
 static NTSTATUS (WINAPI *pNtAllocateVirtualMemoryEx)(HANDLE, PVOID *, SIZE_T *, ULONG, ULONG,
@@ -65,6 +66,7 @@ static void init_function_pointers(void)
     GET_FUNC( NtQueueApcThreadEx2 );
     GET_FUNC( NtResumeProcess );
     GET_FUNC( RtlWow64GetProcessMachines );
+    GET_FUNC( RtlGetSystemTimePrecise );
     GET_FUNC( _errno );
 
 #ifdef __x86_64__
@@ -327,6 +329,128 @@ static void test_NtTerminateProcess(void)
         CloseHandle( pi.hProcess );
         CloseHandle( pi.hThread );
     }
+}
+
+/* the number of exceptions the child raised and the code of the first one */
+static LONG *exit_exceptions;
+
+static LONG CALLBACK exit_exception_handler( EXCEPTION_POINTERS *ptrs )
+{
+    InterlockedCompareExchange( &exit_exceptions[1], ptrs->ExceptionRecord->ExceptionCode, 0 );
+    InterlockedIncrement( &exit_exceptions[0] );
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static DWORD WINAPI exit_in_call_proc( void *arg )
+{
+    LONG *started = arg;
+
+    InterlockedIncrement( started );
+    for (;;) pRtlGetSystemTimePrecise();
+    return 0;
+}
+
+static void exit_in_call_subprocess( const char *mode, const char *name )
+{
+    LONG started = 0;
+    HANDLE mapping;
+    unsigned int i;
+
+    if (!(mapping = OpenFileMappingA( FILE_MAP_WRITE, FALSE, name ))) ExitProcess( 1 );
+    if (!(exit_exceptions = MapViewOfFile( mapping, FILE_MAP_WRITE, 0, 0, 0 ))) ExitProcess( 2 );
+    AddVectoredExceptionHandler( TRUE, exit_exception_handler );
+    for (i = 0; i < 8; i++)
+    {
+        HANDLE thread = CreateThread( NULL, 0, exit_in_call_proc, &started, 0, NULL );
+        if (!thread) ExitProcess( 3 );
+        CloseHandle( thread );
+    }
+    while (InterlockedCompareExchange( &started, 0, 0 ) < 8) Sleep( 1 );
+
+    if (!strcmp( mode, "exit" )) ExitProcess( 0x55 );
+    TerminateProcess( GetCurrentProcess(), 0x55 );
+}
+
+/* The process ends while its other threads are inside a short call into the
+ * system, here the unix call of RtlGetSystemTimePrecise() on Wine. */
+static void test_exit_in_call(void)
+{
+    static const struct
+    {
+        const char *mode;
+        unsigned int runs;
+    }
+    tests[] =
+    {
+        { "exit", 200 },
+        { "terminate", 100 },
+    };
+    char cmdline[MAX_PATH + 64], name[64], **argv;
+    unsigned int i, j, failed, excepted;
+    DWORD code, failed_code, first_exception;
+    HANDLE mapping;
+    LONG *shared;
+    BOOL res, hung = FALSE;
+
+    if (!pRtlGetSystemTimePrecise)
+    {
+        win_skip( "RtlGetSystemTimePrecise is not available\n" );
+        return;
+    }
+
+    winetest_get_mainargs( &argv );
+    sprintf( name, "winetest_exit_in_call_%lu", GetCurrentProcessId() );
+    mapping = CreateFileMappingA( INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, name );
+    ok( mapping != NULL, "CreateFileMappingA failed, error %lu\n", GetLastError() );
+    shared = MapViewOfFile( mapping, FILE_MAP_WRITE, 0, 0, 0 );
+    ok( shared != NULL, "MapViewOfFile failed, error %lu\n", GetLastError() );
+    if (!shared) return;
+
+    /* one child that does not end fails the test, the others are not run */
+    for (i = 0; i < ARRAY_SIZE(tests) && !hung; i++)
+    {
+        failed = excepted = 0;
+        failed_code = first_exception = 0;
+        for (j = 0; j < tests[i].runs && !hung; j++)
+        {
+            STARTUPINFOA si = { sizeof(si) };
+            PROCESS_INFORMATION pi;
+            DWORD ret;
+
+            shared[0] = shared[1] = 0;
+            sprintf( cmdline, "%s %s exit_in_call %s %s", argv[0], argv[1], tests[i].mode, name );
+            res = CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
+            ok( res, "CreateProcessA failed, error %lu\n", GetLastError() );
+            if (!res) break;
+            ret = WaitForSingleObject( pi.hProcess, 10000 );
+            ok( !ret, "%s: run %u did not end, ret %#lx\n", tests[i].mode, j, ret );
+            if (ret)
+            {
+                TerminateProcess( pi.hProcess, 1 );
+                WaitForSingleObject( pi.hProcess, 1000 );
+                hung = TRUE;
+            }
+            GetExitCodeProcess( pi.hProcess, &code );
+            if (code != 0x55)
+            {
+                failed++;
+                failed_code = code;
+            }
+            if (shared[0])
+            {
+                if (!excepted++) first_exception = shared[1];
+            }
+            CloseHandle( pi.hProcess );
+            CloseHandle( pi.hThread );
+        }
+        ok( !failed, "%s: %u of %u runs ended with another exit code, last %#lx\n",
+            tests[i].mode, failed, j, failed_code );
+        ok( !excepted, "%s: %u of %u runs raised an exception, first code %#lx\n",
+            tests[i].mode, excepted, j, first_exception );
+    }
+
+    UnmapViewOfFile( shared );
+    CloseHandle( mapping );
 }
 
 static void CALLBACK test_thread_bypass_process_freeze_proc(void *param)
@@ -725,12 +849,18 @@ START_TEST(thread)
         terminate_subprocess( atoi( argv[3] ));
         return;
     }
+    if (argc > 4 && !strcmp( argv[2], "exit_in_call" ))
+    {
+        exit_in_call_subprocess( argv[3], argv[4] );
+        return;
+    }
 
     test_dbg_hidden_thread_creation();
     test_unique_teb();
     test_errno();
     test_NtCreateUserProcess();
     test_NtTerminateProcess();
+    test_exit_in_call();
     test_thread_bypass_process_freeze();
     test_NtQueueApcThreadEx();
     test_skip_thread_attach();

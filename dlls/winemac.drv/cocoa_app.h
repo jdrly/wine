@@ -95,6 +95,7 @@ enum {
     NSTimeInterval cursorReassertTime;
     NSTimeInterval lastCursorReassertMoveTime;
     BOOL        cursorReassertScheduled;
+    BOOL        hiddenCursorCheckScheduled;
 
     NSTimeInterval lastSetCursorPositionTime;
 
@@ -143,6 +144,7 @@ enum {
     - (WineWindow*) frontWineWindow;
     - (BOOL) isAnyWineWindowVisible;
     - (void) adjustWindowLevels;
+    - (void) reassertCursorSoon;
     - (void) prepareToMiniaturize;
     - (void) updateFullscreenPresentation:(BOOL)active;
     - (void) updateCursorLocationAssistance;

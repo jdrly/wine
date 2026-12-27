@@ -924,6 +924,369 @@ static void test_event(void)
     ok(ret, "got error %lu\n", GetLastError());
 }
 
+struct event_waiter_params
+{
+    HANDLE events[2];
+    HANDLE ready;
+    DWORD count;
+    BOOL alertable;
+};
+
+static DWORD WINAPI event_waiter_thread( void *arg )
+{
+    struct event_waiter_params *params = arg;
+
+    ReleaseSemaphore( params->ready, 1, NULL );
+    return WaitForMultipleObjectsEx( params->count, params->events, FALSE, INFINITE, params->alertable );
+}
+
+/* each SetEvent() on an auto-reset event releases one of the threads that wait on it */
+static void test_event_waiters(void)
+{
+    static const struct
+    {
+        DWORD count;
+        BOOL alertable;
+        BOOL reset;
+    }
+    tests[] =
+    {
+        { 1, FALSE, FALSE },
+        { 1, FALSE, TRUE },
+        { 1, TRUE, FALSE },
+        { 2, FALSE, FALSE },
+        { 2, FALSE, TRUE },
+    };
+    struct event_waiter_params params;
+    HANDLE threads[2], event;
+    unsigned int i, j, round;
+    DWORD ret;
+
+    event = CreateEventW( NULL, FALSE, FALSE, NULL );
+    params.events[0] = event;
+    params.events[1] = CreateEventW( NULL, FALSE, FALSE, NULL );
+    params.ready = CreateSemaphoreW( NULL, 0, 2, NULL );
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        params.count = tests[i].count;
+        params.alertable = tests[i].alertable;
+
+        for (round = 0; round < 10; round++)
+        {
+            winetest_push_context( "test %u round %u", i, round );
+
+            for (j = 0; j < 2; j++) threads[j] = CreateThread( NULL, 0, event_waiter_thread, &params, 0, NULL );
+            for (j = 0; j < 2; j++)
+            {
+                ret = WaitForSingleObject( params.ready, 5000 );
+                ok( !ret, "got %lu\n", ret );
+            }
+            Sleep( 20 );
+
+            SetEvent( event );
+            /* the event is not signaled, the set released a thread */
+            if (tests[i].reset) ResetEvent( event );
+            SetEvent( event );
+
+            ret = WaitForMultipleObjects( 2, threads, TRUE, 1000 );
+            ok( !ret, "got %lu\n", ret );
+            for (j = 0; ret && j < 50; j++)
+            {
+                SetEvent( event );
+                ret = WaitForMultipleObjects( 2, threads, TRUE, 100 );
+            }
+            for (j = 0; j < 2; j++)
+            {
+                GetExitCodeThread( threads[j], &ret );
+                ok( !ret, "thread %u got %lu\n", j, ret );
+                CloseHandle( threads[j] );
+            }
+            ResetEvent( event );
+
+            winetest_pop_context();
+        }
+    }
+
+    /* without a thread that waits, any number of sets releases one later wait */
+    SetEvent( event );
+    SetEvent( event );
+    SetEvent( event );
+    ret = WaitForSingleObject( event, 0 );
+    ok( !ret, "got %lu\n", ret );
+    ret = WaitForSingleObject( event, 0 );
+    ok( ret == WAIT_TIMEOUT, "got %lu\n", ret );
+
+    CloseHandle( params.ready );
+    CloseHandle( params.events[1] );
+    CloseHandle( event );
+}
+
+/* a thread that is suspended in a wait on an auto-reset event misses a pulse,
+ * but not a set that is still there when it runs again */
+static void test_suspended_event_waiter(void)
+{
+    static const struct
+    {
+        DWORD count;
+        BOOL alertable;
+    }
+    tests[] =
+    {
+        { 1, FALSE },
+        { 1, TRUE },
+        { 2, FALSE },
+    };
+    struct event_waiter_params params;
+    HANDLE thread, event;
+    unsigned int i, round;
+    CONTEXT context;
+    DWORD ret;
+
+    event = CreateEventW( NULL, FALSE, FALSE, NULL );
+    params.events[0] = event;
+    params.events[1] = CreateEventW( NULL, FALSE, FALSE, NULL );
+    params.ready = CreateSemaphoreW( NULL, 0, 1, NULL );
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        params.count = tests[i].count;
+        params.alertable = tests[i].alertable;
+
+        for (round = 0; round < 5; round++)
+        {
+            winetest_push_context( "test %u round %u", i, round );
+
+            thread = CreateThread( NULL, 0, event_waiter_thread, &params, 0, NULL );
+            ret = WaitForSingleObject( params.ready, 5000 );
+            ok( !ret, "got %lu\n", ret );
+            Sleep( 20 );
+
+            ret = SuspendThread( thread );
+            ok( !ret, "got %lu\n", ret );
+            /* returns once the thread is suspended */
+            context.ContextFlags = CONTEXT_CONTROL;
+            ret = GetThreadContext( thread, &context );
+            ok( ret, "got error %lu\n", GetLastError() );
+            PulseEvent( event );
+            ret = ResumeThread( thread );
+            ok( ret == 1, "got %lu\n", ret );
+            ret = WaitForSingleObject( thread, 50 );
+            ok( ret == WAIT_TIMEOUT, "got %lu\n", ret );
+
+            SuspendThread( thread );
+            GetThreadContext( thread, &context );
+            SetEvent( event );
+            ResumeThread( thread );
+            ret = WaitForSingleObject( thread, 5000 );
+            ok( !ret, "got %lu\n", ret );
+            GetExitCodeThread( thread, &ret );
+            ok( !ret, "got %lu\n", ret );
+            CloseHandle( thread );
+            ResetEvent( event );
+
+            winetest_pop_context();
+        }
+    }
+
+    CloseHandle( params.ready );
+    CloseHandle( params.events[1] );
+    CloseHandle( event );
+}
+
+/* SetEvent() on a manual-reset event releases the threads that wait on it,
+ * also if ResetEvent() follows before they run, but none that waits later */
+static void test_manual_event_waiters(void)
+{
+    static const struct
+    {
+        DWORD count;
+        BOOL alertable;
+        BOOL pulse;
+    }
+    tests[] =
+    {
+        { 1, FALSE, FALSE },
+        { 1, TRUE, FALSE },
+        { 2, FALSE, FALSE },
+        { 1, FALSE, TRUE },
+    };
+    struct event_waiter_params params;
+    HANDLE threads[3], event;
+    unsigned int i, j, round;
+    DWORD ret;
+
+    event = CreateEventW( NULL, TRUE, FALSE, NULL );
+    params.events[0] = event;
+    params.events[1] = CreateEventW( NULL, FALSE, FALSE, NULL );
+    params.ready = CreateSemaphoreW( NULL, 0, 3, NULL );
+
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        params.count = tests[i].count;
+        params.alertable = tests[i].alertable;
+
+        for (round = 0; round < 10; round++)
+        {
+            winetest_push_context( "test %u round %u", i, round );
+
+            for (j = 0; j < 2; j++) threads[j] = CreateThread( NULL, 0, event_waiter_thread, &params, 0, NULL );
+            for (j = 0; j < 2; j++)
+            {
+                ret = WaitForSingleObject( params.ready, 5000 );
+                ok( !ret, "got %lu\n", ret );
+            }
+            Sleep( 20 );
+
+            SetEvent( event );
+            if (tests[i].pulse) PulseEvent( event );
+            else ResetEvent( event );
+
+            threads[2] = CreateThread( NULL, 0, event_waiter_thread, &params, 0, NULL );
+            ret = WaitForSingleObject( params.ready, 5000 );
+            ok( !ret, "got %lu\n", ret );
+
+            ret = WaitForMultipleObjects( 2, threads, TRUE, 1000 );
+            ok( !ret, "got %lu\n", ret );
+            ret = WaitForSingleObject( threads[2], 50 );
+            ok( ret == WAIT_TIMEOUT, "got %lu\n", ret );
+
+            SetEvent( event );
+            ret = WaitForMultipleObjects( 3, threads, TRUE, 5000 );
+            ok( !ret, "got %lu\n", ret );
+            for (j = 0; j < 3; j++)
+            {
+                GetExitCodeThread( threads[j], &ret );
+                ok( !ret, "thread %u got %lu\n", j, ret );
+                CloseHandle( threads[j] );
+            }
+            ResetEvent( event );
+
+            winetest_pop_context();
+        }
+    }
+
+    CloseHandle( params.ready );
+    CloseHandle( params.events[1] );
+    CloseHandle( event );
+}
+
+#define MUTEX_OWNER_THREADS 4
+
+static HANDLE create_owner_mutex( unsigned int i )
+{
+    char name[32];
+
+    sprintf( name, "WineTestMutexOwner%u", i );
+    return CreateMutexA( NULL, FALSE, name );
+}
+
+static HANDLE mutex_owner_event; /* signaled, for a wait for all of it and the mutex */
+
+static DWORD WINAPI mutex_owner_thread( void *mutex )
+{
+    HANDLE objects[2] = { mutex, mutex_owner_event };
+    volatile unsigned int i;
+
+    for (;;)
+    {
+        if (mutex_owner_event) WaitForMultipleObjects( 2, objects, TRUE, INFINITE );
+        else WaitForSingleObject( mutex, INFINITE );
+        for (i = 0; i < 200; i++) /* nothing */;
+        ReleaseMutex( mutex );
+    }
+}
+
+static void run_mutex_owner( BOOL wait_all )
+{
+    HANDLE ready = OpenEventA( EVENT_MODIFY_STATE, FALSE, "WineTestMutexOwnerReady" );
+    unsigned int i;
+
+    if (wait_all) mutex_owner_event = CreateEventW( NULL, TRUE, TRUE, NULL );
+    for (i = 1; i < MUTEX_OWNER_THREADS; i++)
+        CreateThread( NULL, 0, mutex_owner_thread, create_owner_mutex( i ), 0, NULL );
+    SetEvent( ready );
+    mutex_owner_thread( create_owner_mutex( 0 ) );
+}
+
+static LONG mutex_owner_ended;
+
+static DWORD WINAPI mutex_owner_waiter_thread( void *mutex )
+{
+    DWORD ret;
+    LONG ended;
+
+    do
+    {
+        ended = ReadAcquire( &mutex_owner_ended );
+        ret = WaitForSingleObject( mutex, 3000 );
+        if (ret && ret != WAIT_ABANDONED) return ret;
+        ReleaseMutex( mutex );
+    } while (!ended);
+    return 0;
+}
+
+/* No thread of a terminated process keeps a mutex, and a thread that waited for
+ * it meanwhile gets it. */
+static void test_terminated_mutex_owner(void)
+{
+    HANDLE ready, mutexes[MUTEX_OWNER_THREADS], threads[MUTEX_OWNER_THREADS];
+    STARTUPINFOA si = { .cb = sizeof(si) };
+    char **argv, cmdline[MAX_PATH];
+    PROCESS_INFORMATION pi;
+    unsigned int i, round;
+    BOOL lost = FALSE;
+    DWORD ret;
+
+    ready = CreateEventA( NULL, FALSE, FALSE, "WineTestMutexOwnerReady" );
+    for (i = 0; i < ARRAY_SIZE(mutexes); i++) mutexes[i] = create_owner_mutex( i );
+    winetest_get_mainargs( &argv );
+
+    for (round = 0; round < 100 && !lost; round++)
+    {
+        winetest_push_context( "round %u", round );
+
+        sprintf( cmdline, "\"%s\" sync mutex_owner%s", argv[0], round % 2 ? " all" : "" );
+        InterlockedExchange( &mutex_owner_ended, 0 );
+        ret = CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
+        ok( ret, "got error %lu\n", GetLastError() );
+        ret = WaitForSingleObject( ready, 10000 );
+        ok( !ret, "got %lu\n", ret );
+        for (i = 0; i < ARRAY_SIZE(threads); i++)
+            threads[i] = CreateThread( NULL, 0, mutex_owner_waiter_thread, mutexes[i], 0, NULL );
+        Sleep( 1 );
+        TerminateProcess( pi.hProcess, 0 );
+        ret = WaitForSingleObject( pi.hProcess, 10000 );
+        ok( !ret, "got %lu\n", ret );
+        InterlockedExchange( &mutex_owner_ended, 1 );
+        CloseHandle( pi.hThread );
+        CloseHandle( pi.hProcess );
+
+        for (i = 0; i < ARRAY_SIZE(threads); i++)
+        {
+            ret = WaitForSingleObject( threads[i], 10000 );
+            ok( !ret, "waiter %u: got %lu\n", i, ret );
+            GetExitCodeThread( threads[i], &ret );
+            ok( !ret, "waiter %u: wait returned %lu\n", i, ret );
+            if (ret) lost = TRUE;
+            CloseHandle( threads[i] );
+        }
+
+        for (i = 0; i < ARRAY_SIZE(mutexes); i++)
+        {
+            ret = WaitForSingleObject( mutexes[i], 1000 );
+            ok( !ret || ret == WAIT_ABANDONED, "mutex %u: got %lu\n", i, ret );
+            if (ret == WAIT_TIMEOUT) lost = TRUE;
+            else ReleaseMutex( mutexes[i] );
+        }
+
+        winetest_pop_context();
+    }
+
+    for (i = 0; i < ARRAY_SIZE(mutexes); i++) CloseHandle( mutexes[i] );
+    CloseHandle( ready );
+}
+
 static void test_semaphore(void)
 {
     HANDLE handle, handle2, handles[2];
@@ -1620,6 +1983,58 @@ static HANDLE modify_handle(HANDLE handle, DWORD modify)
 
 #define TIMEOUT_INFINITE (((LONGLONG)0x7fffffff) << 32 | 0xffffffff)
 
+static DWORD WINAPI delayed_set_event_thread( void *event )
+{
+    Sleep( 20 );
+    SetEvent( event );
+    return 0;
+}
+
+/* a wait with a timeout of many years does not time out */
+static void test_long_nt_timeouts(void)
+{
+    static const struct
+    {
+        LONGLONG value;
+        BOOL absolute;
+        unsigned int rounds;
+    }
+    tests[] =
+    {
+        { (LONGLONG)1 << 63, FALSE, 10 },
+        { -MAXLONGLONG, FALSE, 1 },
+        /* 1 ms more than 2^64 ns */
+        { -184467440737105517, FALSE, 1 },
+        { 184467440737105517, TRUE, 1 },
+        { MAXLONGLONG - 1, FALSE, 1 },
+    };
+    LARGE_INTEGER timeout, now;
+    HANDLE event, thread;
+    unsigned int i, round;
+    NTSTATUS status;
+
+    event = CreateEventW( NULL, FALSE, FALSE, NULL );
+    for (i = 0; i < ARRAY_SIZE(tests); i++)
+    {
+        for (round = 0; round < tests[i].rounds; round++)
+        {
+            winetest_push_context( "test %u, round %u", i, round );
+
+            pNtQuerySystemTime( &now );
+            timeout.QuadPart = tests[i].value + (tests[i].absolute ? now.QuadPart : 0);
+            thread = CreateThread( NULL, 0, delayed_set_event_thread, event, 0, NULL );
+            status = pNtWaitForSingleObject( event, FALSE, &timeout );
+            ok( !status, "got %#lx\n", status );
+            WaitForSingleObject( thread, 5000 );
+            CloseHandle( thread );
+            ResetEvent( event );
+
+            winetest_pop_context();
+        }
+    }
+    CloseHandle( event );
+}
+
 static void test_WaitForSingleObject(void)
 {
     HANDLE signaled, nonsignaled, invalid;
@@ -1968,6 +2383,237 @@ static BOOL CALLBACK initonce_callback(INIT_ONCE *initonce, void *parameter, voi
     ok(initonce->Ptr == (void*)0x1, "got %p\n", initonce->Ptr);
     ok(parameter == (void*)0xdeadbeef, "got wrong parameter\n");
     return g_initcallback_ret;
+}
+
+/* a wait for all of a lock, two events that stay signaled and one that another thread toggles */
+static HANDLE wait_all_objects[4];
+static LONG wait_all_stop, wait_all_turns, wait_all_lost;
+static BOOL wait_all_mutex;
+
+static void short_delay( unsigned int count )
+{
+    volatile unsigned int i;
+    for (i = 0; i < count; i++) /* nothing */;
+}
+
+static void release_wait_all_lock(void)
+{
+    if (wait_all_mutex) ReleaseMutex( wait_all_objects[0] );
+    else ReleaseSemaphore( wait_all_objects[0], 1, NULL );
+}
+
+static DWORD WINAPI wait_all_thread( void *arg )
+{
+    while (!ReadAcquire( &wait_all_stop ))
+    {
+        if (WaitForMultipleObjects( 4, wait_all_objects, TRUE, 50 )) continue;
+        release_wait_all_lock();
+        SetEvent( wait_all_objects[1] );
+        SetEvent( wait_all_objects[2] );
+    }
+    return 0;
+}
+
+static DWORD WINAPI wait_all_lock_thread( void *arg )
+{
+    while (!ReadAcquire( &wait_all_stop ))
+    {
+        WaitForSingleObject( wait_all_objects[0], INFINITE );
+        short_delay( 50 );
+        release_wait_all_lock();
+        InterlockedIncrement( &wait_all_turns );
+        short_delay( 50 );
+    }
+    return 0;
+}
+
+static DWORD WINAPI wait_all_try_lock_thread( void *arg )
+{
+    while (!ReadAcquire( &wait_all_stop ))
+    {
+        if (WaitForSingleObject( wait_all_objects[0], 0 ) == WAIT_TIMEOUT) continue;
+        InterlockedIncrement( &wait_all_lost );
+        ReleaseMutex( wait_all_objects[0] );
+    }
+    return 0;
+}
+
+static DWORD WINAPI wait_all_toggle_thread( void *arg )
+{
+    while (!ReadAcquire( &wait_all_stop ))
+    {
+        SetEvent( wait_all_objects[3] );
+        short_delay( 20 );
+        ResetEvent( wait_all_objects[3] );
+        short_delay( 100 );
+    }
+    return 0;
+}
+
+/* A wait for all of several objects that cannot take one of them leaves the
+ * others as they were, for the threads that wait for them too. */
+static void test_wait_all_contended(void)
+{
+    unsigned int i, j, kind;
+    HANDLE threads[2];
+    DWORD ret, end;
+    LONG turns;
+
+    for (kind = 0; kind < 2; kind++)
+    {
+        winetest_push_context( "%s", kind ? "mutex" : "semaphore" );
+
+        wait_all_mutex = kind;
+        wait_all_stop = wait_all_turns = 0;
+        wait_all_objects[0] = kind ? CreateMutexW( NULL, FALSE, NULL ) : CreateSemaphoreW( NULL, 1, 1, NULL );
+        wait_all_objects[1] = CreateEventW( NULL, FALSE, TRUE, NULL );
+        wait_all_objects[2] = CreateEventW( NULL, FALSE, TRUE, NULL );
+        wait_all_objects[3] = CreateEventW( NULL, FALSE, FALSE, NULL );
+        threads[0] = CreateThread( NULL, 0, wait_all_thread, NULL, 0, NULL );
+        threads[1] = CreateThread( NULL, 0, wait_all_lock_thread, NULL, 0, NULL );
+
+        for (i = 0; i < 2000; i++)
+        {
+            for (j = 0; j < 20; j++)
+            {
+                SetEvent( wait_all_objects[3] );
+                short_delay( 10 * (j % 8) );
+                ResetEvent( wait_all_objects[3] );
+                short_delay( 100 );
+            }
+            /* the wait for all takes nothing now, so the other thread goes on */
+            turns = ReadAcquire( &wait_all_turns );
+            end = GetTickCount() + 1000;
+            while (ReadAcquire( &wait_all_turns ) == turns && (int)(end - GetTickCount()) > 0) SwitchToThread();
+            if (ReadAcquire( &wait_all_turns ) == turns) break;
+        }
+        ok( i == 2000, "the lock's waiter does not run, round %u\n", i );
+
+        InterlockedExchange( &wait_all_stop, 1 );
+        /* wake a waiter that is left behind */
+        ret = WaitForSingleObject( wait_all_objects[0], 1000 );
+        ok( !ret, "got %lu\n", ret );
+        release_wait_all_lock();
+        ret = WaitForMultipleObjects( 2, threads, TRUE, 5000 );
+        ok( !ret, "got %lu\n", ret );
+        for (i = 0; i < ARRAY_SIZE(threads); i++) CloseHandle( threads[i] );
+        for (i = 0; i < ARRAY_SIZE(wait_all_objects); i++) CloseHandle( wait_all_objects[i] );
+
+        winetest_pop_context();
+    }
+
+    /* a mutex that the thread owned before the wait stays its own */
+    wait_all_stop = wait_all_lost = 0;
+    wait_all_objects[0] = CreateMutexW( NULL, TRUE, NULL );
+    for (i = 1; i < 4; i++) wait_all_objects[i] = CreateEventW( NULL, FALSE, i < 3, NULL );
+    threads[0] = CreateThread( NULL, 0, wait_all_try_lock_thread, NULL, 0, NULL );
+    threads[1] = CreateThread( NULL, 0, wait_all_toggle_thread, NULL, 0, NULL );
+    end = GetTickCount() + 500;
+    while ((int)(end - GetTickCount()) > 0)
+    {
+        if (WaitForMultipleObjects( 4, wait_all_objects, TRUE, 20 )) continue;
+        SetEvent( wait_all_objects[1] );
+        SetEvent( wait_all_objects[2] );
+        ret = ReleaseMutex( wait_all_objects[0] );
+        ok( ret, "got error %lu\n", GetLastError() );
+        if (!ret) break;
+    }
+    InterlockedExchange( &wait_all_stop, 1 );
+    ret = WaitForMultipleObjects( 2, threads, TRUE, 5000 );
+    ok( !ret, "got %lu\n", ret );
+    ok( !wait_all_lost, "another thread took the mutex %ld times\n", wait_all_lost );
+    ret = ReleaseMutex( wait_all_objects[0] );
+    ok( ret, "got error %lu\n", GetLastError() );
+    ret = ReleaseMutex( wait_all_objects[0] );
+    ok( !ret, "the mutex is still owned\n" );
+    for (i = 0; i < ARRAY_SIZE(threads); i++) CloseHandle( threads[i] );
+    for (i = 0; i < ARRAY_SIZE(wait_all_objects); i++) CloseHandle( wait_all_objects[i] );
+}
+
+static DWORD WINAPI abandon_mutex_thread( void *mutex )
+{
+    return WaitForSingleObject( mutex, 1000 );
+}
+
+static void abandon_mutex( HANDLE mutex )
+{
+    HANDLE thread = CreateThread( NULL, 0, abandon_mutex_thread, mutex, 0, NULL );
+    DWORD ret;
+
+    ret = WaitForSingleObject( thread, 5000 );
+    ok( !ret, "got %lu\n", ret );
+    GetExitCodeThread( thread, &ret );
+    ok( !ret, "got %lu\n", ret );
+    CloseHandle( thread );
+}
+
+static void test_wait_all_abandoned(void)
+{
+    unsigned int i, timeouts = 0;
+    HANDLE objects[2], thread;
+    DWORD ret, end;
+    BOOL res;
+
+    objects[0] = CreateMutexW( NULL, FALSE, NULL );
+    objects[1] = CreateEventW( NULL, FALSE, FALSE, NULL );
+
+    abandon_mutex( objects[0] );
+    ret = WaitForMultipleObjects( 2, objects, TRUE, 0 );
+    ok( ret == WAIT_TIMEOUT, "got %#lx\n", ret );
+    ret = WaitForMultipleObjects( 2, objects, TRUE, 50 );
+    ok( ret == WAIT_TIMEOUT, "got %#lx\n", ret );
+
+    /* the waits that timed out left the mutex abandoned */
+    SetEvent( objects[1] );
+    ret = WaitForMultipleObjects( 2, objects, TRUE, 1000 );
+    ok( ret == WAIT_ABANDONED_0, "got %#lx\n", ret );
+    ret = WaitForSingleObject( objects[1], 0 );
+    ok( ret == WAIT_TIMEOUT, "got %#lx\n", ret );
+
+    /* the thread owns it once, and it is not abandoned any more */
+    res = ReleaseMutex( objects[0] );
+    ok( res, "got error %lu\n", GetLastError() );
+    res = ReleaseMutex( objects[0] );
+    ok( !res, "the mutex is still owned\n" );
+    SetEvent( objects[1] );
+    ret = WaitForMultipleObjects( 2, objects, TRUE, 1000 );
+    ok( ret == WAIT_OBJECT_0, "got %#lx\n", ret );
+    ReleaseMutex( objects[0] );
+
+    CloseHandle( objects[0] );
+    CloseHandle( objects[1] );
+
+    /* also when the last event is there only for a moment */
+    wait_all_stop = 0;
+    wait_all_objects[0] = CreateMutexW( NULL, FALSE, NULL );
+    for (i = 1; i < 4; i++) wait_all_objects[i] = CreateEventW( NULL, FALSE, i < 3, NULL );
+    thread = CreateThread( NULL, 0, wait_all_toggle_thread, NULL, 0, NULL );
+    end = GetTickCount() + 500;
+    while ((int)(end - GetTickCount()) > 0)
+    {
+        abandon_mutex( wait_all_objects[0] );
+        ret = WaitForMultipleObjects( 4, wait_all_objects, TRUE, 1 );
+        if (ret == WAIT_TIMEOUT)
+        {
+            timeouts++;
+            ret = WaitForSingleObject( wait_all_objects[0], 0 );
+            ok( ret == WAIT_ABANDONED, "got %#lx\n", ret );
+        }
+        else
+        {
+            ok( ret >= WAIT_ABANDONED_0 && ret < WAIT_ABANDONED_0 + 4, "got %#lx\n", ret );
+            SetEvent( wait_all_objects[1] );
+            SetEvent( wait_all_objects[2] );
+        }
+        res = ReleaseMutex( wait_all_objects[0] );
+        ok( res, "got error %lu\n", GetLastError() );
+    }
+    trace( "%u waits timed out\n", timeouts );
+    InterlockedExchange( &wait_all_stop, 1 );
+    ret = WaitForSingleObject( thread, 5000 );
+    ok( !ret, "got %lu\n", ret );
+    CloseHandle( thread );
+    for (i = 0; i < ARRAY_SIZE(wait_all_objects); i++) CloseHandle( wait_all_objects[i] );
 }
 
 static void test_initonce(void)
@@ -3886,6 +4532,7 @@ START_TEST(sync)
         {
             for (;;) SleepEx(INFINITE, TRUE);
         }
+        if (!strcmp(argv[2], "mutex_owner")) run_mutex_owner( argc >= 4 );
         return;
     }
 
@@ -3897,12 +4544,19 @@ START_TEST(sync)
     test_mutex();
     test_slist();
     test_event();
+    test_event_waiters();
+    test_suspended_event_waiter();
+    test_manual_event_waiters();
+    test_terminated_mutex_owner();
     test_semaphore();
     test_waitable_timer();
     test_iocp_callback();
     test_timer_queue();
     test_WaitForSingleObject();
+    test_long_nt_timeouts();
     test_WaitForMultipleObjects();
+    test_wait_all_contended();
+    test_wait_all_abandoned();
     test_initonce();
     test_condvars_base(&aligned_cv);
     test_condvars_base(&unaligned_cv.cv);

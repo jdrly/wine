@@ -91,6 +91,7 @@ struct process
     struct dir_cache    *dir_cache;       /* map of client-side directory cache */
     mach_port_t          process_port;    /* mach port of the process task on macOS */
     mach_port_t          message_port;    /* mach port to send mach messages to the process */
+    void                *audit_token;     /* mach audit token of the sending process */
     struct rawinput_device *rawinput_devices;     /* list of registered rawinput devices */
     unsigned int         rawinput_device_count;   /* number of registered rawinput devices */
     const struct rawinput_device *rawinput_mouse; /* rawinput mouse device, if any */
@@ -147,7 +148,7 @@ extern void init_process_tracing( struct process *process );
 extern void finish_process_tracing( struct process *process );
 extern int read_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, char *dest );
 extern int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t size, const char *src,
-                                 data_size_t *written );
+                                 int exec_write, data_size_t *written );
 
 static inline process_id_t get_process_id( struct process *process ) { return process->id; }
 

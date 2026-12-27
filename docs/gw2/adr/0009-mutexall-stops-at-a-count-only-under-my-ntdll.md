@@ -39,6 +39,9 @@ fix holds, which a count does. So only my side is counted.
   second and third runs of each mode went, with their 20 seconds each: about 115 s of matrix-a,
   the lane that set the run's length. The minute this record keeps is the first run's, and it
   stays. Block 2's runs of `wakes.exe` keep their 20 seconds.
+- Since Mach9 0.9.0 (2026-12-27) the engine has athei's own fix of both bugs, `4e275ab78e5`. The runs
+  that had to fail under the engine's file went, and with them what read `ENGINE_BUGS`. Block 2 runs
+  both programs under the engine's file, where they have to pass.
 
 ## Alternatives I rejected
 

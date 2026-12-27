@@ -1906,9 +1906,6 @@ void heat_init(void)
     if ((mode & HEAT_EVPOOL) && !(heat_pools = heat_map( 2 * sizeof(*heat_pools) )))
         mode &= ~(HEAT_EVPOOL | HEAT_EVPOOL_MASK);
     if (mode & (HEAT_EVPOOL | HEAT_SEM_ONE_SPIN)) mach_timebase_info( &heat_timebase );  /* heat_now() */
-    /* jdrly/gw2-on-mac#45 */
-    if ((mode & HEAT_SPIN_EVENT) && !(heat_spinners = heat_map( HEAT_SLOTS * sizeof(*heat_spinners) )))
-        mode &= ~HEAT_SPIN_EVENT;
     /* jdrly/gw2-on-mac#60: the rows' requests, then the dumper's copy of them */
     if ((mode & HEAT_COUNT) && !(heat_reqs = heat_map( 2 * HEAT_ROWS * sizeof(*heat_reqs) )))
         mode &= ~(HEAT_COUNT | HEAT_COUNT_PRIO | HEAT_COUNT_DETAIL);

@@ -9,8 +9,7 @@
 #
 # <work> has the trees engine and mine (tests/gw2/lib.zsh). GW2_FULL=0 is a run with the scope
 # ntdll: matrix.zsh's short runs. Anything else runs them at full length, and core tests
-# run.zsh's check for processes left behind too. ENGINE_BUGS=0 leaves out mutexall's and putback's
-# runs under the engine's ntdll.so (docs/gw2/adr/0009). A new block of matrix.zsh goes into one
+# run.zsh's check for processes left behind too. A new block of matrix.zsh goes into one
 # lane's list below, or no lane runs it. In run 51459340820 core's blocks took 336 s and heat's
 # 293 s at full length. Exits 1 when a test failed.
 emulate -L zsh
@@ -112,7 +111,7 @@ case $lane in
     blocks=(1b 4 5 6) ;;
 esac
 # not through step: its lines show as they come, and a job that hits its time limit still has them
-GW2_MATRIX_BLOCKS="$blocks" GW2_MATRIX_FULL=$full GW2_MATRIX_ENGINE_BUGS=${ENGINE_BUGS:-1} \
+GW2_MATRIX_BLOCKS="$blocks" GW2_MATRIX_FULL=$full \
   "$gw2/matrix.zsh" "$work/engine/wine" "$work/mine/wine" "$exes" "$work/matrix" || failed+=1
 # the disk left after the matrix's prefixes: #219's second run ran out of it
 df -h "$work"

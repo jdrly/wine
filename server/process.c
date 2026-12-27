@@ -697,6 +697,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     process->token           = NULL;
     process->process_port    = 0;
     process->message_port    = 0;
+    process->audit_token     = NULL;
     process->rawinput_devices = NULL;
     process->rawinput_device_count = 0;
     process->rawinput_mouse  = NULL;
@@ -1154,8 +1155,8 @@ int set_process_debug_flag( struct process *process, int flag )
     if (is_wow64_process( process )) peb32 = process->peb + 0x1000;
 
     /* BeingDebugged flag is the byte at offset 2 in the PEB */
-    if (peb32 && !write_process_memory( process, peb32 + 2, 1, &data, NULL )) return 0;
-    return write_process_memory( process, process->peb + 2, 1, &data, NULL );
+    if (peb32 && !write_process_memory( process, peb32 + 2, 1, &data, 0, NULL )) return 0;
+    return write_process_memory( process, process->peb + 2, 1, &data, 0, NULL );
 }
 
 /* create a new process */
@@ -1340,7 +1341,7 @@ DECL_HANDLER(new_process)
     process->machine = req->machine;
     process->startup_info = (struct startup_info *)grab_object( info );
 
-    job = parent->job;
+    job = (req->flags & PROCESS_CREATE_FLAGS_WINE_NO_PARENT_JOB) ? NULL : parent->job;
     while (job)
     {
         if (!(job->limit_flags & JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)
@@ -1840,7 +1841,8 @@ DECL_HANDLER(write_process_memory)
     {
         data_size_t len = get_req_data_size();
         reply->written = 0;
-        if (len) write_process_memory( process, req->addr, len, get_req_data(), &reply->written );
+        if (len) write_process_memory( process, req->addr, len, get_req_data(), req->exec_write,
+                                       &reply->written );
         release_object( process );
     }
 }

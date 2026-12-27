@@ -3,7 +3,8 @@
 #
 #   gh workflow run gw2.yml --repo jdrly/wine --ref <branch> [-f scope=<scope>] [-f publish=true]
 #
-# A run from here has the engine's own runner, and so the strict gate. The header of
+# A run from here has the engine's own runner, and gets the strict gate once XCODE_VERSION is the
+# engine's too. The header of
 # .depot/workflows/gw2.yml says what the inputs do and what the two gates are. From name: on the two
 # files are the same but for the runners' names, and Lint fails when they aren't, so I edit both.
 name: GW2
@@ -28,23 +29,24 @@ env:
   COMMIT: ${{ github.sha }}
   # the build's scripts, from the same commit
   GW2: ${{ github.workspace }}/gw2-ci/.github/gw2
-  # athei/wine's commit Mach9 0.8.1 was built from (wine-12.0-rc2-99-gba2c1c0c41e), where gw2-on-mac starts
-  BASE_COMMIT: ba2c1c0c41e0c9d615c69dd25456b592c42849b7
+  # athei/wine's commit Mach9 0.9.0 was built from (wine-12.0-rc3-185-g5f1357d9069), where gw2-on-mac starts
+  BASE_COMMIT: 5f1357d9069026ab2105964809f4192898f62753
   # The runner and Xcode my build and tests use. The job's runs-on is an alias of RUNNER's anchor,
   # since runs-on can't read env. With the engine's two below, my build of the engine's commit gets
   # the strict gate; with any other, the structural one. Depot's depot-macos-27 and GitHub's xcode-27
   # both have Xcode 27.2, and neither selects it by itself. It is the one my app and my DXMT fork
-  # build with.
+  # build with. Mach9 0.9.0 was built with Xcode 27.3's release candidate, so both get the structural
+  # gate until I move XCODE_VERSION.
   RUNNER: &runner xcode-27
   XCODE_VERSION: "27.2"
-  # I matched Mach9 v0.8.1's release run 49889494065 (xcode-27-arm64 20261123.0387.2,
-  # Xcode 27.2, clang-2100.4.1.1), pins/redist.env and bin/lib/profile.sh.
+  # I matched Mach9 v0.9.0's release run 51960224495 (xcode-27-arm64 20261216.0451.1,
+  # Xcode 27.3 Release Candidate, clang-2100.5.3.3), pins/redist.env and bin/lib/profile.sh.
   ENGINE_RUNNER: xcode-27
-  ENGINE_XCODE_VERSION: "27.2"
+  ENGINE_XCODE_VERSION: "27.3"
   LLVM_MINGW_VERSION: "20261117"
   LLVM_MINGW_SHA256: 98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa
-  MACH9_VERSION: v0.8.1
-  MACH9_SHA256: 8919bf14223fe977c82be975122d651f3c5d4e9508d28d2f9ad1a7598b933a25
+  MACH9_VERSION: v0.9.0
+  MACH9_SHA256: 043b890206cb43547be4cb31effba7e85bbf3e89f88212583fb3eb6e37724ae9
 
 defaults:
   run:
@@ -260,7 +262,7 @@ jobs:
       - name: Install Homebrew's bison, freetype, gnutls, SDL and ccache
         run: |
           brew install bison freetype gnutls sdl2-compat pkgconf ccache
-          # win32u.so's freetype.c is compiled against these headers; Mach9's v0.8.1 release run had 2.15.0
+          # win32u.so's freetype.c is compiled against these headers; Mach9's v0.9.0 release run had 2.15.0
           FREETYPE_VERSION=$(brew list --versions freetype | cut -d' ' -f2)
           echo "FREETYPE_VERSION=$FREETYPE_VERSION" >>"$GITHUB_ENV"
           echo "Homebrew's FreeType: $FREETYPE_VERSION, $(ccache --version | sed -n 1p)" | tee -a "$GITHUB_STEP_SUMMARY"

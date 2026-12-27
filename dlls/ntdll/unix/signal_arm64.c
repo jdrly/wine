@@ -61,6 +61,7 @@
 #include "winternl.h"
 #include "wine/asm.h"
 #include "unix_private.h"
+#include "msync.h"
 #include "wine/debug.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(seh);
@@ -399,7 +400,7 @@ static void restore_context( struct thread_data *data, const CONTEXT *context, u
 
     if (is_emulated_code( context->Pc ))
     {
-        CONTEXT *user_context = (CONTEXT *)((context->Sp - sizeof(CONTEXT)) & ~15);
+        CONTEXT *user_context = (CONTEXT *)((context->Sp - sizeof(CONTEXT) - 16) & ~15);
 
         data->teb->ChpeV2CpuAreaInfo->InSimulation = 1;
         *user_context = *context;
@@ -1047,9 +1048,10 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
 
                    "ldr x7, [x18, #0x378]\n\t"    /* thread_data->syscall_frame */
                    "sub x1, sp, #0x330\n\t"       /* sizeof(struct syscall_frame) */
-                   "str x1, [x18, #0x378]\n\t"    /* thread_data->syscall_frame */
                    "add x8, x29, #0xd0\n\t"
+                   /* before the frame is the current one, for signal_can_free_thread_data() */
                    "stp x7, x8, [x1, #0x110]\n\t" /* frame->prev_frame,syscall_cfa */
+                   "str x1, [x18, #0x378]\n\t"    /* thread_data->syscall_frame */
                    "ldr w11, [x18, #0x380]\n\t"   /* thread_data->syscall_trace */
                    "cbnz x11, 2f\n\t"
                    /* switch to user stack */
@@ -1614,14 +1616,51 @@ static BOOL is_inside_unix_call( struct thread_data *data, const ucontext_t *sig
  * Leave the end of a thread that abort_thread() counted as killed to the
  * return of the unix call it was killed in, where it has left the host code
  * and holds none of its locks. RESTORE_FLAGS_EMULATION takes that return
- * through syscall_dispatcher_return_slowpath() to usr2_handler(), which ends
- * the thread, so the fast paths of the dispatchers stay as they are.
+ * to syscall_dispatcher_return_slowpath(), which ends the thread, so the
+ * fast paths of the dispatchers stay as they are.
  */
 static void end_at_unix_call_return( struct thread_data *data, int saved_errno )
 {
     data->abort_jmp = NULL;
     get_syscall_frame( data )->restore_flags |= RESTORE_FLAGS_EMULATION;
     errno = saved_errno;
+}
+
+
+/***********************************************************************
+ *           set_killed_in_user_mode
+ *
+ * Tell signal_can_free_thread_data() that the thread was killed in user mode
+ * or at the return to it. The syscall frame still names the last call then,
+ * and the end of the thread can overwrite it.
+ */
+static void set_killed_in_user_mode( struct thread_data *data )
+{
+    struct syscall_frame *frame = get_syscall_frame( data );
+
+    data->killed_in = frame && frame->prev_frame ? KILLED_IN_CALLBACK : KILLED_IN_USER_MODE;
+}
+
+
+/***********************************************************************
+ *           signal_can_free_thread_data
+ *
+ * Check whether a killed thread was in no call that may have given another
+ * thread a pointer into its stacks. win32u does: a block that the Cocoa main
+ * thread runs for a syscall writes to the kernel stack, and the receiver of
+ * a sent message reads the sender's user stack. Unix calls may, also one
+ * that a server call ended and that so never returned.
+ */
+BOOL signal_can_free_thread_data( struct thread_data *data )
+{
+    struct syscall_frame *frame = get_syscall_frame( data );
+
+    if (data->killed_in != KILLED_IN_CALL) return data->killed_in == KILLED_IN_USER_MODE;
+    if (!frame) return TRUE;  /* it has not run yet */
+    if (frame->prev_frame) return FALSE;  /* call_user_mode_callback() sets nothing else */
+    if (!frame->pc) return TRUE;  /* it has not run yet */
+    if (frame->lr == frame->pc) return FALSE;  /* see is_inside_unix_call() */
+    return !((frame->syscall_id >> 12) & 3);  /* ntdll's syscall table */
 }
 
 
@@ -1642,8 +1681,8 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         crash_without_teb( signal, siginfo, sigcontext );
         return;
     }
-    /* already killed, it ends when its unix call returns */
-    if (data->aborted)
+    /* already killed, it ends when its unix call returns, or the signal comes again */
+    if (data->aborted || msync_defer_signal( data, signal ))
     {
         leave_handler( data, sigcontext );
         return;
@@ -1663,6 +1702,7 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         return;
     }
     if (is_inside_syscall( data, SP_sig(sigcontext) )) abort_thread(0);
+    set_killed_in_user_mode( data );
     user_mode_abort_thread( 0, get_syscall_frame( data ));
 }
 
@@ -1711,7 +1751,7 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     extern const ULONG_PTR call_user_mode_callback_user_stack_ptr;
 
     /* a killed thread is not suspended, it ends when its unix call returns */
-    if (data && data->aborted)
+    if (data && (data->aborted || msync_defer_signal( data, signal )))
     {
         leave_handler( data, sigcontext );
         return;
@@ -1786,7 +1826,9 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     {
         save_context( &context, sigcontext );
         context.ContextFlags |= CONTEXT_EXCEPTION_REPORTING;
+        set_killed_in_user_mode( data );  /* if it is killed in the wait */
         wait_suspend( &context );
+        data->killed_in = KILLED_IN_CALL;
         restore_context( data, &context, sigcontext );
         return;
     }
@@ -1813,11 +1855,15 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         return;
     }
     /* the return of the unix call the thread was killed in */
-    if (data->aborted) abort_thread( 0 );
+    if (data->aborted)
+    {
+        set_killed_in_user_mode( data );
+        abort_thread( 0 );
+    }
 
     if (is_emulated_code( frame->pc ))
     {
-        CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT)) & ~15);
+        CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT) - 16) & ~15);
 
         data->teb->ChpeV2CpuAreaInfo->InSimulation = 1;
         user_context->ContextFlags = CONTEXT_FULL;
@@ -1938,10 +1984,23 @@ void signal_init_process( TEB *teb )
  */
 void syscall_dispatcher_return_slowpath(void)
 {
+    struct thread_data *data;
+
 #ifdef __APPLE__
     os_set_custom_x18_abi_enabled( false );
 #endif
+    data = get_thread_data();
+    /* the return of the unix call the thread was killed in */
+    if (data->aborted)
+    {
+        set_killed_in_user_mode( data );
+        abort_thread( 0 );
+    }
     raise( SIGUSR2 );
+    /* usr2_handler() does not return here. The signal is lost when the
+     * process is exiting, and the dispatcher would then return to the
+     * frame with the x18 ABI off. */
+    abort_thread( 0 );
 }
 
 /***********************************************************************

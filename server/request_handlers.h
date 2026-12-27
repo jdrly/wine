@@ -82,6 +82,7 @@ DECL_HANDLER(map_image_view);
 DECL_HANDLER(map_builtin_view);
 DECL_HANDLER(get_image_view_info);
 DECL_HANDLER(unmap_view);
+DECL_HANDLER(get_view_shared_write);
 DECL_HANDLER(get_mapping_committed_range);
 DECL_HANDLER(add_mapping_committed_range);
 DECL_HANDLER(is_same_mapping);
@@ -396,6 +397,7 @@ static const req_handler req_handlers[REQ_NB_REQUESTS] =
     (req_handler)req_map_builtin_view,
     (req_handler)req_get_image_view_info,
     (req_handler)req_unmap_view,
+    (req_handler)req_get_view_shared_write,
     (req_handler)req_get_mapping_committed_range,
     (req_handler)req_add_mapping_committed_range,
     (req_handler)req_is_same_mapping,
@@ -1131,7 +1133,8 @@ C_ASSERT( offsetof(struct map_view_request, access) == 16 );
 C_ASSERT( offsetof(struct map_view_request, base) == 24 );
 C_ASSERT( offsetof(struct map_view_request, size) == 32 );
 C_ASSERT( offsetof(struct map_view_request, start) == 40 );
-C_ASSERT( sizeof(struct map_view_request) == 48 );
+C_ASSERT( offsetof(struct map_view_request, copy) == 48 );
+C_ASSERT( sizeof(struct map_view_request) == 56 );
 C_ASSERT( offsetof(struct map_image_view_request, mapping) == 12 );
 C_ASSERT( offsetof(struct map_image_view_request, base) == 16 );
 C_ASSERT( offsetof(struct map_image_view_request, size) == 24 );
@@ -1148,6 +1151,10 @@ C_ASSERT( offsetof(struct get_image_view_info_reply, size) == 16 );
 C_ASSERT( sizeof(struct get_image_view_info_reply) == 24 );
 C_ASSERT( offsetof(struct unmap_view_request, base) == 16 );
 C_ASSERT( sizeof(struct unmap_view_request) == 24 );
+C_ASSERT( offsetof(struct get_view_shared_write_request, base) == 16 );
+C_ASSERT( sizeof(struct get_view_shared_write_request) == 24 );
+C_ASSERT( offsetof(struct get_view_shared_write_reply, shared) == 8 );
+C_ASSERT( sizeof(struct get_view_shared_write_reply) == 16 );
 C_ASSERT( offsetof(struct get_mapping_committed_range_request, base) == 16 );
 C_ASSERT( offsetof(struct get_mapping_committed_range_request, offset) == 24 );
 C_ASSERT( sizeof(struct get_mapping_committed_range_request) == 32 );
@@ -1211,7 +1218,8 @@ C_ASSERT( sizeof(struct read_process_memory_request) == 24 );
 C_ASSERT( sizeof(struct read_process_memory_reply) == 8 );
 C_ASSERT( offsetof(struct write_process_memory_request, handle) == 12 );
 C_ASSERT( offsetof(struct write_process_memory_request, addr) == 16 );
-C_ASSERT( sizeof(struct write_process_memory_request) == 24 );
+C_ASSERT( offsetof(struct write_process_memory_request, exec_write) == 24 );
+C_ASSERT( sizeof(struct write_process_memory_request) == 32 );
 C_ASSERT( offsetof(struct write_process_memory_reply, written) == 8 );
 C_ASSERT( sizeof(struct write_process_memory_reply) == 16 );
 C_ASSERT( offsetof(struct create_key_request, access) == 12 );
@@ -2373,7 +2381,7 @@ C_ASSERT( offsetof(struct d3dkmt_object_open_name_request, rootdir) == 24 );
 C_ASSERT( sizeof(struct d3dkmt_object_open_name_request) == 32 );
 C_ASSERT( offsetof(struct d3dkmt_object_open_name_reply, handle) == 8 );
 C_ASSERT( sizeof(struct d3dkmt_object_open_name_reply) == 16 );
-C_ASSERT( offsetof(struct d3dkmt_mutex_acquire_request, mutex) == 12 );
+C_ASSERT( offsetof(struct d3dkmt_mutex_acquire_request, handle) == 12 );
 C_ASSERT( offsetof(struct d3dkmt_mutex_acquire_request, key_value) == 16 );
 C_ASSERT( offsetof(struct d3dkmt_mutex_acquire_request, wait_handle) == 20 );
 C_ASSERT( offsetof(struct d3dkmt_mutex_acquire_request, wait_status) == 24 );
@@ -2382,9 +2390,8 @@ C_ASSERT( offsetof(struct d3dkmt_mutex_acquire_reply, fence_value) == 8 );
 C_ASSERT( offsetof(struct d3dkmt_mutex_acquire_reply, runtime_size) == 16 );
 C_ASSERT( offsetof(struct d3dkmt_mutex_acquire_reply, wait_handle) == 20 );
 C_ASSERT( sizeof(struct d3dkmt_mutex_acquire_reply) == 24 );
-C_ASSERT( offsetof(struct d3dkmt_mutex_release_request, mutex) == 12 );
-C_ASSERT( offsetof(struct d3dkmt_mutex_release_request, abandon) == 16 );
-C_ASSERT( offsetof(struct d3dkmt_mutex_release_request, key_value) == 20 );
+C_ASSERT( offsetof(struct d3dkmt_mutex_release_request, handle) == 12 );
+C_ASSERT( offsetof(struct d3dkmt_mutex_release_request, key_value) == 16 );
 C_ASSERT( offsetof(struct d3dkmt_mutex_release_request, fence_value) == 24 );
 C_ASSERT( offsetof(struct d3dkmt_mutex_release_request, runtime_size) == 32 );
 C_ASSERT( sizeof(struct d3dkmt_mutex_release_request) == 40 );

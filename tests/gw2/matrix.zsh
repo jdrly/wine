@@ -30,15 +30,13 @@
 #    jdrly/gw2-on-mac#387, d3dx9.zsh, ADR 0036, and steamclient.zsh, ADR 0037, run them).
 #    I check avx.exe with NO_AVX unset, 0 in the other-exe run and 1 in its own prefix (#509).
 #    I run startup.exe once under mine with a 60 s limit for the whole burst (#513).
-# 3. (jdrly/gw2-on-mac#44) mutexall three runs under the engine's ntdll.so, each of which has to
-#    fail on the bug it shows, and three under mine, which have to pass 20,000 wait-alls each
-#    (GW2_TEST_WAIT_ALLS; the engine's runs keep mutexall's 20 s). The engine's three run unless
-#    GW2_MATRIX_ENGINE_BUGS is 0 (jdrly/gw2-on-mac#324). (#104) unreg three runs
+# 3. (jdrly/gw2-on-mac#44) mutexall three runs under mine, which have to pass 20,000 wait-alls each
+#    (GW2_TEST_WAIT_ALLS). Since Mach9 0.9.0 the engine has this fix and putback's, so block 2 runs
+#    both under its file and they have to pass. (#104) unreg three runs
 #    under the engine's ntdll.so and three under mine with counting. No run sets
 #    WINE_HEAT_MSYNC_UNREG, which the app may still write: .github/gw2/switches.zsh fails the
 #    build when my file holds a WINE_HEAT_* name its sources don't read.
-# 3b. (jdrly/gw2-on-mac#219) putback three runs under the engine's ntdll.so, each of which
-#    has to fail on the lost wake, unless GW2_MATRIX_ENGINE_BUGS is 0, and three under mine in
+# 3b. (jdrly/gw2-on-mac#219) putback three runs under mine in
 #    each WINE_HEAT_WAKE mode. Then (jdrly/gw2-on-mac#304) dlsuspend once under the engine's
 #    ntdll.so with a 30 s limit (jdrly/gw2-on-mac#322), which only reports how the run ended, and
 #    three under mine, which have to pass.
@@ -71,10 +69,6 @@
 # Prints each run's lines and exits 1 if any failed. A run under the engine's ntdll.so that has to
 # fail, or only reports, passes GW2_TEST_EXPECT_FAIL=programs to run.zsh, which then prints
 # "expected" for it, not "FAIL" (jdrly/gw2-on-mac#324).
-# GW2_MATRIX_ENGINE_BUGS=0 leaves out mutexall's and putback's runs under the engine's ntdll.so,
-# which have to lose a race to pass: the workflow sets it when the change leaves MACH9_VERSION,
-# msync.c, both programs and this script and run.zsh alone (jdrly/gw2-on-mac#324,
-# docs/gw2/adr/0009).
 # GW2_MATRIX_BLOCKS picks the blocks: "ntdll" for 1 to 6 and 8, the default, or the blocks' own
 # names, 1, 1b, 2, 3, 3b, 4, 5, 6 and 8, for ntdll.zsh's lanes. 6 needs 5 named with it: it runs
 # under the clone block 5 makes.
@@ -89,8 +83,6 @@ integer failed=0
 # GW2_MATRIX_BLOCKS: which blocks run, "ntdll" (1 to 6 and 8, the default) or their own names.
 # Each of ntdll.zsh's lanes names its own blocks.
 blocks=(${=GW2_MATRIX_BLOCKS:-ntdll})
-engine_bugs_run=${GW2_MATRIX_ENGINE_BUGS:-1}
-[[ $engine_bugs_run == [01] ]] || { print -u2 "matrix.zsh: GW2_MATRIX_ENGINE_BUGS is 0 or 1, not $engine_bugs_run"; exit 2 }
 # test 13's seconds of producing in block 1 and in block 2, and block 4's runs of each setting
 case ${GW2_MATRIX_FULL:-1} in
   1) full=1 soak=60 quiet_soak=20 spins=(1 2 3) ;;
@@ -145,8 +137,8 @@ mode() {
     "$run" "$mine" "$work/prefix-$m" "$exes/wakes.exe"
 }
 
-# programs that fail under the engine's ntdll.so, on a bug of its that mine fixes (blocks 3 and 3b)
-engine_bugs=(mutexall putback dlsuspend)
+# programs that fail under the engine's ntdll.so, on a bug of its that mine fixes (block 3b)
+engine_bugs=(dlsuspend)
 
 # quiet <name> <wine> <log> [<variable>=<value>...]: every program, then no counters file in <log>
 quiet() {
@@ -250,24 +242,6 @@ fi
 # the caller as well (jdrly/gw2-on-mac#324).
 unmarked() { print ${#${(M)${(f)1}:#FAIL*}} }
 
-# engine_bug <program> <line>: three runs under the engine's ntdll.so, each failing with <line>
-# (blocks 3 and 3b)
-engine_bug() {
-  local exe=$exes/$1.exe line=$2 out rc=0
-  integer n f
-  out=$(env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EXE -u WINE_HEAT_LOG GW2_TEST_SECONDS=300 \
-    GW2_TEST_EXPECT_FAIL=programs "$run" "$engine" "$work/prefix-bug-$1" "$exe" "$exe" "$exe") || rc=$?
-  print -r -- "$out"
-  n=${#${(M)${(f)out}:#*$line*}}
-  f=$(unmarked "$out")
-  if (( rc && n == 3 && f == 0 )); then
-    print "ok    $1 failed 3 of 3 under the engine's ntdll.so, on its bug"
-  else
-    print "FAIL  $1 under the engine's ntdll.so: $n of 3 runs failed on its bug, run.zsh printed FAIL $f times, the run exited $rc"
-    return 1
-  fi
-}
-
 # unreg <name> <wine>: three runs of unreg. Under mine it counts, and each run's waiting thread has to
 # show unreg above 0; the engine's ntdll.so has no counters.
 unreg() {
@@ -286,15 +260,7 @@ unreg() {
   done
 }
 
-# skipped <program>: the line for the engine's runs that GW2_MATRIX_ENGINE_BUGS=0 leaves out
-skipped() { print "== $1-engine: not run, the change leaves the engine, msync.c and the test alone" }
-
 if want 3; then
-if (( engine_bugs_run )); then
-  side mutexall-engine engine_bug mutexall "another thread took the mutex its owner held"
-else
-  skipped mutexall
-fi
 side mutexall-mine env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EXE -u WINE_HEAT_LOG GW2_TEST_WAIT_ALLS=20000 GW2_TEST_SECONDS=300 \
   "$run" "$mine" "$work/prefix-mutexall-mine" "$exes/mutexall.exe" "$exes/mutexall.exe" "$exes/mutexall.exe"
 side unreg-engine unreg engine "$engine"
@@ -302,8 +268,7 @@ side unreg-mine unreg mine "$mine"
 collect
 fi
 
-# 3b. jdrly/gw2-on-mac#219: putback three runs under the engine's ntdll.so, each of which has to
-# fail on the wake its wait-all loses, and three under mine in each WINE_HEAT_WAKE mode, which
+# 3b. jdrly/gw2-on-mac#219: putback three runs under mine in each WINE_HEAT_WAKE mode, which
 # have to pass. After block 3, not beside it: each run has two busy threads.
 putback() {
   local m=$1
@@ -337,11 +302,6 @@ engine_report() {
 }
 
 if want 3b; then
-if (( engine_bugs_run )); then
-  side putback-engine engine_bug putback "the waiter slept on with the token put back"
-else
-  skipped putback
-fi
 for m in off one skip one,skip eventcount; do
   side "putback=$m" putback $m
 done
@@ -504,7 +464,7 @@ other_fex=$work/fexid/${mine:t}
 named=$(python3 -I - "$other_fex/lib/wine/aarch64-windows" <<'EOF'
 import os, struct, sys
 d = os.path.realpath(sys.argv[1])
-old = bytes.fromhex("6960d38b96db20524c4c44205044422e")  # heatprof.h's HEAT_FEX_PIN_GUID
+old = bytes.fromhex("bc548dc77900b1944c4c44205044422e")  # heatprof.h's HEAT_FEX_PIN_GUID
 new = bytes([old[0] ^ 0xff]) + old[1:]
 done, out = set(), None
 for name in ("xtajit64.dll", "libarm64ecfex.dll"):
