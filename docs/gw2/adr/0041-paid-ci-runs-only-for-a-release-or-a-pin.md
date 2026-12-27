@@ -19,8 +19,8 @@ can't make is an archive I'd let an app download: that has to come from a clean 
   ```
 
   `scope` is `full` unless I say otherwise, and `publish` is off. `scope.py` checks the two before a Mac
-  starts: only `gw2-on-mac` publishes, and only the scopes `full`, `d3dx9`, `mmdevapi`, `steamclient`
-  and `winemac+steamclient`. A narrower scope uploads and prunes only the archives it built. `ntdll`
+  starts: only `gw2-on-mac` publishes, and only the scopes `full`, `d3dx9`, `mmdevapi`, `dwrite` (ADR 0043),
+  `steamclient` and `winemac+steamclient`. A narrower scope uploads and prunes only the archives it built. `ntdll`
   alone runs its tests short, and `winemac` alone leaves out the adapter that shares its sources, so
   neither publishes.
 - **`lint.yml` runs for every pull request and push**, on GitHub's free Linux runner. It is
