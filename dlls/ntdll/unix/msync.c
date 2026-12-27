@@ -207,6 +207,7 @@ struct semaphore
 C_ASSERT(sizeof(struct semaphore) == 16);
 
 #include "heatsem.h"  /* jdrly/gw2-on-mac#519 */
+#include "heatevc.h"  /* WINE_HEAT_WAKE=eventcount */
 
 struct event
 {
@@ -1218,7 +1219,8 @@ void msync_init(void)
 }
 
 /* <release> is a semaphore release's count, which
- * WINE_HEAT_WAKE may spend on fewer wake calls; 0 for anything else, which wakes every waiter. */
+ * WINE_HEAT_WAKE may spend on fewer wake calls; 0 for anything else and for a wait-all's put-back
+ * (jdrly/gw2-on-mac#249), which wakes every waiter. */
 static inline void signal_all( void *shm, unsigned int shm_idx, ULONG release )
 {
     mach_msg_header_t send_header;
@@ -1226,6 +1228,7 @@ static inline void signal_all( void *shm, unsigned int shm_idx, ULONG release )
     unsigned long long start = 0;  /* jdrly/gw2-on-mac#99: each wake call timed while counting */
     int ret, remaining = -1;
 
+    if (heat_mode & HEAT_WAKE_EVC) heat_evc_wake( shm_idx, shm );  /* a put-back's too */
     if (release && heat_skip_wake( shm_idx, &((struct semaphore *)shm)->refcount ))
         ret = -ENOENT;
     else if (release && (heat_mode & HEAT_WAKE_ONE))
@@ -1310,7 +1313,7 @@ NTSTATUS msync_release_semaphore_obj( int obj, ULONG count, ULONG *prev_count )
                           __atomic_load_n( &semaphore->refcount, __ATOMIC_RELAXED ) );
     else
         heat_count( HC_RELEASE );
-    signal_all( semaphore, obj, count );
+    signal_all( semaphore, obj, count );  /* heat_evc_wake() too, before allow_signals() */
     allow_signals( data );
 
     if (prev_count) *prev_count = current;
@@ -1702,6 +1705,8 @@ static NTSTATUS wait_objs( const DWORD count, const int *objs, void **objs_shm, 
 
             if (alert_obj && single_wait)
                 ret = msync_wait_single( alert_obj, alert_obj_shm, NULL, timeout ? &end : NULL, current_tid );
+            else if (single_wait && timeout && heat_evc_local( objs[0], objs_shm[0] ))
+                ret = heat_evc_wait( objs[0], objs_shm[0], &end );  /* WINE_HEAT_WAKE=eventcount */
             else if (single_wait)
                 ret = msync_wait_single( objs[0], objs_shm[0], any, timeout ? &end : NULL, current_tid );
             else
