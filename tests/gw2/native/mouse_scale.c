@@ -4,7 +4,8 @@
  * that sum when it posts, so no fraction of a scaled count gets lost.
  *
  * It also checks the arithmetic of mouse-look with a hidden cursor (swtor_mouse.h, docs/gw2/adr/0035),
- * which goes through the same sum.
+ * which goes through the same sum, and that one move goes out per SetCursorPos (jdrly/swtor-on-mac#212).
+ * It needs no Mac: gcc -std=gnu2x builds it too.
  *
  * Prints "gw2 test mouse_scale: passed" and exits 0, or names each case that failed and exits 1. */
 #include <stdio.h>
@@ -104,18 +105,20 @@ static void check_parse( const char *str, bool ok, double want )
 /* <n> mouse events of <dx>, <dy> points, at the pixels a point has and the factor */
 static void check_look( int n, double dx, double dy, double pixels, double scale, long want_x, long want_y )
 {
-    double sum_x = 0, sum_y = 0;
+    struct swtor_mouse_look look = {0};
     long total_x = 0, total_y = 0;
     char what[160];
     int i, x, y;
 
     for (i = 0; i < n; i++)
     {
-        swtor_mouse_take_move( &sum_x, &sum_y, dx, dy, pixels, scale, &x, &y );
+        swtor_mouse_add_move( &look, dx, dy, pixels, scale );
+        swtor_mouse_take_move( &look, 0, &x, &y );
         total_x += x;
         total_y += y;
     }
-    if (total_x == want_x && total_y == want_y && sum_x > -1 && sum_x < 1 && sum_y > -1 && sum_y < 1) return;
+    if (total_x == want_x && total_y == want_y && look.sum_x > -1 && look.sum_x < 1 &&
+        look.sum_y > -1 && look.sum_y < 1) return;
     snprintf( what, sizeof(what), "mouse-look, %d events of %g, %g at %g pixels and %g: %ld, %ld pixels, "
               "expected %ld, %ld", n, dx, dy, pixels, scale, total_x, total_y, want_x, want_y );
     fail( what );
@@ -131,6 +134,124 @@ static void check_follow( double pos, int moved, double pixels, double first, do
     snprintf( what, sizeof(what), "the cursor at %g after %d pixels at %g a point: %g, expected %g",
               pos, moved, pixels, got, want );
     fail( what );
+}
+
+/* A game that turns its camera as SWTOR does, and the driver's steps from swtor_mouse_methods.h. The
+   mouse reports every millisecond. The game adds the cursor's distance from the centre to its camera at
+   each move, and re-centres after a frame that had one. With <hold> false the driver sends every report
+   at once, as it did before jdrly/swtor-on-mac#212. */
+struct game
+{
+    struct swtor_mouse_look look;
+    bool hold;
+    long cursor, camera, motion;
+    bool moved;
+};
+
+static void game_send( struct game *game, double now )
+{
+    int x, y;
+
+    if (!swtor_mouse_take_move( &game->look, now, &x, &y )) return;
+    game->cursor += x;
+    game->motion += x;
+    game->camera += game->cursor;
+    game->moved = true;
+}
+
+static void game_recentre( struct game *game, double now )
+{
+    game->cursor = 0;
+    game->moved = false;
+    game->look.waiting = false;
+    if (game->hold) game_send( game, now );
+}
+
+/* a second of the mouse, a turn to the right and part of the way back, at <fps> frames a second, and
+   then a second of rest; returns how far the camera turned */
+static long turn( bool hold, int fps, long *raw )
+{
+    struct game game = { .hold = hold };
+    int ms, frame = 0;
+
+    *raw = 0;
+    for (ms = 1; ms <= 2000; ms++)
+    {
+        double now = ms / 1000.0;
+        int dx = ms > 1000 ? 0 : ms > 700 ? -2 : 1 + ms % 5;
+
+        *raw += dx;
+        swtor_mouse_add_move( &game.look, dx, 0, 1, 1 );
+        if (!hold || swtor_mouse_due( &game.look, 0, now )) game_send( &game, now );
+        if (ms * fps / 1000 == frame) continue;
+        frame = ms * fps / 1000;
+        if (game.moved) game_recentre( &game, now );
+    }
+    return game.camera;
+}
+
+static void check_turn( void )
+{
+    long raw, at_60, at_120;
+    char what[160];
+
+    at_60 = turn( true, 60, &raw );
+    at_120 = turn( true, 120, &raw );
+    if (at_60 != raw || at_120 != raw)
+    {
+        snprintf( what, sizeof(what), "a turn of %ld pixels: %ld at 60 frames a second, %ld at 120, "
+                  "expected the same", raw, at_60, at_120 );
+        fail( what );
+    }
+
+    /* the control: without the hold the same turn has to come out too long, and longer at 60 */
+    at_60 = turn( false, 60, &raw );
+    at_120 = turn( false, 120, &raw );
+    if (at_120 < 2 * raw || at_60 < at_120 * 3 / 2)
+    {
+        snprintf( what, sizeof(what), "the control, a turn of %ld pixels with every report sent: %ld at 60 "
+                  "frames a second, %ld at 120, expected too many", raw, at_60, at_120 );
+        fail( what );
+    }
+}
+
+static void check( bool ok, const char *what )
+{
+    if (!ok) fail( what );
+}
+
+static void check_hold( void )
+{
+    struct swtor_mouse_look look = {0};
+    int x, y;
+
+    /* the first move goes out at once, the next ones wait for SetCursorPos */
+    swtor_mouse_add_move( &look, 3, -2, 1, 1 );
+    check( swtor_mouse_due( &look, 0, 1 ), "the first move of a mouse-look is held" );
+    check( !swtor_mouse_due( &look, 1, 1 ), "a move goes out ahead of a queued SetCursorPos" );
+    check( swtor_mouse_take_move( &look, 1, &x, &y ) && x == 3 && y == -2, "the first move isn't whole" );
+    swtor_mouse_add_move( &look, 4, 1, 1, 1 );
+    swtor_mouse_add_move( &look, 5, 1, 1, 1 );
+    check( !swtor_mouse_due( &look, 0, 1.001 ), "a second move goes out before SetCursorPos" );
+
+    /* and at most 50 ms from the last move, when none comes; then the wait starts again */
+    check( !swtor_mouse_due( &look, 0, 1.049 ), "held movement goes out before 50 ms" );
+    check( swtor_mouse_due( &look, 0, 1.051 ), "held movement is stuck after 50 ms" );
+    check( swtor_mouse_take_move( &look, 1.051, &x, &y ) && x == 9 && y == 2, "the held movement isn't whole" );
+    swtor_mouse_add_move( &look, 1, 0, 1, 1 );
+    check( !swtor_mouse_due( &look, 0, 1.1 ) && swtor_mouse_due( &look, 0, 1.102 ),
+           "the 50 ms don't start again with each move" );
+
+    /* the end takes what is held, once, whatever the wait */
+    check( swtor_mouse_take_move( &look, 1.06, &x, &y ) && x == 1 && y == 0, "the end drops held movement" );
+    check( !swtor_mouse_take_move( &look, 1.06, &x, &y ) && !x && !y && !look.sum_x && !look.sum_y,
+           "movement is left for the next mouse-look" );
+
+    /* movement that cancels out is no move, so it starts no wait */
+    memset( &look, 0, sizeof(look) );
+    swtor_mouse_add_move( &look, 2, 0, 1, 1 );
+    swtor_mouse_add_move( &look, -2, 0, 1, 1 );
+    check( !swtor_mouse_take_move( &look, 2, &x, &y ) && !look.waiting, "no movement counts as a move" );
 }
 
 int main( void )
@@ -176,6 +297,9 @@ int main( void )
     check_follow( 500, -11, 2, 0, 1920, 494.5 );
     check_follow( 500, 4000, 2, 0, 1920, 1919 );
     check_follow( -500, -4000, 2, -1280, 1920, -1280 );
+
+    check_turn();
+    check_hold();
 
     if (failed) return 1;
     printf( "gw2 test mouse_scale: passed\n" );

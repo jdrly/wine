@@ -39,16 +39,51 @@ extern bool raw_mouse_when_cursor_hidden;
    thread has taken the last SetCursorPos that didn't wait for it. Any thread may ask. */
 extern bool macdrv_swtor_mouse_keeps_position(void);
 
+/* The game counts the cursor's distance from the centre at every move, and it re-centres once a frame. So
+   it would count the first of a frame's moves again with each later one, and turn faster at 60 frames a
+   second than at 120. I send one move after each SetCursorPos and hold what follows until the next one
+   (jdrly/swtor-on-mac#212), but no longer than this many seconds, in case the game stalls or stops
+   re-centring. */
+#define SWTOR_MOUSE_HOLD_MAX 0.05
+
+struct swtor_mouse_look
+{
+    double sum_x, sum_y;  /* pixels not sent yet, fractions included */
+    double sent;          /* when the last move went out, in seconds */
+    bool   waiting;       /* no SetCursorPos since that move */
+};
+
 /* Adds one mouse event's deltas (points, y down) to the sums, in Windows pixels and times
-   WINE_MACDRV_MOUSE_SCALE, and takes the whole pixels to send. The fractions stay for the next one.
-   <pixels> is the Windows pixels in a point. */
-static inline void swtor_mouse_take_move(double *sum_x, double *sum_y, double delta_x, double delta_y,
-                                         double pixels, double scale, int *x, int *y)
+   WINE_MACDRV_MOUSE_SCALE. <pixels> is the Windows pixels in a point. */
+static inline void swtor_mouse_add_move(struct swtor_mouse_look *look, double delta_x, double delta_y,
+                                        double pixels, double scale)
 {
     /* gcmouse_add_movement takes GameController's y axis, which points up */
-    gcmouse_add_movement(sum_x, sum_y, delta_x * pixels, -delta_y * pixels, scale);
-    *x = gcmouse_take_counts(sum_x);
-    *y = gcmouse_take_counts(sum_y);
+    gcmouse_add_movement(&look->sum_x, &look->sum_y, delta_x * pixels, -delta_y * pixels, scale);
+}
+
+/* The seconds until held movement has to go out without a SetCursorPos; 0 or less when it is due */
+static inline double swtor_mouse_hold_left(const struct swtor_mouse_look *look, double now)
+{
+    return look->waiting ? look->sent + SWTOR_MOUSE_HOLD_MAX - now : 0;
+}
+
+/* Whether movement may go out now. <queued> counts the SetCursorPos calls the server has and the main
+   thread hasn't taken: a move sent ahead of one would count as the move before that re-centre. */
+static inline bool swtor_mouse_due(const struct swtor_mouse_look *look, int queued, double now)
+{
+    return !queued && swtor_mouse_hold_left(look, now) <= 0;
+}
+
+/* Takes the whole pixels to send, if there are any. The fractions stay for the next move. */
+static inline bool swtor_mouse_take_move(struct swtor_mouse_look *look, double now, int *x, int *y)
+{
+    *x = gcmouse_take_counts(&look->sum_x);
+    *y = gcmouse_take_counts(&look->sum_y);
+    if (!*x && !*y) return false;
+    look->sent = now;
+    look->waiting = true;
+    return true;
 }
 
 /* Where the Windows cursor is on one axis, in points, after <moved> pixels were sent. It stays in
