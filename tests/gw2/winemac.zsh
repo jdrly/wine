@@ -32,6 +32,13 @@ mouse_scale() {
   "$work/mouse_scale"
 }
 
+# jdrly/swtor-on-mac#20: CursorScale's options, sizes, hot spots and pixels, built natively from
+# dlls/winemac.drv/cursor_scale.h
+cursor_scale() {
+  clang -std=gnu23 -O2 -Wall -Werror -o "$work/cursor_scale" "$native/cursor_scale.c"
+  "$work/cursor_scale"
+}
+
 # jdrly/gw2-on-mac#159: gcd() and make_ratio() from win32u with the ratio definition from the same
 # commit. The code is the engine's, since my win32u.so is gone (jdrly/gw2-on-mac#374), so it can
 # only change with a new base, and one that brings back the abort shows here.
@@ -443,6 +450,7 @@ fullscreen() {
 
 step frames frames
 step mouse_scale mouse_scale
+step cursor_scale cursor_scale
 step ratio ratio
 # jdrly/gw2-on-mac#422: the native fullscreen decision, dlls/winemac.drv/nativefs.h, and five broken
 # stubs of it that have to fail

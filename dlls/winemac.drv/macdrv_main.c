@@ -29,6 +29,7 @@
 #include "surface_frame.h"
 #include "gcmouse_scale.h"
 #include "swtor_mouse.h"
+#include "cursor_scale.h"
 #include "nativefs.h"  /* GW2 on Mac (jdrly/gw2-on-mac#422) */
 
 #include <Security/AuthSession.h>
@@ -63,6 +64,8 @@ bool native_fullscreen = false;  /* NativeFullscreen, see setup_options */
 bool monitor_below_housing = false;  /* MonitorBelowHousing, see setup_options */
 int fake_housing = 0;  /* WINE_MACDRV_FAKE_HOUSING, see setup_options */
 bool raw_mouse_when_cursor_hidden = false;  /* RawMouseWhenCursorHidden, see setup_options */
+double cursor_scale = 1;  /* CursorScale, see setup_options */
+enum cursor_scale_filter cursor_scale_filter = CURSOR_SCALE_XBR;  /* CursorScaleFilter, see setup_options */
 bool physical_keyboard = false;  /* PhysicalKeyboard, see setup_options */
 const char *test_keyboard_layout = NULL;  /* WINE_MACDRV_TEST_KEYBOARD_LAYOUT, see setup_options */
 /* Where the input method window goes, in client coordinates of the focus
@@ -402,6 +405,15 @@ static void setup_options(void)
        it (swtor_mouse.h). SWTOR on Mac writes it for swtor.exe. */
     if (!get_config_key(hkey, appkey, "RawMouseWhenCursorHidden", buffer, sizeof(buffer)))
         raw_mouse_when_cursor_hidden = IS_OPTION_TRUE(buffer[0]);
+
+    /* GW2 on Mac (docs/gw2/adr/0044): a factor on the size of a program's own cursors, and the filter
+       that enlarges them (cursor_scale.h). SWTOR on Mac writes them for swtor.exe. */
+    if (!get_config_key(hkey, appkey, "CursorScale", buffer, sizeof(buffer)) &&
+        !cursor_scale_parse(buffer, &cursor_scale))
+        WARN("CursorScale %s is no factor, ignoring it\n", debugstr_w(buffer));
+    if (!get_config_key(hkey, appkey, "CursorScaleFilter", buffer, sizeof(buffer)) &&
+        !cursor_scale_parse_filter(buffer, &cursor_scale_filter))
+        WARN("CursorScaleFilter %s is not nearest, smooth or xbr, ignoring it\n", debugstr_w(buffer));
 
     /* "x,y" */
     if (!get_config_key(hkey, appkey, "IMEFallbackPosition", buffer, sizeof(buffer)))

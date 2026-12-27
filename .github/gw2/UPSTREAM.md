@@ -5,7 +5,7 @@ newer engine, so a rebase starts here, and so does `MOVING.md`. A change that ad
 line of mine in an upstream file changes its row in this file.
 
 My own files (`dlls/ntdll/unix/heat*`, `dlls/winemac.drv/gcmouse_scale.h`, `surface_frame.h`,
-`nativefs*.h`, `app_icon*.h`, `app_identity.h`, `overlay_window.h`, `physical_keyboard.h`, `steam_overlay.[ch]`, `swtor_mouse*.h`, `dlls/mmdevapi/sessionnotify.h`, `dlls/d3dx9_36/swtor_d3dx9.h`, `dlls/gw2steamclient/`) aren't listed. Issue numbers are in jdrly/gw2-on-mac. To list the hunks:
+`nativefs*.h`, `app_icon*.h`, `app_identity.h`, `overlay_window.h`, `physical_keyboard.h`, `cursor_scale*.h`, `steam_overlay.[ch]`, `swtor_mouse*.h`, `dlls/mmdevapi/sessionnotify.h`, `dlls/d3dx9_36/swtor_d3dx9.h`, `dlls/gw2steamclient/`) aren't listed. Issue numbers are in jdrly/gw2-on-mac. To list the hunks:
 
 ```zsh
 git diff 5f1357d9069 HEAD -U0 -- dlls server include configure configure.ac | grep -E '^(diff --git|@@)'
@@ -89,6 +89,8 @@ without its `WINE_HEAT_`, `WINE_MACDRV_` or `WINE_MAC_` prefix.
 | `dlls/winemac.drv/cocoa_app.m` | `setCursorPosition:` | Stores the position in relative mode and sends the movement held for it, and otherwise notes how far the warp moved the cursor | `RawMouseWhenCursorHidden`, a registry value | none |
 | `dlls/winemac.drv/cocoa_app.m` | `macdrv_get_cursor_position`, `macdrv_set_cursor_position` | Ask Quartz on the calling thread, and don't wait for the main thread in relative mode | `RawMouseWhenCursorHidden`, a registry value | none |
 | `dlls/winemac.drv/mouse.c` | includes, `macdrv_send_mouse_input`, `macdrv_GetCursorPos` | In relative mode a click or scroll has no position of its own, and the wineserver's position stays | `RawMouseWhenCursorHidden`, a registry value | none |
+| `dlls/winemac.drv/macdrv_main.c` | includes, globals, `setup_options` | Reads the registry options `CursorScale` and `CursorScaleFilter` (ADR 0044) | `CursorScale`, a registry value | jdrly/swtor-on-mac#20 |
+| `dlls/winemac.drv/mouse.c` | `cursor_scale_frames.h` after the debug channel, `macdrv_SetCursor` | Scales a program's own cursor before it goes into the cache | `CursorScale`, a registry value | jdrly/swtor-on-mac#20 |
 | `dlls/winemac.drv/Makefile.in` | `SOURCES` | Builds `steam_overlay.c` | `STEAM_OVERLAY` | #636 |
 | `dlls/winemac.drv/cocoa_main.m` | includes, `run_cocoa_app`, `macdrv_start_cocoa_app` | Checks Steam before the main thread's turn, loads its overlay before `sharedApplication` and announces it right after. The wait for the main thread is 30 s in place of 5 when there is an overlay to load (`steam_overlay.h`, ADR 0038) | `STEAM_OVERLAY` | #636 |
 | `dlls/winemac.drv/surface.c` | `struct macdrv_window_surface`, `macdrv_surface_flush`, `macdrv_surface_destroy` | Keeps the IOSurface front buffer for an equal frame, and counts flushes on the `macsurface` channel | `SURFACE` | #57 |

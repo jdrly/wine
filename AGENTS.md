@@ -93,7 +93,7 @@ cleanup or docs deltas need no benchmark passes).
 
 My code lives in files of my own: `dlls/ntdll/unix/heat*.{c,h}`,
 `dlls/winemac.drv/gcmouse_scale.h`, `surface_frame.h`, `nativefs*.h`,
-`app_icon*.h`, `app_identity.h`, `overlay_window.h`, `physical_keyboard.h`, `steam_overlay.[ch]`, `swtor_mouse*.h`, `dlls/mmdevapi/sessionnotify.h`, `dlls/d3dx9_36/swtor_d3dx9.h`, `dlls/gw2steamclient/`, `tests/gw2/`, `.github/gw2/`, `docs/gw2/` and the workflow.
+`app_icon*.h`, `app_identity.h`, `overlay_window.h`, `physical_keyboard.h`, `cursor_scale*.h`, `steam_overlay.[ch]`, `swtor_mouse*.h`, `dlls/mmdevapi/sessionnotify.h`, `dlls/d3dx9_36/swtor_d3dx9.h`, `dlls/gw2steamclient/`, `tests/gw2/`, `.github/gw2/`, `docs/gw2/` and the workflow.
 An upstream file gets a narrow hook, a call into a function of mine, with a comment that names the
 issue.
 Every line of mine in an upstream file is a possible conflict at the next rebase.
@@ -101,11 +101,12 @@ Every line of mine in an upstream file is a possible conflict at the next rebase
 
 Every change in behaviour sits behind a switch, an environment variable that is off unless set and
 read once. `.github/gw2/SWITCHES.md` lists them, and Lint fails when it misses one the sources read.
-The four exceptions are in the Mac driver, behind registry values: native fullscreen,
+The five exceptions are in the Mac driver, behind registry values: native fullscreen,
 `NativeFullscreen`, which SWTOR on Mac's driver reads too (`docs/gw2/adr/0026`), the monitor
 below a camera housing, `MonitorBelowHousing` (`docs/gw2/adr/0029`), SWTOR on Mac's keys by their
-US position, `PhysicalKeyboard` (`docs/gw2/adr/0034`), and its mouse-look with a hidden cursor,
-`RawMouseWhenCursorHidden` (`docs/gw2/adr/0035`). A click-through overlay window
+US position, `PhysicalKeyboard` (`docs/gw2/adr/0034`), its mouse-look with a hidden cursor,
+`RawMouseWhenCursorHidden` (`docs/gw2/adr/0035`), and its larger cursors, `CursorScale` with
+`CursorScaleFilter` (`docs/gw2/adr/0044`). A click-through overlay window
 has neither: the window's own styles turn it on (`docs/gw2/adr/0033`). My `d3dx9_43.dll` has none
 either: only SWTOR on Mac installs it, and its scene scale follows d9mt's own `D9MT_SCENE_SCALE`
 (`docs/gw2/adr/0036`). Nor has gw2steamclient, which nothing loads until the registry names it

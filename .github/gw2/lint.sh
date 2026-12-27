@@ -107,6 +107,13 @@ prefix_guard() {
 # UBSan and under TSan
 steamclient() { tests/gw2/steamclient/run.sh; }
 
+# docs/gw2/adr/0044: CursorScale's options, sizes, hot spots and pixels, under ASan with UBSan
+cursor_scale() {
+  gcc -std=gnu2x -g -Wall -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -o "$tmp/cursor_scale" tests/gw2/native/cursor_scale.c -lm
+  "$tmp/cursor_scale"
+}
+
 # compare.py's self-test: every address-bearing instruction of the engine's file changed in turn has to
 # show
 compare() {
@@ -120,7 +127,7 @@ compare() {
   python3 -I .github/gw2/compare.py selftest "$tmp/engine/lib/wine/aarch64-unix"
 }
 
-all=(actionlint workflows_agree no_paid_trigger scripts switches heatreq series prefix_guard steamclient compare)
+all=(actionlint workflows_agree no_paid_trigger scripts switches heatreq series prefix_guard steamclient cursor_scale compare)
 (( $# )) || set -- "${all[@]}"
 for check in "$@"; do
   [[ " ${all[*]} " == *" $check "* ]] || { echo "lint.sh: the checks are ${all[*]}, not $check" >&2; exit 2; }
