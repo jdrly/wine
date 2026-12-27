@@ -20,6 +20,7 @@
 
 #import "config.h"
 #import "macdrv.h"
+#import "gcmouse_scale.h"  /* jdrly/gw2-on-mac#59 */
 
 #include <AvailabilityMacros.h>
 #ifdef MAC_OS_VERSION_11_0
@@ -32,7 +33,7 @@ static NSMutableSet<GCMouse *> *configured_mice;
 
 static void configure_mouse(GCMouse *mouse)
 {
-    __block float remainder_x = 0, remainder_y = 0;
+    __block double remainder_x = 0, remainder_y = 0;
     GCMouseInput *input;
 
     if (!mouse || [configured_mice containsObject:mouse]) return;
@@ -42,12 +43,9 @@ static void configure_mouse(GCMouse *mouse)
     [input setMouseMovedHandler:^(GCMouseInput *input, float delta_x, float delta_y) {
         struct raw_mouse raw;
 
-        remainder_x += delta_x;
-        remainder_y -= delta_y;
-        raw.data[0].x = remainder_x;
-        raw.data[0].y = remainder_y;
-        remainder_x -= raw.data[0].x;
-        remainder_y -= raw.data[0].y;
+        gcmouse_add_movement(&remainder_x, &remainder_y, delta_x, delta_y, gcmouse_scale);
+        raw.data[0].x = gcmouse_take_counts(&remainder_x);
+        raw.data[0].y = gcmouse_take_counts(&remainder_y);
 
         raw.count = 1;
         macdrv_send_mouse_input(NULL, 0, 0, 0, 0, NtGetTickCount(), &raw);
