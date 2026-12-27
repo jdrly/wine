@@ -26,6 +26,7 @@
 #include <mach/mach_time.h>
 
 #import "cocoa_app.h"
+#include "steam_overlay.h"  /* GW2 on Mac (jdrly/gw2-on-mac#636) */
 
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
@@ -52,7 +53,9 @@ static void run_cocoa_app(dispatch_semaphore_t sema, unsigned long long tickcoun
     {
         if (!NSApp)
         {
+            steam_overlay_load(); /* GW2 on Mac (jdrly/gw2-on-mac#636): before AppKit starts */
             [WineApplication sharedApplication];
+            steam_overlay_announce(); /* GW2 on Mac (jdrly/gw2-on-mac#636) */
             created_app = TRUE;
         }
 
@@ -100,6 +103,7 @@ bool macdrv_start_cocoa_app(unsigned long long tickcount)
     mach_timebase_info_data_t mach_timebase;
     dispatch_semaphore_t sema;
     __block BOOL success = NO;
+    bool overlay;
 
     /* Make sure Cocoa is in multi-threading mode by detaching a
        do-nothing thread. */
@@ -112,6 +116,10 @@ bool macdrv_start_cocoa_app(unsigned long long tickcount)
     mach_timebase_info(&mach_timebase);
     uptime_ns = uptime_mach * mach_timebase.numer / mach_timebase.denom;
 
+    /* GW2 on Mac (jdrly/gw2-on-mac#636): here, since it can take longer than the wait below, which
+       gets more time when the main thread has Steam's library to load */
+    overlay = steam_overlay_check();
+
     if (sema)
     {
         CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
@@ -120,7 +128,7 @@ bool macdrv_start_cocoa_app(unsigned long long tickcount)
         CFRunLoopWakeUp(CFRunLoopGetMain());
 
         if (!dispatch_semaphore_wait(sema,
-                                     dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)))
+                                     dispatch_time(DISPATCH_TIME_NOW, (overlay ? 30 : 5) * NSEC_PER_SEC)))
             ret = success;
     }
 
