@@ -144,7 +144,7 @@ struct game
 {
     struct swtor_mouse_look look;
     bool hold;
-    long cursor, camera, motion;
+    long cursor, camera;
     bool moved;
 };
 
@@ -154,7 +154,6 @@ static void game_send( struct game *game, double now )
 
     if (!swtor_mouse_take_move( &game->look, now, &x, &y )) return;
     game->cursor += x;
-    game->motion += x;
     game->camera += game->cursor;
     game->moved = true;
 }

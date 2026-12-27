@@ -43,6 +43,9 @@
 - In `macdrv-swtor-mouse` I read the registry option `RawMouseWhenCursorHidden` once per process, off
   by default. With it on, a program that hides the cursor gets the mouse's own movement while the
   Mac's cursor stands still, one move for each `SetCursorPos`. SWTOR on Mac sets it (ADR 0035).
+- In `macdrv-cursor-scale` I read the registry options `CursorScale` and `CursorScaleFilter` once per
+  process, 1 and `xbr` by default. Above 1 the cursors a program draws itself get that much larger.
+  SWTOR on Mac sets it (jdrly/swtor-on-mac#20, ADR 0044).
 - In `d3dx9-swtor` I have no switch of my own. The file is for SWTOR on Mac alone: its D3DX9 effect calls
   cost less, and a parameter set to the value it holds isn't uploaded again. With d9mt's
   `D9MT_SCENE_SCALE` three effect parameters get the scaled scene's values (ADR 0036).
@@ -189,7 +192,8 @@ How to read the columns:
 | `macdrv-app-identity` | 1, after the table's head | `WINE_MAC_APP_NAME`, `WINE_MAC_APP_BUNDLE` and `WINE_MAC_APP_BUNDLE_ID` give LaunchServices the process's name and bundle before it gets its Dock tile, so macOS can show the game's name in place of `wine` (jdrly/gw2-on-mac#564, ADR 0031). In `app_identity.h`, with hooks in `cocoa_app.m` | `WINE_MAC_APP_NAME`, `WINE_MAC_APP_BUNDLE`, `WINE_MAC_APP_BUNDLE_ID` (off) | not in 0.2.1 | not yet | #564 | **keep.** For the app to set |
 | `macdrv-overlay` | 1, after the table's head | A top-level window with both `WS_EX_LAYERED` and `WS_EX_TRANSPARENT`, as Blish HUD's overlay is, lets the mouse through to other programs and gives its process no Dock tile. With `SetLayeredWindowAttributes`' attributes and a Metal view its clear parts show what is below (jdrly/gw2-on-mac#592, ADR 0033). A topmost one floats only while a Wine process is the frontmost application, so Mac applications cover it after Command-Tab (#610). In `overlay_window.h`, with hooks in `window.c`, `cocoa_window.m`, `cocoa_window.h` and `cocoa_app.m` | none | not in 0.2.1 | not yet | #592, #610 | **keep.** Always on, for windows with both styles only |
 | `macdrv-physical-keyboard` | 1, after the table's head | With `PhysicalKeyboard` set, a key has the virtual-key code and the name of its position on a US keyboard, and types what the current layout has there, ported from SWTOR on Mac (ADR 0034). In `physical_keyboard.h`, with hooks in `keyboard.c` and `cocoa_app.m` | `PhysicalKeyboard`, a registry value (off), and `WINE_MACDRV_TEST_KEYBOARD_LAYOUT` (off, tests only) | not in 0.2.1 | no, SWTOR on Mac's setting | SWTOR on Mac's option of the same name | **keep.** A player's setting in SWTOR on Mac |
-| `macdrv-swtor-mouse` | 1, after the table's head | With `RawMouseWhenCursorHidden` set, a program that hides the cursor gets the mouse's own movement while the Mac's cursor stands still, and `SetCursorPos` doesn't wait for the main thread, ported from SWTOR on Mac. It gets one move for each `SetCursorPos`, so its camera turns as far at any frame rate (jdrly/swtor-on-mac#212, ADR 0035). In `swtor_mouse*.h`, with hooks in `cocoa_app.m` and `mouse.c` | `RawMouseWhenCursorHidden`, a registry value (off) | not in 0.2.1 | no, SWTOR on Mac's setting | SWTOR on Mac's option of the same name | **keep.** A player's setting in SWTOR on Mac |
+| `macdrv-swtor-mouse` | 2, after the table's head | With `RawMouseWhenCursorHidden` set, a program that hides the cursor gets the mouse's own movement while the Mac's cursor stands still, and `SetCursorPos` doesn't wait for the main thread, ported from SWTOR on Mac. It gets one move for each `SetCursorPos`, so its camera turns as far at any frame rate (jdrly/swtor-on-mac#212, ADR 0035). In `swtor_mouse*.h`, with hooks in `cocoa_app.m` and `mouse.c` | `RawMouseWhenCursorHidden`, a registry value (off) | not in 0.2.1 | no, SWTOR on Mac's setting | SWTOR on Mac's option of the same name | **keep.** A player's setting in SWTOR on Mac |
+| `macdrv-cursor-scale` | 1, after the table's head | With `CursorScale` above 1, the cursors a program draws itself get that much larger, and the hot spot with them, ported from SWTOR on Mac (jdrly/swtor-on-mac#20, ADR 0044). In `cursor_scale*.h`, with a hook in `mouse.c` | `CursorScale`, a registry value (1), and `CursorScaleFilter`, a registry value (`xbr`) | not in 0.2.1 | no, SWTOR on Mac's setting | SWTOR on Mac's prototype of the same names | **keep.** A player's setting in SWTOR on Mac |
 | `kept-0.3.1-history` | 87 | athei's 34 commits of the 0.3.1 base and the 53 on them (50 mine, 3 of his fixes picked early), reachable under the merges | n/a | n/a | n/a | n/a | **keep as history.** Not replayed. Its content is in the 59 |
 | `engine-move-merges` | 2 | `9bcdcdd3048` and `5e7bde79c2a`, both with `d377654f9d1`'s tree | n/a | n/a | n/a | n/a | **keep as history.** No tree effect |
 
@@ -783,6 +787,7 @@ ee79a65cf4a6f92c11e56b308026e9b21fe22f63 macdrv-app-identity
 d78180dd5c61da75c68cd979fb0fd5d8e7e47361 macdrv-overlay
 878eaf8689df617b189e69007bd36d024316b3d4 macdrv-physical-keyboard
 0b041079fd77be8a10cd30037901939c2894ea9e macdrv-swtor-mouse
+ff4e23f87c765dffbc9c748d989886082ac7c936 macdrv-swtor-mouse
 457128b230ccc2f8429f812a7e1139fad62045fb mmdevapi-sessions
 0f4e1ca52998ae1d90845449a3201a0c1b3541fd d3dx9-swtor
 4ea9ae2a3fd4e29db1d2f7f7e6ec2c99537464be steamclient
@@ -829,6 +834,7 @@ dlls/winemac.drv/app_identity.h macdrv-app-identity
 dlls/winemac.drv/overlay_window.h macdrv-overlay
 dlls/winemac.drv/physical_keyboard.h macdrv-physical-keyboard
 dlls/winemac.drv/swtor_mouse*.h macdrv-swtor-mouse
+dlls/winemac.drv/cursor_scale*.h macdrv-cursor-scale
 dlls/winemac.drv/steam_overlay.[ch] macdrv-steam-overlay
 dlls/winemac.drv/macdrv_main.c macdrv-options
 dlls/mmdevapi/* mmdevapi-sessions
@@ -863,6 +869,7 @@ macdrv-app-identity
 macdrv-overlay
 macdrv-physical-keyboard
 macdrv-swtor-mouse
+macdrv-cursor-scale
 mmdevapi-sessions
 d3dx9-swtor
 dwrite-fonts
@@ -896,6 +903,7 @@ macdrv-app-identity Mac driver: The app's name and bundle for the Dock, Cmd+Tab 
 macdrv-overlay Mac driver: Click-through overlay windows with a clear Metal view
 macdrv-physical-keyboard Mac driver: Keys by their position on a US keyboard
 macdrv-swtor-mouse Mac driver: Mouse-look with a hidden cursor
+macdrv-cursor-scale Mac driver: A program's own cursors at a larger size
 tests Tests: The programs and the matrix under tests/gw2
 docs Docs: AGENTS.md, the switch and hook lists, MOVING.md, SERIES.md and the ADRs
 avx-hide ntdll: Hide x86 AVX on the shared page at prefix boot when requested
