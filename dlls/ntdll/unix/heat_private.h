@@ -234,6 +234,5 @@ extern unsigned long long heat_spin_wlock_ticks HEAT_HIDDEN;
 extern unsigned int heat_spin_not[HEAT_SPIN_KINDS] HEAT_HIDDEN;
 extern unsigned int heat_spin_half HEAT_HIDDEN;  /* jdrly/gw2-on-mac#368: game+halfworkers, 1 << kind */
 extern unsigned int heat_spin_pause HEAT_HIDDEN;
-extern unsigned long long *heat_spinners HEAT_HIDDEN;
 
 #endif /* __NTDLL_UNIX_HEAT_PRIVATE_H */
