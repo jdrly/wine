@@ -18,6 +18,7 @@
 
 
 #include "d3dx9_private.h"
+#include "swtor_d3dx9.h" /* gw2, docs/gw2/adr/0036 */
 
 #include <float.h>
 #include <math.h>
@@ -325,7 +326,7 @@ static void regstore_free_tables(struct d3dx_regstore *rs)
     }
 }
 
-static void regstore_set_values(struct d3dx_regstore *rs, unsigned int table, const void *data,
+static FORCEINLINE void regstore_set_values(struct d3dx_regstore *rs, unsigned int table, const void *data,
         unsigned int start_offset, unsigned int count)
 {
     BYTE *dst = rs->tables[table];
@@ -335,7 +336,7 @@ static void regstore_set_values(struct d3dx_regstore *rs, unsigned int table, co
     dst += start_offset * table_info[table].component_size;
     size = count * table_info[table].component_size;
     assert((src < dst && size <= dst - src) || (src > dst && size <= src - dst));
-    memcpy(dst, src, size);
+    d3dx_copy(dst, src, size);
 }
 
 static double regstore_get_double(struct d3dx_regstore *rs, unsigned int table, unsigned int offset)
@@ -1770,6 +1771,14 @@ HRESULT d3dx_param_eval_set_shader_constants(ID3DXEffectStateManager *manager, s
         if (FAILED(hr = execute_preshader(pres)))
             return hr;
         pres_dirty = TRUE;
+    }
+
+    /* gw2 (docs/gw2/adr/0036): each constant comes from one of these inputs or the preshader, so
+     * with none of them newer set_constants() would upload nothing and only record the version. */
+    if (!update_all && !pres_dirty && !is_const_tab_input_dirty(&peval->shader_inputs, ULONG64_MAX))
+    {
+        peval->shader_inputs.update_version = new_update_version;
+        return D3D_OK;
     }
 
     return set_constants(rs, &peval->shader_inputs, new_update_version,
