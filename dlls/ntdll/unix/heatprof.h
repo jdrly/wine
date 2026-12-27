@@ -27,7 +27,8 @@
  * gained a flag in its padding. I checked 7cfbcc683c86 (Mach9 0.7.0) and a51beb137fe3 (Mach9 0.8.1)
  * too: CoreFlags takes the 64-bit pad after callret_sp, segment_array_entries takes four bytes of
  * _pad2, HardwareTSOState follows SuspendDoorbell after CPUState, and HasX87StackMap takes a byte
- * of JITCodeTail's padding. The tail and stats layouts are unchanged.
+ * of JITCodeTail's padding. 3864e67caf03 (Mach9 0.9.0) only gives HasPendingVectors another byte of that
+ * padding. The tail and stats layouts are unchanged.
  * Line numbers are 9d4fa4b46b1's. FEX's source isn't in this tree,
  * so nothing here checks these at build time. My FEX fork does: its Source/Windows/Common/GW2Contract.h fails the fork's build when one
  * of them moves (jdrly/gw2-on-mac#109).
@@ -40,11 +41,11 @@
  * what says "this one is mine".
  */
 
-/* Mach9 v0.8.1's lib/wine/aarch64-windows/libarm64ecfex.dll (sha256 f55e308f2653a2c974a2cf6404a090469e777e4f418fae02f3a4dfc8deceea21): its CodeView
+/* Mach9 v0.9.0's lib/wine/aarch64-windows/libarm64ecfex.dll (sha256 b44d485919a2eddd9c10178afd0f931a7c984a5d4d0c2cd675e0c9cf1f4d6d21): its CodeView
  * record's GUID and age (lld's build id, a hash of the file) and SizeOfImage */
-#define HEAT_FEX_PIN_GUID "\x69\x60\xd3\x8b\x96\xdb\x20\x52\x4c\x4c\x44\x20\x50\x44\x42\x2e"
+#define HEAT_FEX_PIN_GUID "\xbc\x54\x8d\xc7\x79\x00\xb1\x94\x4c\x4c\x44\x20\x50\x44\x42\x2e"
 #define HEAT_FEX_PIN_AGE  1
-#define HEAT_FEX_PIN_SIZE 0x438000
+#define HEAT_FEX_PIN_SIZE 0x45d000
 #define HEAT_FEX_DLL      "libarm64ecfex.dll"
 
 /* The thread's state is FEXCore::Core::CpuStateFrame, whose first member is CPUState

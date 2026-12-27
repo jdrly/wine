@@ -42,7 +42,7 @@
     R(recv_socket) R(send_socket) R(socket_get_events) R(socket_send_icmp_id) R(socket_get_icmp_id) \
     R(read_directory_changes) R(read_change) R(unmount_device) R(create_mapping) R(open_mapping) \
     R(get_mapping_info) R(get_image_map_address) R(map_view) R(map_image_view) R(map_builtin_view) \
-    R(get_image_view_info) R(unmap_view) R(get_mapping_committed_range) \
+    R(get_image_view_info) R(unmap_view) R(get_view_shared_write) R(get_mapping_committed_range) \
     R(add_mapping_committed_range) R(is_same_mapping) R(get_mapping_filename) R(list_processes) \
     R(create_debug_obj) R(wait_debug_event) R(queue_exception_event) R(get_exception_status) \
     R(continue_debug_event) R(debug_process) R(set_debug_obj_info) R(read_process_memory) \
