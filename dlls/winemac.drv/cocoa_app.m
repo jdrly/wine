@@ -3130,6 +3130,8 @@ void macdrv_set_application_icon(CFArrayRef images)
     });
 }
 
+#include "app_icon_file.h"  /* GW2 on Mac (jdrly/gw2-on-mac#559) */
+
 /***********************************************************************
  *              macdrv_quit_reply
  */
