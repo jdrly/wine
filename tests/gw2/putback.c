@@ -9,7 +9,8 @@
  * has to wake it. msync put T back without a wake call, so W slept on with T free: nothing else
  * releases T, so W's wait ran into its timeout.
  *
- * The engine's own ntdll.so fails this; mine has to pass it in every WINE_HEAT_WAKE mode. Each
+ * The engine's own ntdll.so failed this up to Mach9 0.8.1 and wakes them since 0.9.0. Both have to pass
+ * it, mine in every WINE_HEAT_WAKE mode. Each
  * kind of T runs until W has taken it TAKES times, SECONDS at most, or until the first violation.
  * Windows refuses a wait-all with two handles to one object, so this is a test of Wine's msync
  * only. Prints "gw2 test putback: passed" and exits 0, or names what failed and exits 1. */

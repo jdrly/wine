@@ -7,10 +7,10 @@
  * timeout, then takes it while A still holds it. C must never get M, and A's releases of M
  * must all succeed.
  *
- * The engine's own ntdll.so fails this (C took M after 36 to 474 wait-alls on 0.1.x's engine);
- * mine has to pass it. Runs for SECONDS, or until the first violation, or, with
- * GW2_TEST_WAIT_ALLS set, until that many wait-alls. The two sides need different bounds. Under
- * the engine's file the race has to be lost, which takes time: on GitHub's runner one run lost it
+ * The engine's own ntdll.so failed this up to Mach9 0.8.1 (C took M after 36 to 474 wait-alls on
+ * 0.1.x's engine), and has a fix of its own since 0.9.0. Both have to pass it. Runs for SECONDS, or until the first violation, or, with
+ * GW2_TEST_WAIT_ALLS set, until that many wait-alls. The two sides needed different bounds. Under
+ * the old engine's file the race had to be lost, which took time: on GitHub's runner one run lost it
  * after 742 wait-alls and two went past 20,000 without losing it (jdrly/gw2-on-mac#220). Under
  * mine a count shows the fix holds, and matrix.zsh gives those runs 20,000, about 2 s there.
  * Prints "gw2 test mutexall: passed" and exits 0, or names what failed and exits 1. */
