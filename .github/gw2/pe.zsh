@@ -1,6 +1,7 @@
 #!/bin/zsh
-# gw2 (jdrly/gw2-on-mac#387): my PE files, mmdevapi.dll and d3dx9_43.dll (docs/gw2/adr/0036), staged
-# as Mach9 stages the engine's and checked against them. compare.py reads Mach-O files only.
+# gw2 (jdrly/gw2-on-mac#387): my PE files, mmdevapi.dll, d3dx9_43.dll (docs/gw2/adr/0036) and
+# dwrite.dll (docs/gw2/adr/0043), staged as Mach9 stages the engine's and checked against them.
+# compare.py reads Mach-O files only.
 #
 #   pe.zsh stage <built> <out>               strip <built> into <out> as Mach9 strips every PE file
 #                                            of the engine (athei/mach9 at v0.4.0,
@@ -20,7 +21,8 @@
 #                                            (*.o) and compiled resources (*.res, the COM
 #                                            registration of an .idl) of one module, a directory
 #                                            per architecture as the build leaves them
-#                                            (aarch64-windows/, arm64ec-windows/), and every one but
+#                                            (aarch64-windows/, arm64ec-windows/, and any
+#                                            subdirectory of theirs), and every one but
 #                                            the <name>s (file names, such as
 #                                            audiosessionmanager.o) is the same, byte for byte. An
 #                                            object's COFF header has the compile's time in bytes
@@ -107,7 +109,8 @@ objects() {
   print "### The module's objects against my build of the engine's commit"
   print '```'
   for arch in aarch64 arm64ec; do
-    local -a b=("$base/$arch-windows"/*.(o|res)(N:t)) h=("$head/$arch-windows"/*.(o|res)(N:t))
+    local -a b=("$base/$arch-windows"/**/*.(o|res)(N)) h=("$head/$arch-windows"/**/*.(o|res)(N))
+    b=(${b#$base/$arch-windows/}) h=(${h#$head/$arch-windows/})
     if (( ! ${#b} )) || [[ ${(j: :)b} != ${(j: :)h} ]]; then
       print "$arch-windows: the base build has ${b:-nothing}, this one ${h:-nothing}"
       rc=1
