@@ -209,7 +209,7 @@
         /* with another call queued behind this one, the server's position is already that one's */
         if (__atomic_load_n(&swtor_mouse_queued, __ATOMIC_SEQ_CST) <= 1)
         {
-            swtor_mouse_look.waiting = false;
+            swtor_mouse_recentred(&swtor_mouse_look);
             [self swtorMouseSend];
         }
         return TRUE;

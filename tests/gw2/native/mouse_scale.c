@@ -138,12 +138,22 @@ static void check_follow( double pos, int moved, double pixels, double first, do
 
 /* A game that turns its camera as SWTOR does, and the driver's steps from swtor_mouse_methods.h. The
    mouse reports every millisecond. The game adds the cursor's distance from the centre to its camera at
-   each move, and re-centres after a frame that had one. With <hold> false the driver sends every report
-   at once, as it did before jdrly/swtor-on-mac#212. */
+   each move, and re-centres after a frame that had one. It ignores the first <ignore> moves, so no
+   SetCursorPos answers those. */
+enum rule
+{
+    SEND_ALL,     /* every report at once, as before jdrly/swtor-on-mac#212 */
+    HOLD_ALWAYS,  /* each move waits for a SetCursorPos, also before the game's first */
+    HOLD,         /* the driver's rule */
+};
+
 struct game
 {
     struct swtor_mouse_look look;
-    bool hold;
+    enum rule rule;
+    int ignore;
+    int sent;
+    double second;  /* when the second move went out */
     long cursor, camera;
     bool moved;
 };
@@ -153,7 +163,10 @@ static void game_send( struct game *game, double now )
     int x, y;
 
     if (!swtor_mouse_take_move( &game->look, now, &x, &y )) return;
+    if (game->rule == HOLD_ALWAYS) game->look.waiting = true;
+    if (++game->sent == 2) game->second = now;
     game->cursor += x;
+    if (game->sent <= game->ignore) return;
     game->camera += game->cursor;
     game->moved = true;
 }
@@ -162,15 +175,17 @@ static void game_recentre( struct game *game, double now )
 {
     game->cursor = 0;
     game->moved = false;
-    game->look.waiting = false;
-    if (game->hold) game_send( game, now );
+    swtor_mouse_recentred( &game->look );
+    if (game->rule != SEND_ALL) game_send( game, now );
 }
 
 /* a second of the mouse, a turn to the right and part of the way back, at <fps> frames a second, and
-   then a second of rest; returns how far the camera turned */
-static long turn( bool hold, int fps, long *raw )
+   then a second of rest. Returns how far the camera turned after the game's first SetCursorPos, <raw> is
+   how far the mouse moved from there, and <second> is when the second move went out. */
+static long turn( enum rule rule, int ignore, int fps, long *raw, double *second )
 {
-    struct game game = { .hold = hold };
+    struct game game = { .rule = rule, .ignore = ignore };
+    bool started = false;
     int ms, frame = 0;
 
     *raw = 0;
@@ -181,37 +196,67 @@ static long turn( bool hold, int fps, long *raw )
 
         *raw += dx;
         swtor_mouse_add_move( &game.look, dx, 0, 1, 1 );
-        if (!hold || swtor_mouse_due( &game.look, 0, now )) game_send( &game, now );
+        if (rule == SEND_ALL || swtor_mouse_due( &game.look, 0, now )) game_send( &game, now );
         if (ms * fps / 1000 == frame) continue;
         frame = ms * fps / 1000;
-        if (game.moved) game_recentre( &game, now );
+        if (!game.moved) continue;
+        if (!started)
+        {
+            started = true;
+            game.camera = 0;
+            *raw = game.look.sum_x;
+        }
+        game_recentre( &game, now );
     }
+    *second = game.second;
     return game.camera;
 }
 
-static void check_turn( void )
+static void check_turn( int ignore )
 {
-    long raw, at_60, at_120;
-    char what[160];
+    long raw_60, raw_120, at_60, at_120;
+    double second_60, second_120;
+    char what[200];
 
-    at_60 = turn( true, 60, &raw );
-    at_120 = turn( true, 120, &raw );
-    if (at_60 != raw || at_120 != raw)
+    at_60 = turn( HOLD, ignore, 60, &raw_60, &second_60 );
+    at_120 = turn( HOLD, ignore, 120, &raw_120, &second_120 );
+    if (at_60 != raw_60 || at_120 != raw_120)
     {
-        snprintf( what, sizeof(what), "a turn of %ld pixels: %ld at 60 frames a second, %ld at 120, "
-                  "expected the same", raw, at_60, at_120 );
+        snprintf( what, sizeof(what), "%d moves ignored, a turn of %ld pixels at 60 frames a second and %ld "
+                  "at 120: %ld and %ld, expected the same", ignore, raw_60, raw_120, at_60, at_120 );
+        fail( what );
+    }
+    if (second_60 != 0.002 || second_120 != 0.002)
+    {
+        snprintf( what, sizeof(what), "%d moves ignored, the second move goes out at %g ms at 60 frames a "
+                  "second and %g at 120, expected 2", ignore, second_60 * 1000, second_120 * 1000 );
         fail( what );
     }
 
     /* the control: without the hold the same turn has to come out too long, and longer at 60 */
-    at_60 = turn( false, 60, &raw );
-    at_120 = turn( false, 120, &raw );
-    if (at_120 < 2 * raw || at_60 < at_120 * 3 / 2)
+    at_60 = turn( SEND_ALL, ignore, 60, &raw_60, &second_60 );
+    at_120 = turn( SEND_ALL, ignore, 120, &raw_120, &second_120 );
+    if (at_120 < 2 * raw_120 || at_60 < at_120 * 3 / 2)
     {
         snprintf( what, sizeof(what), "the control, a turn of %ld pixels with every report sent: %ld at 60 "
-                  "frames a second, %ld at 120, expected too many", raw, at_60, at_120 );
+                  "frames a second, %ld at 120, expected too many", raw_60, at_60, at_120 );
         fail( what );
     }
+}
+
+/* the control for an ignored first move: a hold from the start keeps the second one for 50 ms */
+static void check_ignored_control( void )
+{
+    double second_60, second_120;
+    char what[160];
+    long raw;
+
+    turn( HOLD_ALWAYS, 1, 60, &raw, &second_60 );
+    turn( HOLD_ALWAYS, 1, 120, &raw, &second_120 );
+    if (second_60 >= 0.05 && second_120 >= 0.05) return;
+    snprintf( what, sizeof(what), "the control, a hold from the first move on: the second goes out at %g ms "
+              "at 60 frames a second and %g at 120, expected 50 or later", second_60 * 1000, second_120 * 1000 );
+    fail( what );
 }
 
 static void check( bool ok, const char *what )
@@ -219,38 +264,66 @@ static void check( bool ok, const char *what )
     if (!ok) fail( what );
 }
 
+/* one report of <dx> pixels at <now>; returns whether it goes out at once */
+static bool goes_out( struct swtor_mouse_look *look, int dx, double now )
+{
+    int x, y;
+
+    swtor_mouse_add_move( look, dx, 0, 1, 1 );
+    return swtor_mouse_due( look, 0, now ) && swtor_mouse_take_move( look, now, &x, &y );
+}
+
 static void check_hold( void )
 {
     struct swtor_mouse_look look = {0};
     int x, y;
 
-    /* the first move goes out at once, the next ones wait for SetCursorPos */
+    /* the first move goes out at once, but not ahead of a queued SetCursorPos */
     swtor_mouse_add_move( &look, 3, -2, 1, 1 );
     check( swtor_mouse_due( &look, 0, 1 ), "the first move of a mouse-look is held" );
     check( !swtor_mouse_due( &look, 1, 1 ), "a move goes out ahead of a queued SetCursorPos" );
     check( swtor_mouse_take_move( &look, 1, &x, &y ) && x == 3 && y == -2, "the first move isn't whole" );
+
+    /* once a SetCursorPos has followed it, each move waits for the next one */
+    swtor_mouse_recentred( &look );
+    check( goes_out( &look, 1, 1.001 ), "the first move after SetCursorPos is held" );
     swtor_mouse_add_move( &look, 4, 1, 1, 1 );
     swtor_mouse_add_move( &look, 5, 1, 1, 1 );
-    check( !swtor_mouse_due( &look, 0, 1.001 ), "a second move goes out before SetCursorPos" );
+    check( !swtor_mouse_due( &look, 0, 1.002 ), "a second move goes out before SetCursorPos" );
 
-    /* and at most 50 ms from the last move, when none comes; then the wait starts again */
-    check( !swtor_mouse_due( &look, 0, 1.049 ), "held movement goes out before 50 ms" );
-    check( swtor_mouse_due( &look, 0, 1.051 ), "held movement is stuck after 50 ms" );
-    check( swtor_mouse_take_move( &look, 1.051, &x, &y ) && x == 9 && y == 2, "the held movement isn't whole" );
-    swtor_mouse_add_move( &look, 1, 0, 1, 1 );
-    check( !swtor_mouse_due( &look, 0, 1.1 ) && swtor_mouse_due( &look, 0, 1.102 ),
-           "the 50 ms don't start again with each move" );
+    /* and at most 50 ms from the last move, when none comes; then nothing waits until the next one */
+    check( !swtor_mouse_due( &look, 0, 1.05 ), "held movement goes out before 50 ms" );
+    check( swtor_mouse_due( &look, 0, 1.052 ), "held movement is stuck after 50 ms" );
+    check( swtor_mouse_take_move( &look, 1.052, &x, &y ) && x == 9 && y == 2, "the held movement isn't whole" );
+    check( goes_out( &look, 1, 1.053 ) && goes_out( &look, 1, 1.054 ),
+           "a move is held after 50 ms without SetCursorPos" );
+    swtor_mouse_recentred( &look );
+    check( goes_out( &look, 1, 1.055 ) && !goes_out( &look, 1, 1.056 ),
+           "SetCursorPos doesn't start the hold again after 50 ms without one" );
 
     /* the end takes what is held, once, whatever the wait */
     check( swtor_mouse_take_move( &look, 1.06, &x, &y ) && x == 1 && y == 0, "the end drops held movement" );
     check( !swtor_mouse_take_move( &look, 1.06, &x, &y ) && !x && !y && !look.sum_x && !look.sum_y,
            "movement is left for the next mouse-look" );
 
-    /* movement that cancels out is no move, so it starts no wait */
+    /* a button's release sent that move, which waits; the next press ends the wait and keeps the movement */
+    check( !goes_out( &look, 2, 1.061 ), "a move goes out before SetCursorPos after a release" );
+    swtor_mouse_press( &look );
+    check( swtor_mouse_due( &look, 0, 1.062 ) && swtor_mouse_take_move( &look, 1.062, &x, &y ) && x == 2,
+           "the first move after a press is held or isn't whole" );
+    check( goes_out( &look, 1, 1.063 ), "a move is held after a press when the first one was ignored" );
+
+    /* a SetCursorPos ahead of the first move answers none, so it starts no hold */
     memset( &look, 0, sizeof(look) );
+    swtor_mouse_recentred( &look );
+    check( goes_out( &look, 1, 2 ) && goes_out( &look, 1, 2.001 ),
+           "a SetCursorPos ahead of the first move starts the hold" );
+
+    /* movement that cancels out is no move, so it starts no wait */
+    swtor_mouse_recentred( &look );
     swtor_mouse_add_move( &look, 2, 0, 1, 1 );
     swtor_mouse_add_move( &look, -2, 0, 1, 1 );
-    check( !swtor_mouse_take_move( &look, 2, &x, &y ) && !look.waiting, "no movement counts as a move" );
+    check( !swtor_mouse_take_move( &look, 2.002, &x, &y ) && !look.waiting, "no movement counts as a move" );
 }
 
 int main( void )
@@ -297,7 +370,9 @@ int main( void )
     check_follow( 500, 4000, 2, 0, 1920, 1919 );
     check_follow( -500, -4000, 2, -1280, 1920, -1280 );
 
-    check_turn();
+    check_turn( 0 );
+    check_turn( 1 );
+    check_ignored_control();
     check_hold();
 
     if (failed) return 1;

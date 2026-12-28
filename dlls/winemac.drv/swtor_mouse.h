@@ -43,14 +43,17 @@ extern bool macdrv_swtor_mouse_keeps_position(void);
    it would count the first of a frame's moves again with each later one, and turn faster at 60 frames a
    second than at 120. I send one move after each SetCursorPos and hold what follows until the next one
    (jdrly/swtor-on-mac#212), but no longer than this many seconds, in case the game stalls or stops
-   re-centring. */
+   re-centring. A game may ignore the first moves after it hides the cursor or a button goes down, and no
+   SetCursorPos answers those. So I hold nothing until one has followed a move. */
 #define SWTOR_MOUSE_HOLD_MAX 0.05
 
 struct swtor_mouse_look
 {
     double sum_x, sum_y;  /* pixels not sent yet, fractions included */
     double sent;          /* when the last move went out, in seconds */
-    bool   waiting;       /* no SetCursorPos since that move */
+    bool   moved;         /* a move went out since the mode began or a button went down */
+    bool   recentring;    /* a SetCursorPos followed one, so the next move waits for the next call */
+    bool   waiting;       /* a move went out while recentring, and no SetCursorPos since */
 };
 
 /* Adds one mouse event's deltas (points, y down) to the sums, in Windows pixels and times
@@ -60,6 +63,19 @@ static inline void swtor_mouse_add_move(struct swtor_mouse_look *look, double de
 {
     /* gcmouse_add_movement takes GameController's y axis, which points up */
     gcmouse_add_movement(&look->sum_x, &look->sum_y, delta_x * pixels, -delta_y * pixels, scale);
+}
+
+/* A button went down: the program may ignore moves again. What isn't sent yet stays. */
+static inline void swtor_mouse_press(struct swtor_mouse_look *look)
+{
+    look->moved = look->recentring = look->waiting = false;
+}
+
+/* A SetCursorPos came. One ahead of the first move answers none. */
+static inline void swtor_mouse_recentred(struct swtor_mouse_look *look)
+{
+    look->recentring = look->moved;
+    look->waiting = false;
 }
 
 /* The seconds until held movement has to go out without a SetCursorPos; 0 or less when it is due */
@@ -81,8 +97,11 @@ static inline bool swtor_mouse_take_move(struct swtor_mouse_look *look, double n
     *x = gcmouse_take_counts(&look->sum_x);
     *y = gcmouse_take_counts(&look->sum_y);
     if (!*x && !*y) return false;
+    /* the last move got no answer in time */
+    if (look->waiting && swtor_mouse_hold_left(look, now) <= 0) look->recentring = false;
     look->sent = now;
-    look->waiting = true;
+    look->moved = true;
+    look->waiting = look->recentring;
     return true;
 }
 

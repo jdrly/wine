@@ -1959,6 +1959,9 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
                 if (pressed)
                 {
+                    if (raw_mouse_when_cursor_hidden) /* GW2 on Mac (docs/gw2/adr/0035) */
+                        swtor_mouse_press(&swtor_mouse_look);
+
                     switch (button)
                     {
                     case 0: flags |= MOUSEEVENTF_LEFTDOWN; break;
