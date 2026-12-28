@@ -114,6 +114,13 @@ cursor_scale() {
   "$tmp/cursor_scale"
 }
 
+# docs/gw2/adr/0035: the mouse's speed factor and mouse-look's moves, under ASan with UBSan
+mouse_scale() {
+  gcc -std=gnu2x -g -Wall -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -o "$tmp/mouse_scale" tests/gw2/native/mouse_scale.c
+  "$tmp/mouse_scale"
+}
+
 # compare.py's self-test: every address-bearing instruction of the engine's file changed in turn has to
 # show
 compare() {
@@ -127,7 +134,7 @@ compare() {
   python3 -I .github/gw2/compare.py selftest "$tmp/engine/lib/wine/aarch64-unix"
 }
 
-all=(actionlint workflows_agree no_paid_trigger scripts switches heatreq series prefix_guard steamclient cursor_scale compare)
+all=(actionlint workflows_agree no_paid_trigger scripts switches heatreq series prefix_guard steamclient cursor_scale mouse_scale compare)
 (( $# )) || set -- "${all[@]}"
 for check in "$@"; do
   [[ " ${all[*]} " == *" $check "* ]] || { echo "lint.sh: the checks are ${all[*]}, not $check" >&2; exit 2; }
