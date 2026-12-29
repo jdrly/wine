@@ -62,7 +62,7 @@ TABLE = [(pattern, kind) for kind, patterns in (
          "avx", "dlsuspend", "evpool", "gameprio", "mutexall", "prof", "putback", "requests",
          "rundll", "spin", "startup", "timeout", "timers", "unreg", "wakes")) +
      tuple(f"tests/gw2/native/{name}.c" for name in (
-         "alert", "compat_trap", "fexstats", "sem_eventcount", "sem_one",
+         "alert", "compat_trap", "fexstats", "heat_raw", "sem_eventcount", "sem_one",
          "spin_clock"))),
 ) for pattern in patterns]
 
@@ -247,7 +247,7 @@ def self_test():
             "tests/gw2/matrix.zsh", "tests/gw2/wakes.c", "tests/gw2/spin.c", "tests/gw2/evpool.c",
             "tests/gw2/cases.h", "tests/gw2/heatlog.h", "tests/gw2/arm64/apflg.c",
             "tests/gw2/native/sem_one.c", "tests/gw2/native/sem_eventcount.c",
-            "tests/gw2/native/fexstats.c"]
+            "tests/gw2/native/fexstats.c", "tests/gw2/native/heat_raw.c"]
     docs = ["AGENTS.md", ".github/gw2/SWITCHES.md", "docs/gw2/adr/README.md", "docs/notes", "tests/gw2/NOTES.md"]
     shared = [WORKFLOW, ".depot/workflows/new.yml", ".github/workflows/gw2.yml", ".github/actionlint.yaml", "tests/gw2/run.zsh", "tests/gw2/lib.zsh"] + [
         f".github/gw2/{f}" for f in ("wine.zsh", "compare.py", "tested.py", "scope.py", "trees.zsh", "programs.zsh",
