@@ -2,14 +2,15 @@
  * (dlls/winemac.drv/nativefs.h), built natively and run without AppKit or Wine. SWTOR on Mac's
  * scripts/nativefs-decide-test.c, with the same cases, and since jdrly/gw2-on-mac#548 the strip a
  * Space leaves out for a camera housing. tests/gw2/native/nativefs.zsh builds it, runs it, and
- * builds it again against six broken stubs, which have to fail it: -DSTUB_NEVER_ENTER, a decision
+ * builds it again against seven broken stubs, which have to fail it: -DSTUB_NEVER_ENTER, a decision
  * that never enters, -DSTUB_IGNORE_DECLINED, one that forgets the player's exit,
  * -DSTUB_NO_MAXIMIZED, #422's, which never takes a maximized window (jdrly/gw2-on-mac#435),
  * -DSTUB_FORGET_REFUSAL, one that enters again while the game resizes its borderless window,
- * -DSTUB_SAFE_AREA_ALONE, a strip a point short of where the Space starts (both #548), and
+ * -DSTUB_SAFE_AREA_ALONE, a strip a point short of where the Space starts (both #548),
  * -DSTUB_IGNORE_GIVEN_BACK, one that takes the user's display mode, given back while the application
- * is inactive, for the program's. That one names nothing the hold added to nativefs.h, so it also
- * builds against a nativefs.h from before.
+ * is inactive, for the program's, and -DSTUB_IGNORE_STORED_MODE, one that lets AppKit move a window
+ * that fills a mode still waiting for the activation. The last two name nothing their fixes added to
+ * nativefs.h, so each also builds against a nativefs.h from before.
  *
  * Prints one line per failed check, then "<n> checks, <m> failed", and exits 1 if any failed. */
 #include <stdio.h>
@@ -69,6 +70,17 @@ static void give_back(struct nfs_facts *f, int given_back) { f->mode_given_back 
 static int tell_wine(const struct nfs_facts *f, int told, int came) { return nfs_tell_wine(f, told, came); }
 #endif
 
+/* whether a window fills the mode stored for its display */
+#if defined(STUB_IGNORE_STORED_MODE)
+static int fills_stored_mode(double left, double top, double right, double bottom, int width, int height, int strip)
+{
+    (void)left; (void)top; (void)right; (void)bottom; (void)width; (void)height; (void)strip;
+    return 0;
+}
+#else
+#define fills_stored_mode nfs_fills_stored_mode
+#endif
+
 static int failures, checks;
 
 #define CHECK(cond, what) do { checks++; if (!(cond)) { failures++; printf("FAIL line %d: %s\n", __LINE__, what); } } while (0)
@@ -118,6 +130,23 @@ static void test_housing(void)
     CHECK(nfs_parse_housing("59") == 59 && nfs_parse_housing("200") == 200, "WINE_MACDRV_FAKE_HOUSING: 59, 200");
     CHECK(!nfs_parse_housing("") && !nfs_parse_housing("0") && !nfs_parse_housing("201") && !nfs_parse_housing("-5") &&
           !nfs_parse_housing("59pt") && !nfs_parse_housing("99999999999"), "WINE_MACDRV_FAKE_HOUSING: refused");
+}
+
+/* docs/gw2/adr/0026: a mode set while the application is inactive, 1920x1200 on a Retina desktop.  A
+   window that fills it keeps its place, and AppKit puts any other below the menu bar. */
+static void test_stored_mode(void)
+{
+    CHECK(fills_stored_mode(0, 0, 1920, 1200, 1920, 1200, 0), "stored mode: filled from the top left corner");
+    CHECK(fills_stored_mode(0, 1, 1920, 1199, 1920, 1200, 0), "stored mode: Cocoa's rounding");
+    CHECK(!fills_stored_mode(0, 66, 1920, 1266, 1920, 1200, 0), "stored mode: below the menu bar");
+    CHECK(!fills_stored_mode(66, 0, 1986, 1200, 1920, 1200, 0), "stored mode: right of the corner");
+    CHECK(!fills_stored_mode(0, 0, 1280, 1200, 1920, 1200, 0) && !fills_stored_mode(0, 0, 1920, 800, 1920, 1200, 0),
+          "stored mode: a smaller window");
+    CHECK(!fills_stored_mode(0, 0, 1920, 1200, 0, 0, 0), "no stored mode");
+    /* 1512x982 with a strip of 33 points: Windows has the monitor (0,33)-(1512,982) */
+    CHECK(fills_stored_mode(0, 33, 1512, 982, 1512, 982, 33), "stored mode below a housing: filled");
+    CHECK(!fills_stored_mode(0, 33, 1512, 982, 1512, 982, 0), "stored mode, no strip: 33 pixels lower");
+    CHECK(!fills_stored_mode(0, 99, 1512, 1048, 1512, 982, 33), "stored mode below a housing: below the menu bar");
 }
 
 /* The game's fullscreen window on screen 1, the app active, nothing in a Space. */
@@ -326,6 +355,7 @@ int main(void)
     struct nfs_decision d;
 
     test_housing();
+    test_stored_mode();
     test_mode_given_back();
 #ifndef STUB_IGNORE_GIVEN_BACK
     test_holds();

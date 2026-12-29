@@ -2681,6 +2681,7 @@ static inline BOOL stage_manager_enabled(void)
         NSArray* screens = [NSScreen screens];
         NSRect contentRect = [self contentRectForFrameRect:frameRect];
         if (!screen_covered_by_rect(contentRect, screens) &&
+            !(native_fullscreen && nativefs_fills_stored_mode(contentRect)) && /* GW2 on Mac (docs/gw2/adr/0026) */
             frame_intersects_screens(frameRect, screens))
             frameRect = [super constrainFrameRect:frameRect toScreen:screen];
         return frameRect;
@@ -3068,9 +3069,17 @@ static inline BOOL stage_manager_enabled(void)
         /* GW2 on Mac (docs/gw2/adr/0026): in the Space the frame is AppKit's, in points */
         if (!(native_fullscreen && [self nfsOwnsFrame]))
         {
+            macdrv_event* event;
+
             ignore_windowResize = TRUE;
             [self setFrameAndWineFrame:frame];
             ignore_windowResize = FALSE;
+
+            /* GW2 on Mac (docs/gw2/adr/0026): scaled from the bottom of a screen whose height
+               changed, so Wine sets its position again */
+            event = macdrv_create_event(REASSERT_WINDOW_POSITION, self);
+            [queue postEvent:event];
+            macdrv_release_event(event);
         }
 
         if (self.contentViewMaskLayer)

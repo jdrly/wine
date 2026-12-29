@@ -6,12 +6,13 @@
 #   nativefs.zsh <work dir>
 #
 # Builds tests/gw2/native/nativefs.c with $CC (clang unless set) and runs it, then builds it
-# against six broken stubs, each of which has to fail it: one that never enters, one that forgets
+# against seven broken stubs, each of which has to fail it: one that never enters, one that forgets
 # the player's exit, #422's, which never takes a maximized window (jdrly/gw2-on-mac#435), and since
 # jdrly/gw2-on-mac#548 one that forgets that the game refused the Space's size, and one that takes a
-# camera housing's safe area alone for the strip above the Space, and one that ignores that the display
-# has the user's mode while the application is inactive (docs/gw2/adr/0026). A stub that passes shows that the
-# test can't see that bug. Needs only a C compiler, so it runs on any machine.
+# camera housing's safe area alone for the strip above the Space, one that ignores that the display
+# has the user's mode while the application is inactive, and one that ignores a mode stored until it is
+# active (both docs/gw2/adr/0026). A stub that passes shows that the test can't see that bug.
+# Needs only a C compiler, so it runs on any machine.
 # Exits 0 when all passed, 1 when a check failed or a stub passed, 70 when a build failed.
 emulate -L zsh
 setopt no_unset pipe_fail
@@ -52,5 +53,6 @@ run no-maximized fail -DSTUB_NO_MAXIMIZED
 run forget-refusal fail -DSTUB_FORGET_REFUSAL
 run safe-area-alone fail -DSTUB_SAFE_AREA_ALONE
 run ignore-given-back fail -DSTUB_IGNORE_GIVEN_BACK
+run ignore-stored-mode fail -DSTUB_IGNORE_STORED_MODE
 (( rc == 0 )) && print "gw2 test nativefs: passed"
 exit $rc

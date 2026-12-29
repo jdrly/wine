@@ -69,6 +69,32 @@ static unsigned int nativefs_screen_for_rect(NSRect rect)
     return 0;
 }
 
+/* Whether the content rect (Cocoa coordinates) fills the mode stored for a screen while the application
+   is inactive. */
+static BOOL nativefs_fills_stored_mode(NSRect rect)
+{
+    for (NSScreen* screen in [NSScreen screens])
+    {
+        NSRect frame = [screen frame];
+        unsigned int display = nativefs_screen_id(screen);
+        CGDisplayModeRef mode = macdrv_copy_latent_display_mode(display);
+        int width, height, strip;
+        CGRect win;
+
+        if (!mode) continue;
+        width = CGDisplayModeGetWidth(mode);
+        height = CGDisplayModeGetHeight(mode);
+        CGDisplayModeRelease(mode);
+        strip = macdrv_housing_strip(display, width, height, 0);
+        win = cgrect_win_from_mac(CGRectMake(NSMinX(rect) - NSMinX(frame), NSMaxY(frame) - NSMaxY(rect),
+                                             NSWidth(rect), NSHeight(rect)));
+        if (nfs_fills_stored_mode(CGRectGetMinX(win), CGRectGetMinY(win), CGRectGetMaxX(win), CGRectGetMaxY(win),
+                                  width, height, strip))
+            return TRUE;
+    }
+    return FALSE;
+}
+
 /* A rect as "(left,top)-(right,bottom)". */
 static NSString* nativefs_rect(NSRect rect)
 {

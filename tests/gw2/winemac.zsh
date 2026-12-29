@@ -302,6 +302,9 @@ overlay() {
 # docs/gw2/adr/0026: a fourth prefix, with the same rule, has a game at a mode of its own lose the focus
 # to Finder and get it back (givenback). fullscreen.exe checks its rect, its WM_SIZE and what the driver
 # said in between. In front, the log has to have one way in and one out, for windowed.
+# The same ADR: in two more prefixes, one of them with RetinaMode=y, a game starts in the background and sets
+# a smaller mode, which waits for its activation (latent). fullscreen.exe checks that its window stays at the
+# monitor's rect before and after, and in front the log has to have the same one way in and out.
 
 # background_reason <log>: why activate couldn't bring fullscreen.exe to the front, or nothing
 background_reason() {
@@ -363,7 +366,7 @@ fullscreen_run() {
 }
 
 fullscreen() {
-  local log=$work/fullscreen-on.log w n want name on off facts
+  local log=$work/fullscreen-on.log w n want name on off facts mode why
   integer bad=0
   pgrep -x Dock >/dev/null ||
     { error "no Dock runs here, and the Spaces fullscreen.exe needs are the Dock's"; return 1 }
@@ -429,11 +432,26 @@ fullscreen() {
       '1 NATIVEFS: entered content=' '1 NATIVEFS: exit reason=' '1 NATIVEFS: exit reason=windowed' \
       '1 NATIVEFS: exited frame=' || bad=1
   fi
+
+  # a display mode set while the application is inactive
+  for mode in latent-retina latent; do
+    if [[ $mode == latent-retina ]]; then
+      fullscreen_run prepare-retina "$work/fullscreen-$mode" || { bad=1; continue }
+    fi
+    fullscreen_run $mode "$work/fullscreen-$mode" || { bad=1; continue }
+    if why=$(grep -oE -m 1 'no smaller mode here|not in the background' "$work/fullscreen-$mode.log"); then
+      print "::warning::fullscreen-$mode: $why, so a mode set in the background is a check on my Mac" | summary
+    else
+      spaces "$work/fullscreen-$mode.log" "a mode set in the background" '1 NATIVEFS: enter screen=' \
+        '1 NATIVEFS: entered content=' '1 NATIVEFS: exit reason=' '1 NATIVEFS: exit reason=windowed' \
+        '1 NATIVEFS: exited frame=' || bad=1
+    fi
+  done
   return $bad
 }
 
 step frames frames
-# jdrly/gw2-on-mac#422: the native fullscreen decision, dlls/winemac.drv/nativefs.h, and six broken
+# jdrly/gw2-on-mac#422: the native fullscreen decision, dlls/winemac.drv/nativefs.h, and seven broken
 # stubs of it that have to fail
 step nativefs "$native/nativefs.zsh" "$work/nativefs"
 # jdrly/gw2-on-mac#559: set_app_icon() cut out of window.c, and the Cocoa side

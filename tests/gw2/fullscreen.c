@@ -33,10 +33,10 @@
  * Space puts the window where Windows asked. The workflow reads the NATIVEFS lines from the
  * log (warn+nativefs): their facts lines say which windows qualified, and why the others didn't.
  *
- * With on, housing and givenback GW2_TEST_NATIVEFS_LOG is this program's own log. A step ends once the driver has
- * said there what the step is for, or after a limit, and then a settle time that is longer than the
- * driver's own 1 s delays, so what comes late still shows. With off the driver says nothing, and each
- * step is the settle time alone.
+ * With every mode but off and the two prepare ones GW2_TEST_NATIVEFS_LOG is this program's own log. A
+ * step ends once the driver has said there what the step is for, or after a limit, and then a settle
+ * time that is longer than the driver's own 1 s delays, so what comes late still shows. With off the
+ * driver says nothing, and each step is the settle time alone.
  *
  * With WINE_MACDRV_FAKE_HOUSING set, on and off first check that the primary monitor still starts at
  * 0: without MonitorBelowHousing it does nothing.
@@ -69,6 +69,14 @@
  * program again, which sets the game's. The client rect has to stay, with no WM_SIZE, and the driver may
  * neither tell the Space's size nor leave it. Then windowed, the user's mode, and destroyed. Where the
  * window never entered or no smaller mode exists it says so and passes, and winemac.zsh decides.
+ *
+ * GW2_TEST_NATIVEFS=latent, with NativeFullscreen=y and the same compatdb rule, is a game that starts in the
+ * background (docs/gw2/adr/0026). With Finder in front it sets a smaller mode, which the driver stores until the
+ * activation, and shows a popup covering the monitor. The window has to stay there, although the screen
+ * is still larger. Activated, it has to qualify and enter the Space, with the monitor at the mode's size.
+ * latent-retina is the same with RetinaMode=y, where the activation also ends the Retina scale. That
+ * option is the prefix's, so prepare-retina writes it first, as prepare does for housing. Where the
+ * program was in front already it says so and passes, and winemac.zsh warns.
  *
  * Without GW2_TEST_NATIVEFS, or without the Mac driver, it says so and passes: the matrix runs
  * every program. Prints "gw2 test fullscreen: passed", or names what failed and exits 1. */
@@ -576,10 +584,130 @@ static int check_kept( HWND hwnd, const RECT *client, BOOL told, const char *whe
     return bad;
 }
 
+static char *finder[] = { (char *)"/usr/bin/open", (char *)"-a", (char *)"Finder", NULL };
+
+/* GW2_TEST_NATIVEFS=latent and latent-retina, see the top */
+static int test_latent( const WNDCLASSW *cls, const RECT *windowed, char *activate, BOOL retina )
+{
+    MONITORINFO mi = { .cbSize = sizeof(mi) };
+    DEVMODEW dm = { .dmSize = sizeof(dm) };
+    char request[64];
+    RECT rect;
+    HWND hwnd;
+    LONG ret;
+    BOOL told;
+    int bad = 0, scale = retina ? 2 : 1;
+
+    hwnd = CreateWindowExW( 0, cls->lpszClassName, L"gw2 test fullscreen", WS_POPUP, windowed->left, windowed->top,
+                            windowed->right - windowed->left, windowed->bottom - windowed->top, NULL, NULL,
+                            cls->hInstance, NULL );
+    if (!hwnd) return fail( "CreateWindowEx" );
+    if (!GetModuleHandleW( L"winemac.drv" ) || !activate)
+    {
+        printf( "gw2 test fullscreen: latent needs the Mac driver and GW2_TEST_ACTIVATE\n" );
+        return 1;
+    }
+    printf( "gw2 test fullscreen: step 1, a small popup and Finder in front, hwnd %#lx\n", handle( hwnd ) );
+    begin_step();
+    /* the first window shown makes the process a regular application, which also asks to be active */
+    ShowWindow( hwnd, SW_SHOWNOACTIVATE );
+    pump( 1500 );
+    snprintf( request, sizeof(request), "request=(%ld,%ld)-(%ld,%ld)pt", windowed->left / scale, windowed->top / scale,
+              windowed->right / scale, windowed->bottom / scale );
+    if (!driver_said( hwnd, request, NULL ))
+    {
+        printf( "gw2 test fullscreen: the driver has no %s, so the Retina scale isn't %d\n", request, scale );
+        bad = 1;
+    }
+    /* the line from before that activation doesn't say that Finder took the front */
+    if (driver_said( hwnd, "active=1", NULL )) begin_step();
+    printf( "gw2 test fullscreen: open exited with %ld\n", run_unix( finder ) );
+    pump_until( 4000, SETTLE_MS, hwnd, "shown=1 active=0", NULL );
+    if (!smaller_mode( windowed, &dm ))
+    {
+        printf( "gw2 test fullscreen: no smaller mode here\n" );
+        if (!bad) printf( "gw2 test fullscreen: passed\n" );
+        return bad;
+    }
+    if (!driver_said( hwnd, "shown=1 active=0", NULL ))
+    {
+        printf( "gw2 test fullscreen: not in the background\n" );
+        if (!bad) printf( "gw2 test fullscreen: passed\n" );
+        return bad;
+    }
+
+    printf( "gw2 test fullscreen: step 2, in the background, the mode %lux%lu and a popup covering the monitor\n",
+            dm.dmPelsWidth, dm.dmPelsHeight );
+    begin_step();
+    if ((ret = ChangeDisplaySettingsW( &dm, CDS_FULLSCREEN )) != DISP_CHANGE_SUCCESSFUL)
+    {
+        printf( "gw2 test fullscreen: ChangeDisplaySettings returned %ld\n", ret );
+        return 1;
+    }
+    if (!GetMonitorInfoW( MonitorFromPoint( (POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY ), &mi ))
+        return fail( "GetMonitorInfo" );
+    if (!SetWindowPos( hwnd, NULL, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
+                       mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_NOZORDER | SWP_NOACTIVATE ))
+        return fail( "SetWindowPos" );
+    pump( 1500 );
+    if (driver_said( hwnd, "active=1", NULL ))
+        printf( "gw2 test fullscreen: not in the background\n" );
+    else
+    {
+        if (!print_rect( hwnd, "background", &rect )) return fail( "GetWindowRect" );
+        if (!EqualRect( &rect, &mi.rcMonitor ))
+        {
+            printf( "gw2 test fullscreen: the window was moved off the monitor's rect in the background\n" );
+            bad = 1;
+        }
+
+        printf( "gw2 test fullscreen: step 3, in front\n" );
+        begin_step();
+        printf( "gw2 test fullscreen: activate exited with %ld\n", run_activate( activate ) );
+        pump_until( 8000, FIGHT_MS, hwnd, "active=1 qualifies=1", ENTERED );
+        in_space = driver_said( hwnd, NULL, ENTERED );
+        /* where nothing brought it to the front winemac.zsh warns */
+        if (driver_said( hwnd, "active=1", NULL ))
+        {
+            if (!in_space || !driver_said( hwnd, "active=1 qualifies=1", NULL ))
+            {
+                printf( "gw2 test fullscreen: in front, but the window didn't qualify and enter\n" );
+                bad = 1;
+            }
+            if (!GetMonitorInfoW( MonitorFromPoint( (POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY ), &mi ))
+                return fail( "GetMonitorInfo" );
+            if (mi.rcMonitor.right - mi.rcMonitor.left != dm.dmPelsWidth ||
+                mi.rcMonitor.bottom - mi.rcMonitor.top != dm.dmPelsHeight)
+            {
+                printf( "gw2 test fullscreen: the monitor is %ldx%ld, not the mode\n",
+                        mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top );
+                bad = 1;
+            }
+            if (!print_rect( hwnd, "in front", &rect )) return fail( "GetWindowRect" );
+            /* below a camera housing the Space is shorter than the monitor, and the driver tells that */
+            told = driver_said( hwnd, NULL, "resize told" );
+            if (told && rect.top > mi.rcMonitor.top) rect.top = mi.rcMonitor.top;
+            if (!EqualRect( &rect, &mi.rcMonitor ))
+            {
+                printf( "gw2 test fullscreen: the window isn't at the monitor's rect\n" );
+                bad = 1;
+            }
+        }
+    }
+
+    printf( "gw2 test fullscreen: step 4, windowed, the user's mode and destroyed\n" );
+    bad |= go_windowed( hwnd, windowed, "windowed" );
+    ChangeDisplaySettingsW( NULL, 0 );
+    pump( 1500 );
+    if (!DestroyWindow( hwnd )) return fail( "DestroyWindow" );
+    pump( 250 );
+    if (!bad) printf( "gw2 test fullscreen: passed\n" );
+    return bad;
+}
+
 /* GW2_TEST_NATIVEFS=givenback, see the top */
 static int test_given_back( const WNDCLASSW *cls, const RECT *windowed, char *activate )
 {
-    static char *finder[] = { (char *)"/usr/bin/open", (char *)"-a", (char *)"Finder", NULL };
     MONITORINFO mi = { .cbSize = sizeof(mi) };
     DEVMODEW dm = { .dmSize = sizeof(dm) };
     RECT client;
@@ -688,10 +816,18 @@ int main( void )
         printf( "gw2 test fullscreen: passed\n" );
         return 0;
     }
-    if (strcmp( mode, "on" ) && strcmp( mode, "off" ) && strcmp( mode, "housing" ) &&
-        strcmp( mode, "givenback" ))
+    if (!strcmp( mode, "prepare-retina" ))
     {
-        printf( "gw2 test fullscreen: GW2_TEST_NATIVEFS is on, off, prepare, housing or givenback, not %s\n", mode );
+        if (set_option( L"Software\\Wine\\Mac Driver", L"RetinaMode" )) return 1;
+        printf( "gw2 test fullscreen: RetinaMode=y for the prefix\n" );
+        printf( "gw2 test fullscreen: passed\n" );
+        return 0;
+    }
+    if (strcmp( mode, "on" ) && strcmp( mode, "off" ) && strcmp( mode, "housing" ) &&
+        strcmp( mode, "givenback" ) && strcmp( mode, "latent" ) && strcmp( mode, "latent-retina" ))
+    {
+        printf( "gw2 test fullscreen: GW2_TEST_NATIVEFS is on, off, prepare, housing, givenback, prepare-retina, "
+                "latent-retina or latent, not %s\n", mode );
         return 1;
     }
     if (strcmp( mode, "off" ))
@@ -711,6 +847,8 @@ int main( void )
     if (!RegisterClassW( &cls )) return fail( "RegisterClass" );
     if (!strcmp( mode, "housing" )) return test_housing( &cls, &windowed, activate );
     if (!strcmp( mode, "givenback" )) return test_given_back( &cls, &windowed, activate );
+    if (!strcmp( mode, "latent" )) return test_latent( &cls, &windowed, activate, FALSE );
+    if (!strcmp( mode, "latent-retina" )) return test_latent( &cls, &windowed, activate, TRUE );
     if (!GetMonitorInfoW( MonitorFromPoint( (POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY ), &mi ))
         return fail( "GetMonitorInfo" );
     hwnd = CreateWindowExW( 0, cls.lpszClassName, L"gw2 test fullscreen", WS_POPUP, mi.rcMonitor.left,

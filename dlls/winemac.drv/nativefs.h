@@ -138,6 +138,17 @@ static inline int nfs_parse_housing(const char *str)
     return value;
 }
 
+/* Whether a window fills the mode that is stored for its display until the application is active, whose
+   monitor Windows has already while the screen is still another size.  The window's content is in
+   Windows pixels from the display's top left corner, the mode without the Retina scale, and strip the
+   mode's own (0 without a housing).  No stored mode is 0x0.  Two pixels, a point in Retina mode, are
+   Cocoa's rounding. */
+static inline int nfs_fills_stored_mode(double left, double top, double right, double bottom,
+                                        int width, int height, int strip)
+{
+    return width > 0 && height > strip && left <= 2 && top <= strip + 2 && right >= width - 2 && bottom >= height - 2;
+}
+
 /* The displays whose program mode the driver gave back when the application was deactivated.  A Space
    there has the size of the user's mode, which the program never asked for.  The hold ends NFS_SETTLE
    after the program's mode is set again, the last display change and the last change of Space. */
