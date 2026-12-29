@@ -74,6 +74,21 @@ heatreq() { python3 -I .github/gw2/heatreq.py check include/wine/server_protocol
 
 series() { python3 -I .github/gw2/series.py check "$(pin BASE_COMMIT)"; }
 
+# touched.sh names the objects the build makes of a module's changed files, those of a subfolder too
+touched() {
+  local module=$tmp/pe/dlls/dwrite
+  mkdir -p "$module"/{shapers,tests}
+  echo '#include "dwrite_private.h"' | tee "$module"/{font.c,shapers/arabic.c,tests/font.c} >"$module/scripts.h"
+  echo '#include "scripts.h"' >"$module/analyzer.c"
+  names() { .github/gw2/touched.sh "$tmp/pe" dlls/dwrite "$@" | sort | tr '\n' ' '; }
+  diff <(printf '%s\n' 'font.o shapers/arabic.o ' 'font.o shapers/arabic.o ' 'analyzer.o ' '' '') \
+    <(names dlls/dwrite/font.c dlls/dwrite/shapers/arabic.c dlls/dwrite/tests/font.c dlls/dwrite2/x.c; echo
+      names dlls/dwrite/dwrite_private.h; echo
+      names dlls/dwrite/scripts.h; echo
+      names dlls/ntdll/unix/heat.c dlls/dwrite/tests/x.h; echo
+      names; echo)
+}
+
 # run.zsh ends a prefix's wineserver only when the prefix is a test's own. A shell script stands in for
 # Wine and writes down each call.
 prefix_guard() {
@@ -156,7 +171,7 @@ compare() {
   python3 -I .github/gw2/compare.py selftest "$tmp/engine/lib/wine/aarch64-unix"
 }
 
-all=(actionlint workflows_agree no_paid_trigger scripts switches heatreq series prefix_guard steamclient d3dx9_eval cursor_scale mouse_scale mouse_replay heat_raw compare)
+all=(actionlint workflows_agree no_paid_trigger scripts switches heatreq series touched prefix_guard steamclient d3dx9_eval cursor_scale mouse_scale mouse_replay heat_raw compare)
 (( $# )) || set -- "${all[@]}"
 for check in "$@"; do
   [[ " ${all[*]} " == *" $check "* ]] || { echo "lint.sh: the checks are ${all[*]}, not $check" >&2; exit 2; }

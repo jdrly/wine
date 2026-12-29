@@ -5,8 +5,7 @@
  * at the end of the first part. Each case runs in a process of its own with a watchdog, and "20
  * cycles" runs twenty different faults in one process.
  *
- *   fixture <work folder>          every case
- *   fixture <work folder> --real   the ticket limit at its real 30 s, for a build without the short times
+ *   fixture <work folder>
  */
 #define _GNU_SOURCE
 #include <asm/prctl.h>
@@ -765,7 +764,7 @@ static void test_exit_unused( void )
     finish();
 }
 
-static void test_real_limit( void )
+static void test_ticket_limit( void )
 {
     unsigned int length;
     int64_t t;
@@ -775,8 +774,7 @@ static void test_real_limit( void )
     t = steam_now_ms();
     ok( !get_ticket( 4096, &length ) );
     t = steam_now_ms() - t;
-    ok( t >= 30000 && t < 31500, "%d ms", (int)t );
-    printf( "      a ticket whose 163 never comes took %d ms\n", (int)t );
+    ok( t >= STEAM_TICKET_MS && t < STEAM_TICKET_MS + 1500, "%d ms", (int)t );
     good_ticket();
     end_session();
     finish();
@@ -1286,7 +1284,7 @@ static void test_parsers( void )
     }
 }
 
-static const struct { const char *name; void (*run)( void ); bool real; } cases[] =
+static const struct { const char *name; void (*run)( void ); } cases[] =
 {
     { "20 cycles, a fault in each", test_cycles },
     { "exports and methods", test_surface },
@@ -1309,7 +1307,7 @@ static const struct { const char *name; void (*run)( void ); bool real; } cases[
     { "the overlay's table", test_interpose },
     { "a missing export", test_missing_export },
     { "parsers", test_parsers },
-    { "the real 30 s limit", test_real_limit, true },
+    { "the ticket limit", test_ticket_limit },
 };
 
 /* each case has a Steam of its own, so they run side by side */
@@ -1327,7 +1325,6 @@ static void set_places_of( unsigned int i )
 
 int main( int argc, char **argv )
 {
-    bool real = argc > 2 && !strcmp( argv[2], "--real" );
     int64_t started[CASE_COUNT];
     pid_t pids[CASE_COUNT] = { 0 }, pid;
     int status, bad = 0, ran = 0, running = 0;
@@ -1340,22 +1337,19 @@ int main( int argc, char **argv )
     {
         if (i < CASE_COUNT && running < SIDE_BY_SIDE)
         {
-            if (cases[i].real == real)
+            started[i] = steam_now_ms();
+            if (!(pids[i] = fork()))
             {
-                started[i] = steam_now_ms();
-                if (!(pids[i] = fork()))
-                {
-                    set_places_of( i );
-                    fresh_tree( "" );
-                    current = cases[i].name;
-                    alarm( 90 );
-                    cases[i].run();
-                    fflush( NULL );
-                    _exit( failures ? 1 : 0 );
-                }
-                running++;
-                ran++;
+                set_places_of( i );
+                fresh_tree( "" );
+                current = cases[i].name;
+                alarm( 90 );
+                cases[i].run();
+                fflush( NULL );
+                _exit( failures ? 1 : 0 );
             }
+            running++;
+            ran++;
             i++;
             continue;
         }

@@ -111,8 +111,46 @@ static NSString* nativefs_wine_rect(NSRect rect)
     - (void) nfsDisplaysChanged;
     - (BOOL) nfsHoldFrame:(NSRect)contentRect;
     - (BOOL) nfsOwnsFrame;
+    - (BOOL) nfsInInactiveSpaceOn:(unsigned int)display;
 
 @end
+
+static struct nfs_holds nativefs_holds; /* main thread */
+
+static void nativefs_ask_windows(void)
+{
+    for (WineWindow* window in [NSApp windows])
+        if ([window isKindOfClass:[WineWindow class]])
+            [window nfsReconcile];
+}
+
+static BOOL nativefs_space_inactive(unsigned int display)
+{
+    for (WineWindow* window in [NSApp windows])
+        if ([window isKindOfClass:[WineWindow class]] && [window nfsInInactiveSpaceOn:display])
+            return TRUE;
+    return FALSE;
+}
+
+/* Restarts the wait of the holds that are ending, and asks the windows again once one is over.  One
+   that an inactive Space keeps gets its next look from the next change of Space. */
+static void nativefs_settle_holds(void)
+{
+    if (!nfs_holds_settle(&nativefs_holds, [[NSProcessInfo processInfo] systemUptime])) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(NFS_SETTLE * NSEC_PER_SEC) + 1000000),
+                   dispatch_get_main_queue(), ^{
+        NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
+        BOOL over = FALSE;
+        int i;
+
+        for (i = nativefs_holds.count - 1; i >= 0; i--)
+        {
+            unsigned int display = nativefs_holds.held[i].display;
+            if (nfs_hold_over(&nativefs_holds, display, nativefs_space_inactive(display), now)) over = TRUE;
+        }
+        if (over) nativefs_ask_windows();
+    });
+}
 
 
 /***********************************************************************
@@ -135,9 +173,26 @@ void macdrv_nativefs_start(void)
  */
 void macdrv_nativefs_reconcile_all(void)
 {
-    for (WineWindow* window in [NSApp windows])
-        if ([window isKindOfClass:[WineWindow class]])
-            [window nfsReconcile];
+    nativefs_settle_holds();
+    nativefs_ask_windows();
+}
+
+/***********************************************************************
+ *              macdrv_nativefs_mode_given_back
+ */
+void macdrv_nativefs_mode_given_back(unsigned int display)
+{
+    nfs_hold(&nativefs_holds, display);
+}
+
+/***********************************************************************
+ *              macdrv_nativefs_mode_set
+ *
+ * The caller asks the windows again (macdrv_nativefs_reconcile_all).
+ */
+void macdrv_nativefs_mode_set(unsigned int display, bool set)
+{
+    nfs_hold_mode_set(&nativefs_holds, display, set, [[NSProcessInfo processInfo] systemUptime]);
 }
 
 /***********************************************************************
@@ -147,6 +202,7 @@ void macdrv_nativefs_reconcile_all(void)
  */
 void macdrv_nativefs_displays_changed(void)
 {
+    nativefs_settle_holds();
     for (WineWindow* window in [NSApp windows])
         if ([window isKindOfClass:[WineWindow class]])
             [window nfsDisplaysChanged];

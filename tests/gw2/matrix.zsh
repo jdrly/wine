@@ -21,32 +21,32 @@
 #    WINE_HEAT_* variable; under mine with the variables set but WINE_HEAT_EXE naming another
 #    program. Neither of the last two may write a counters file. The engine skips the programs in
 #    $engine_bugs, which show a bug of its file. When short, wakes.exe produces for 8 s and not 20,
-#    dlsuspend stays out, which block 3b runs three times the same way, and so do fullscreen,
-#    layered and window, which winemac.zsh runs with the engine's ntdll.so. mutexall stops at
-#    20,000 wait-alls here, as in block 3, not after its 20 s. None runs leftover.exe, which fails its run on
-#    purpose (ntdll.zsh runs it, jdrly/gw2-on-mac#128), rundll.exe, which needs a compatdb rule to
+#    dlsuspend stays out, which block 3b runs three times the same way, and so do layered and
+#    window, which winemac.zsh runs with the engine's ntdll.so. The engine skips putback and spin
+#    too: they test what my switches do, and the run with none of them set shows that both pass.
+#    None runs fullscreen.exe, which does nothing without winemac.zsh's variables, leftover.exe,
+#    which fails its run on purpose (ntdll.zsh runs it, jdrly/gw2-on-mac#128), rundll.exe, which needs a compatdb rule to
 #    pass (ntdll.zsh runs it, jdrly/gw2-on-mac#155), or sessions.exe, d3dx9_effect.exe, dwrite_fonts.exe
 #    and gw2steam.exe, which need my mmdevapi.dll, d3dx9_43.dll, dwrite.dll and gw2steamclient to pass
 #    (mmdevapi.zsh, jdrly/gw2-on-mac#387, d3dx9.zsh, ADR 0036, dwrite.zsh, ADR 0043, and
 #    steamclient.zsh, ADR 0037, run them).
 #    I check avx.exe with NO_AVX unset, 0 in the other-exe run and 1 in its own prefix (#509).
 #    I run startup.exe once under mine with a 60 s limit for the whole burst (#513).
-# 3. (jdrly/gw2-on-mac#44) mutexall three runs under mine, which have to pass 20,000 wait-alls each
-#    (GW2_TEST_WAIT_ALLS). Since Mach9 0.9.0 the engine has this fix and putback's, so block 2 runs
-#    both under its file and they have to pass. (#104) unreg three runs
-#    under the engine's ntdll.so and three under mine with counting. No run sets
+# 3. (jdrly/gw2-on-mac#104) unreg three runs under the engine's ntdll.so and three under mine with counting. No run sets
 #    WINE_HEAT_MSYNC_UNREG, which the app may still write: .github/gw2/switches.zsh fails the
 #    build when my file holds a WINE_HEAT_* name its sources don't read.
-# 3b. (jdrly/gw2-on-mac#219) putback three runs under mine in
-#    each WINE_HEAT_WAKE mode. Then (jdrly/gw2-on-mac#304) dlsuspend once under the engine's
+# 3b. (jdrly/gw2-on-mac#219) putback once under mine with WINE_HEAT_WAKE=one,skip and once with
+#    eventcount. The put-back itself is the engine's since Mach9 0.9.0, but which threads its wake
+#    reaches is up to my wake modes. Block 2 runs it with none.
+#    Then (jdrly/gw2-on-mac#304) dlsuspend once under the engine's
 #    ntdll.so with a 30 s limit (jdrly/gw2-on-mac#322), which only reports how the run ended, and
 #    three under mine, which have to pass.
 # 4. (jdrly/gw2-on-mac#45) spin.exe under mine, as WINE_HEAT_EXE with WINE_HEAT_COUNT=1, with
-#    WINE_HEAT_SPIN unset and in four settings, three runs each, one setting at a time: the app's string
-#    (lock and event at :game), sem alone at its default scope with WINE_HEAT_WAKE=one,skip (the
+#    WINE_HEAT_SPIN unset and in five settings, one run at a time: the app's string (lock and event at
+#    :game), that with wlock, sem alone at its default scope with WINE_HEAT_WAKE=one,skip (the
 #    spin against the wake skip's sleeper count), every kind on with a scope of its own, and
-#    (jdrly/gw2-on-mac#368) the dev list's string, the lock at :game+halfworkers. When short, two
-#    runs of each setting, with WINE_HEAT_SPIN_ISB 0 and 1, and not the one that leaves it unset.
+#    (jdrly/gw2-on-mac#368) the dev list's string, the lock at :game+halfworkers. Each kind spins once
+#    with WINE_HEAT_SPIN_ISB unset and once with 1, which have budgets of their own. 0 is unset to heat.c.
 #    Before them native/spin_clock.c times ISB spins against the system's clock (#550), and
 #    native/sem_one.c and wakes.exe test WINE_HEAT_SEM_ONE_SPIN off, on and with ISB, and
 #    native/sem_eventcount.c tests WINE_HEAT_WAKE=eventcount's private word. A late
@@ -84,10 +84,10 @@ integer failed=0
 # GW2_MATRIX_BLOCKS: which blocks run, "ntdll" (1 to 6 and 8, the default) or their own names.
 # Each of ntdll.zsh's lanes names its own blocks.
 blocks=(${=GW2_MATRIX_BLOCKS:-ntdll})
-# test 13's seconds of producing in block 1 and in block 2, and block 4's runs of each setting
+# test 13's seconds of producing in block 1 and in block 2
 case ${GW2_MATRIX_FULL:-1} in
-  1) full=1 soak=60 quiet_soak=20 spins=(1 2 3) ;;
-  0) full=0 soak=8 quiet_soak=8 spins=(2 3) ;;
+  1) full=1 soak=60 quiet_soak=20 ;;
+  0) full=0 soak=8 quiet_soak=8 ;;
   *) print -u2 "matrix.zsh: GW2_MATRIX_FULL is 0 or 1, not $GW2_MATRIX_FULL"; exit 2 ;;
 esac
 pids=() names=()
@@ -145,13 +145,13 @@ engine_bugs=(dlsuspend)
 quiet() {
   local name=$1 wine=$2 log=$3 left
   local -a programs=("$exes"/*.exe)
-  programs=(${programs:#*/(d3dx9_effect|dwrite_fonts|gw2steam|leftover|rundll|sessions|startup).exe})
-  (( full )) || programs=(${programs:#*/(dlsuspend|fullscreen|layered|window).exe})
+  programs=(${programs:#*/(d3dx9_effect|dwrite_fonts|fullscreen|gw2steam|leftover|rundll|sessions|startup).exe})
+  (( full )) || programs=(${programs:#*/(dlsuspend|layered|window).exe})
   shift 3
-  [[ $wine == "$engine" ]] && programs=(${programs:#*/(${(~j:|:)engine_bugs}).exe})
+  [[ $wine == "$engine" ]] && programs=(${programs:#*/(${(~j:|:)engine_bugs}|putback|spin).exe})
   mkdir -p "$log"
   env -u WINE_HEAT_SPIN_ISB -u WINE_HEAT_SEM_ONE_SPIN -u WINE_HEAT_ALERT_PARK -u WINE_HEAT_NO_AVX -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EVPOOL -u WINE_HEAT_SPIN -u WINE_HEAT_PROF -u WINE_HEAT_PROF_HITCH -u WINE_HEAT_PROF_GAME -u WINE_HEAT_GAME_PRIO -u WINE_HEAT_APFLG -u WINE_HEAT_EXE -u WINE_HEAT_LOG -u WINE_HEAT_DUMP_MS "$@" \
-    GW2_TEST_AVX=visible GW2_TEST_GAMEPRIO=smoke GW2_TEST_APFLG=off GW2_TEST_COMPAT_TRAP=$compat_trap GW2_TEST_PRODUCER_SECONDS=$quiet_soak GW2_TEST_WAIT_ALLS=20000 GW2_TEST_SECONDS=300 \
+    GW2_TEST_AVX=visible GW2_TEST_GAMEPRIO=smoke GW2_TEST_APFLG=off GW2_TEST_COMPAT_TRAP=$compat_trap GW2_TEST_PRODUCER_SECONDS=$quiet_soak GW2_TEST_SECONDS=300 \
     "$run" "$wine" "$work/prefix-$name" $programs
   left=("$log"/*(N) /tmp/heat-*(N))
   if (( ${#left} )); then
@@ -236,7 +236,7 @@ side startup env GW2_TEST_SECONDS=60 "$run" "$mine" "$work/prefix-startup" "$exe
 collect
 fi
 
-# 3. jdrly/gw2-on-mac#44
+# 3. jdrly/gw2-on-mac#104
 
 # unmarked <output>: how many lines of run.zsh's <output> start with FAIL. With the programs'
 # failures marked as expected, those are the prefix boot and processes left behind, which fail
@@ -262,19 +262,17 @@ unreg() {
 }
 
 if want 3; then
-side mutexall-mine env -u WINE_HEAT_COUNT -u WINE_HEAT_WAKE -u WINE_HEAT_EXE -u WINE_HEAT_LOG GW2_TEST_WAIT_ALLS=20000 GW2_TEST_SECONDS=300 \
-  "$run" "$mine" "$work/prefix-mutexall-mine" "$exes/mutexall.exe" "$exes/mutexall.exe" "$exes/mutexall.exe"
 side unreg-engine unreg engine "$engine"
 side unreg-mine unreg mine "$mine"
 collect
 fi
 
-# 3b. jdrly/gw2-on-mac#219: putback three runs under mine in each WINE_HEAT_WAKE mode, which
-# have to pass. After block 3, not beside it: each run has two busy threads.
+# 3b. jdrly/gw2-on-mac#219: putback under mine with WINE_HEAT_WAKE=<mode>, which has to pass. After
+# block 3, not beside it: each run has two busy threads.
 putback() {
   local m=$1
   env -u WINE_HEAT_COUNT -u WINE_HEAT_LOG WINE_HEAT_EXE=putback.exe WINE_HEAT_WAKE=$m GW2_TEST_SECONDS=300 \
-    "$run" "$mine" "$work/prefix-putback-$m" "$exes/putback.exe" "$exes/putback.exe" "$exes/putback.exe"
+    "$run" "$mine" "$work/prefix-putback-$m" "$exes/putback.exe"
 }
 
 # engine_report <program> <line>: one run under the engine's ntdll.so, and whether it passed,
@@ -303,7 +301,7 @@ engine_report() {
 }
 
 if want 3b; then
-for m in off one skip one,skip eventcount; do
+for m in one,skip eventcount; do
   side "putback=$m" putback $m
 done
 collect
@@ -316,22 +314,14 @@ fi
 
 # 4. jdrly/gw2-on-mac#45
 
-# spin <name> <setting> [<wake>]: three runs of spin.exe with counting, or two, WINE_HEAT_SPIN=<setting>
-# (unset if empty) and WINE_HEAT_WAKE=<wake> (unset if not given). Run 1 leaves WINE_HEAT_SPIN_ISB
-# unset, 2 sets it to 0 and 3 to 1.
+# spin <name> [<variable>=<value>...]: one run of spin.exe with counting and these, and no other of
+# the spins' variables
 spin() {
-  local name=$1 v=$2 w=${3:-} n park isb
-  for n in $spins; do
-    print -r -- "run $n"
-    mkdir -p "$work/log-spin-$name-$n"
-    isb=
-    if [[ $n != 1 ]]; then isb=$(( n - 2 )); fi
-    park=
-    if [[ $n == 2 && $name == (off|app|wlock) ]]; then park=1; fi
-    env -u WINE_HEAT_SPIN_ISB -u WINE_HEAT_ALERT_PARK -u WINE_HEAT_WAKE -u WINE_HEAT_SPIN ${park:+WINE_HEAT_ALERT_PARK=1} WINE_HEAT_EXE=spin.exe WINE_HEAT_COUNT=1 WINE_HEAT_DUMP_MS=500 \
-      ${isb:+WINE_HEAT_SPIN_ISB=$isb} WINE_HEAT_LOG=$work/log-spin-$name-$n ${v:+WINE_HEAT_SPIN=$v} ${w:+WINE_HEAT_WAKE=$w} GW2_TEST_SECONDS=300 \
-      "$run" "$mine" "$work/prefix-spin-$name" "$exes/spin.exe"
-  done
+  local log=$work/log-spin-$1 prefix=$work/prefix-spin-$1
+  shift
+  mkdir -p "$log"
+  env -u WINE_HEAT_SPIN_ISB -u WINE_HEAT_ALERT_PARK -u WINE_HEAT_WAKE -u WINE_HEAT_SPIN "$@" WINE_HEAT_EXE=spin.exe WINE_HEAT_COUNT=1 WINE_HEAT_DUMP_MS=500 \
+    WINE_HEAT_LOG=$log GW2_TEST_SECONDS=300 "$run" "$mine" "$prefix" "$exes/spin.exe"
 }
 
 # one mode at a time: a spin hits only when the thread it waits for runs during it, and four
@@ -399,17 +389,21 @@ awk '
 ' "$work/log-sem-one-off"/heat-<->.log "$work/log-sem-one-on"/heat-<->.log "$work/log-sem-one-isb"/heat-<->.log
 clang -O2 -Wall -Werror -o "$work/alert" "${0:A:h}/native/alert.c"
 "$work/alert"
-side spin-off spin off ""
+side spin-off spin off WINE_HEAT_ALERT_PARK=1
 collect
-side spin-app spin app "lock=20:game,event=30:game"
+side spin-app spin app WINE_HEAT_SPIN=lock=20:game,event=30:game WINE_HEAT_ALERT_PARK=1
 collect
-side spin-wlock spin wlock "lock=20:game,wlock=10,event=30:game"  # jdrly/gw2-on-mac#532
+side spin-app-isb spin app-isb WINE_HEAT_SPIN=lock=20:game,event=30:game WINE_HEAT_SPIN_ISB=1
 collect
-side spin-sem spin sem "sem=5" one,skip
+side spin-wlock spin wlock WINE_HEAT_SPIN=lock=20:game,wlock=10,event=30:game WINE_HEAT_ALERT_PARK=1  # jdrly/gw2-on-mac#532
 collect
-side spin-scopes spin scopes "lock=20:all,event=30:not=2,sem=20:game"
+side spin-wlock-isb spin wlock-isb WINE_HEAT_SPIN=lock=20:game,wlock=10,event=30:game WINE_HEAT_SPIN_ISB=1
 collect
-side spin-halves spin halves "lock=20:game+halfworkers,event=30:game"  # jdrly/gw2-on-mac#368
+side spin-sem-isb spin sem-isb WINE_HEAT_SPIN=sem=5 WINE_HEAT_WAKE=one,skip WINE_HEAT_SPIN_ISB=1
+collect
+side spin-scopes spin scopes WINE_HEAT_SPIN=lock=20:all,event=30:not=2,sem=20:game
+collect
+side spin-halves spin halves WINE_HEAT_SPIN=lock=20:game+halfworkers,event=30:game  # jdrly/gw2-on-mac#368
 collect
 fi
 

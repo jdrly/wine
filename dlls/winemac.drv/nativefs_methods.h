@@ -156,8 +156,16 @@
         f.in_transition = nfsTransition;
         f.in_other_space = !nfsInSpace && !nfsTransition && ([self styleMask] & NSWindowStyleMaskFullScreen);
         if (nfsInSpace)
+        {
             f.space_screen = nativefs_screen_id([self screen]);
+            f.mode_given_back = nfs_hold_index(&nativefs_holds, f.space_screen) >= 0;
+        }
         return f;
+    }
+
+    - (BOOL) nfsInInactiveSpaceOn:(unsigned int)display
+    {
+        return nfsInSpace && ![self isOnActiveSpace] && nativefs_screen_id([self screen]) == display;
     }
 
     /* FullScreenPrimary while the window is in the driver's Space or could be. */
@@ -230,14 +238,14 @@
         nativefs_log("reconcile", @"facts hwnd=%#lx qualifies=%d declined=%d top=%d shown=%d minimized=%d "
                      "disabled=%d nofg=%d noactivate=%d maximized=%d seethrough=%d borderless=%d screen=%u "
                      "requestiscontent=%d offscreens=%d captured=%d separate=%d screens=%d active=%d "
-                     "activespace=%d transition=%d space=%d spacescreen=%u otherspace=%d "
+                     "activespace=%d transition=%d space=%d spacescreen=%u givenback=%d otherspace=%d "
                      "request=%@pt %@px windowscreen=%u frame=%@pt visible=%@pt level=%ld style=%#lx "
                      "presentation=%#lx",
                      (unsigned long)(uintptr_t)self.hwnd, nfs_qualifies(&f, &nfs), nfs.declined, f.top_level,
                      f.ordered_in, f.minimized, f.disabled, f.no_foreground, f.no_activate, f.maximized,
                      f.see_through, f.borderless, f.screen, f.request_is_content, f.request_off_screens,
                      f.displays_captured, f.separate_spaces, f.screens, f.app_active, f.on_active_space,
-                     f.in_transition, f.in_space, f.space_screen, f.in_other_space, nativefs_rect(request),
+                     f.in_transition, f.in_space, f.space_screen, f.mode_given_back, f.in_other_space, nativefs_rect(request),
                      nativefs_rect(NSRectFromCGRect(cgrect_win_from_mac(NSRectToCGRect(request)))),
                      screen ? nativefs_screen_id(screen) : 0, nativefs_wine_rect([screen frame]),
                      nativefs_wine_rect([screen visibleFrame]), (long)[self level],
@@ -289,7 +297,7 @@
             break;
         case NFS_NOTHING:
             if (nfsInSpace && !nfsTransition)
-                [self nfsTellWineRealFrame];
+                [self nfsTellWineRealFrame:&f];
             break;
         }
     }
@@ -504,22 +512,28 @@
        that stays): Wine is told the real frame, once per distinct request.  The same request again
        is the game's refusal (jdrly/gw2-on-mac#548): it draws at a size and place the window doesn't
        have, so the window leaves the Space and stays out.  One that comes while the correction is
-       still queued isn't: Wine sends its frame along with every change of order or focus. */
-    - (void) nfsTellWineRealFrame
+       still queued isn't: Wine sends its frame along with every change of order or focus.  While
+       the screen has the user's mode (mode_given_back) Wine hears nothing. */
+    - (void) nfsTellWineRealFrame:(const struct nfs_facts*)f
     {
         NSRect request = [self nfsRequest];
         NSRect content = [self contentRectForFrameRect:[self frame]];
         BOOL came = nfsRequestCame;
 
         nfsRequestCame = FALSE;
-        if (NSIsEmptyRect(request) || nativefs_rects_close(request, content)) return; /* Wine has it */
-        if (NSEqualRects(request, nfsToldFor))
+        if (NSIsEmptyRect(request)) return;
+        switch (nfs_tell_wine(f, NSEqualRects(request, nfsToldFor), came))
         {
-            if (!came || [self nfsCorrectionQueued]) return;
+        case NFS_TELL_NOTHING:
+            return;
+        case NFS_TELL_REFUSED:
+            if ([self nfsCorrectionQueued]) return;
             nativefs_log("reconcile", @"fight (request=%@ again)", nativefs_wine_rect(request));
             nfs_refuse(&nfs);
             [self nfsReconcile];
             return;
+        case NFS_TELL_FRAME:
+            break;
         }
         nfsToldFor = request;
         [self postWindowFrameChanged:[self frame] fullscreen:TRUE resizing:FALSE skipSizeMove:TRUE];

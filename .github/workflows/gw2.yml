@@ -223,16 +223,17 @@ jobs:
           mkdir -p toolchains
           curl -fsSL --retry 3 -o toolchains/mach9.tar.xz \
             "https://github.com/athei/mach9/releases/download/$MACH9_VERSION/wine-$MACH9_VERSION-macos-arm64.tar.xz"
+      # trees.zsh checks the tarball's sha256, so only a checked one is saved
+      - name: Unpack the engine
+        run: |
+          "$GW2/trees.zsh" unpack toolchains/mach9.tar.xz "$RUNNER_TEMP"
+          echo "ENGINE=$RUNNER_TEMP/engine/wine/lib/wine" >>"$GITHUB_ENV"
       - name: Save Mach9
         if: steps.mach9.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: mach9-tarball-${{ env.MACH9_VERSION }}
           path: toolchains/mach9.tar.xz
-      - name: Unpack the engine
-        run: |
-          "$GW2/trees.zsh" unpack toolchains/mach9.tar.xz "$RUNNER_TEMP"
-          echo "ENGINE=$RUNNER_TEMP/engine/wine/lib/wine" >>"$GITHUB_ENV"
 
       # the tarball and not the unpacked folder, so every run checks it: Depot doesn't promise that a run
       # on gw2-on-mac can't get a cache another branch's wrote (docs/gw2/adr/0040)
@@ -600,24 +601,15 @@ jobs:
               winemac) file=$BUILD/dlls/winemac.drv/winemac.so ;;
               mmdevapi | d3dx9 | dwrite)
                 # jdrly/gw2-on-mac#387: stripped as the engine's: the baseline's machine, sections,
-                # exports and imports, and of its PE objects and compiled resources only the objects
-                # of the .c files in the module's source folder this commit changes against the
-                # engine's, or that include a header there it changes, may differ from my base
-                # build's. Anything else that differs, a resource of a changed .idl for one, fails
-                # the gate for me to look at. d3dx9_43.dll's sources are d3dx9_36's (PARENTSRC in its
-                # Makefile.in).
+                # exports and imports, and of its PE objects and compiled resources only those
+                # touched.sh names for the files this commit changes against the engine's may differ
+                # from my base build's. Anything else that differs, a resource of a changed .idl for
+                # one, fails the gate for me to look at. d3dx9_43.dll's sources are d3dx9_36's
+                # (PARENTSRC in its Makefile.in).
                 if [[ $lib == d3dx9 ]]; then module=d3dx9_43 from=dlls/d3dx9_36; else module=$lib from=dlls/$lib; fi
                 "$GW2/pe.zsh" stage "$BUILD/dlls/$module/aarch64-windows/$module.dll" "$RUNNER_TEMP/$module.dll"
                 mine=()
-                for f in "${touched[@]}"; do
-                  [[ $f == "$from"/* && $f != "$from"/*/* ]] || continue
-                  case $f in
-                    *.c) mine+=("$(basename "$f" .c).o") ;;
-                    *.h)
-                      while IFS= read -r c; do mine+=("$(basename "$c" .c).o"); done < <(
-                        grep -lF "#include \"$(basename "$f")\"" "$SRC/$from"/*.c || true) ;;
-                  esac
-                done
+                while IFS= read -r o; do mine+=("$o"); done < <("$GW2/touched.sh" "$SRC" "$from" "${touched[@]}")
                 {
                   "$GW2/pe.zsh" compare "$RUNNER_TEMP/$module.dll" "$b/$module.dll" || status=1
                   "$GW2/pe.zsh" objects "$b/objects/$lib" "$BUILD/dlls/$module" "${mine[@]}" || status=1

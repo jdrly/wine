@@ -3,23 +3,26 @@
 # They build the module's own four files and the Mac driver's steam_overlay.c
 # (jdrly/gw2-on-mac#636), and use a made-up Steam library. No Valve file is needed.
 #
-#   run.sh            every case under ASan with UBSan and under TSan, then the ticket limit at 30 s
-#   run.sh <name>...  only these: asan, tsan, real
+#   run.sh            every case under ASan with UBSan and under TSan, with short times, and that the
+#                     module's own ticket limit is the 30 s ADR 0037 gives it
+#   run.sh <name>...  only these: asan, tsan, limit
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 src=$(cd "$here/../../.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/gw2-steamclient.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 cc=${CC:-gcc}
-[ $# -gt 0 ] || set -- asan tsan real
+[ $# -gt 0 ] || set -- asan tsan limit
 short="-DSTEAM_TICKET_MS=600 -DSTEAM_CALL_MS=1500"
 
 one() {
-  kind=$1 out=$work/$1 args=
+  kind=$1 out=$work/$1
   case $kind in
     asan) san="-fsanitize=address,undefined -fno-sanitize-recover=all $short" ;;
     tsan) san="-fsanitize=thread $short" ;;
-    real) san='' args=--real ;;
+    limit)
+      $cc -std=gnu11 -DSTEAM_FIXTURE -E -dM "$src/dlls/gw2steamclient/session.c" | grep -x '#define STEAM_TICKET_MS 30000'
+      return ;;
   esac
   mkdir "$out"
   : >"$out/config.h"
@@ -38,11 +41,11 @@ one() {
   }
   cp "$here/codesign.sh" "$out/"
   # TSan can't map its memory under some kernels' address randomization
-  TSAN_OPTIONS=halt_on_error=1 setarch -R "$out/fixture" "$out" $args
+  TSAN_OPTIONS=halt_on_error=1 setarch -R "$out/fixture" "$out"
 }
 
 for kind in "$@"; do
-  case $kind in asan | tsan | real) ;; *) echo "usage: run.sh [asan] [tsan] [real]" >&2; exit 2 ;; esac
+  case $kind in asan | tsan | limit) ;; *) echo "usage: run.sh [asan] [tsan] [limit]" >&2; exit 2 ;; esac
 done
 # side by side: they mostly wait
 pids=''

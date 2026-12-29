@@ -34,8 +34,8 @@ functions, the manager's release and its creation.
   file's sha256 and both compares.
 - `tests/gw2/sessions.c` registers and unregisters a notification as NAudio does. It has to pass
   under the engine with my file and fail on `E_NOTIMPL` under the engine's own. A runner may have
-  no audio device, so it writes an endpoint into the prefix's registry first. The same checks are
-  `test_session_notification` in Wine's own `dlls/mmdevapi/tests/render.c`, which never runs
+  no audio device, so it writes an endpoint into the prefix's registry first. Up to
+  2026-12-29 the same checks were in Wine's own `dlls/mmdevapi/tests/render.c` too, which never runs
   here: the fork configures with `--disable-tests`.
 - My app installs no PE file of mine today. Installing this one is a ticket of its own in the app.
   It needs a place for the file, a download by commit and a check of its sha256, and the
