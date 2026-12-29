@@ -28,6 +28,8 @@
 #ifndef __WINE_SWTOR_EVAL_H
 #define __WINE_SWTOR_EVAL_H
 
+#include "swtor_batch.h"
+
 /* a set of dirty constants is a bit mask */
 #define PLAN_MAX_SETS 64
 
@@ -89,6 +91,7 @@ struct eval_plan
     unsigned int pres_count, set_count, run_count, op_count;
     unsigned int const_base, temp_base; /* the first double of the inputs and of the temporaries */
     BOOL pure, evaluated;           /* the same inputs give the same outputs; there are outputs */
+    BOOL repeatable;                /* evaluating the same values again leaves the registers as they are */
     const ULONG64 **pres_versions;  /* of each preshader input */
     const ULONG64 **versions;       /* of each set's parameter */
     struct plan_set *pres_sets, *sets;
@@ -208,6 +211,15 @@ static void plan_describe_set(struct d3dx_regstore *rs, const struct d3dx_const_
     if (param->type == D3DXPT_FLOAT && param->rows == 4 && param->columns == 4 && info.transpose
             && !info.minor_remainder && (info.major_count == 3 || info.major_count == 4))
         set->kind = info.major_count == 4 ? PLAN_TRANSPOSE4 : PLAN_TRANSPOSE3;
+}
+
+/* stage_const_set() converts a matrix's registers in place, also the components it doesn't fill, and those
+ * come out different each time. */
+static BOOL plan_set_repeatable(const struct d3dx_const_param_eval_output *const_set, const struct plan_set *set)
+{
+    return set->kind != PLAN_GENERIC || const_set->constant_class == D3DXPC_SCALAR
+            || const_set->constant_class == D3DXPC_VECTOR
+            || table_info[const_set->table].type == table_type_from_param_type(const_set->param->type);
 }
 
 /* the versions' addresses: in the pool for a shared parameter, which can move them */
@@ -402,14 +414,19 @@ static void plan_create(struct d3dx_param_eval *peval)
     p += ops * sizeof(struct plan_op);
     written = p;
 
+    plan->repeatable = TRUE;
     for (i = 0; i < plan->pres_count; ++i)
+    {
         plan_describe_set(rs, &in->const_set[i], &plan->pres_sets[i]);
+        plan->repeatable &= plan_set_repeatable(&in->const_set[i], &plan->pres_sets[i]);
+    }
     for (i = 0; i < plan->set_count; ++i)
     {
         const struct d3dx_const_param_eval_output *set = &tab->const_set[i];
         struct plan_range *range = &plan->ranges[i], *run = &plan->runs[plan->run_count];
 
         plan_describe_set(rs, set, &plan->sets[i]);
+        plan->repeatable &= plan_set_repeatable(set, &plan->sets[i]);
         if (!set->param)
             plan->pres_outputs |= (UINT64)1 << i;
         range->table = set->table;
@@ -442,6 +459,9 @@ static void plan_create(struct d3dx_param_eval *peval)
         /* a parameter in a register of the preshader's: only another run brings the output back */
         plan->pure &= !overlap;
     }
+    /* an impure preshader sees the temporaries of the run before */
+    if (peval->pres.ins_count)
+        plan->repeatable &= plan->op_count && plan->pure;
     plan_bind(plan, peval);
     peval->plan = plan;
 }
@@ -559,8 +579,20 @@ static FORCEINLINE HRESULT plan_send(ID3DXEffectStateManager *manager, struct ID
             (DWORD *)rs->tables[run->table] + get_offset_reg(run->table, run->start), run->start, run->count);
 }
 
+/* The dirty constants' values, into the registers. */
+static FORCEINLINE void plan_stage_dirty(struct eval_plan *plan, struct d3dx_param_eval *peval, UINT64 dirty)
+{
+    unsigned int i;
+
+    for (; dirty; dirty &= dirty - 1)
+    {
+        i = __builtin_ctzll(dirty);
+        plan_stage(&peval->pres.regs, &plan->sets[i], &peval->shader_inputs.const_set[i]);
+    }
+}
+
 /* set_constants() for the shader's own constants */
-static HRESULT plan_constants(struct eval_plan *plan, struct d3dx_param_eval *peval, ULONG64 new_update_version,
+static HRESULT plan_upload(struct eval_plan *plan, struct d3dx_param_eval *peval, ULONG64 new_update_version,
         ID3DXEffectStateManager *manager, struct IDirect3DDevice9 *device, BOOL update_all, BOOL pres_dirty)
 {
     struct d3dx_const_tab *tab = &peval->shader_inputs;
@@ -571,11 +603,7 @@ static HRESULT plan_constants(struct eval_plan *plan, struct d3dx_param_eval *pe
     HRESULT hr, result = D3D_OK;
     unsigned int i;
 
-    for (mask = dirty; mask; mask &= mask - 1)
-    {
-        i = __builtin_ctzll(mask);
-        plan_stage(rs, &plan->sets[i], &tab->const_set[i]);
-    }
+    plan_stage_dirty(plan, peval, dirty);
     tab->update_version = new_update_version;
 
     if (update_all)
@@ -615,5 +643,74 @@ static HRESULT plan_constants(struct eval_plan *plan, struct d3dx_param_eval *pe
         result = hr;
     return result;
 }
+
+static HRESULT plan_constants(struct eval_plan *plan, struct d3dx_param_eval *peval, ULONG64 new_update_version,
+        ID3DXEffectStateManager *manager, struct IDirect3DDevice9 *device, BOOL update_all, BOOL pres_dirty)
+{
+    BOOL uploading = peval->uploading;
+    HRESULT hr;
+
+    peval->uploading = TRUE;
+    hr = plan_upload(plan, peval, new_update_version, manager, device, update_all, pres_dirty);
+    peval->uploading = uploading;
+    return hr;
+}
+
+#ifdef SWTOR_MANAGER_BATCH
+
+static SIZE_T plan_method(D3DXPARAMETER_TYPE type, enum pres_reg_tables table)
+{
+    BOOL vs = type == D3DXPT_VERTEXSHADER;
+
+    if (table == PRES_REGTAB_OCONST)
+        return vs ? offsetof(ID3DXEffectStateManagerVtbl, SetVertexShaderConstantF)
+                : offsetof(ID3DXEffectStateManagerVtbl, SetPixelShaderConstantF);
+    if (table == PRES_REGTAB_OICONST)
+        return vs ? offsetof(ID3DXEffectStateManagerVtbl, SetVertexShaderConstantI)
+                : offsetof(ID3DXEffectStateManagerVtbl, SetPixelShaderConstantI);
+    return vs ? offsetof(ID3DXEffectStateManagerVtbl, SetVertexShaderConstantB)
+            : offsetof(ID3DXEffectStateManagerVtbl, SetPixelShaderConstantB);
+}
+
+BOOL d3dx_param_eval_prepare_batch(struct d3dx_param_eval *peval, struct manager_batch *batch)
+{
+    struct d3dx_preshader *pres = &peval->pres;
+    struct eval_plan *plan;
+    unsigned int i;
+    UINT64 dirty;
+
+    if (!peval->plan_tried)
+        plan_create(peval);
+    /* When the shader can't be set, or the manager sets a parameter meanwhile, the constants are evaluated
+     * a second time. A manager that begins a pass while it gets these registers would see the values of a
+     * shader that can't be set. */
+    if (peval->uploading || !(plan = peval->plan) || !plan->repeatable || !plan->run_count
+            || batch->count + plan->run_count + peval->sampler_call_count > BATCH_MAX_CALLS)
+        return FALSE;
+
+    batch->counter = &peval->versions->counter;
+    batch->version = next_update_version(peval->versions);
+    batch->evaluated[0] = &pres->inputs.update_version;
+    batch->evaluated[1] = &peval->shader_inputs.update_version;
+    if (plan->generation != peval->versions->generation)
+        plan_bind(plan, peval);
+    if ((dirty = plan_dirty(plan->pres_versions, plan->pres_count, pres->inputs.update_version)))
+        plan_preshader(plan, pres, dirty);
+    plan_stage_dirty(plan, peval, plan_dirty(plan->versions, plan->set_count, peval->shader_inputs.update_version));
+
+    for (i = 0; i < plan->run_count; ++i)
+    {
+        const struct plan_range *run = &plan->runs[i];
+        struct manager_call *call = &batch->calls[batch->count++];
+
+        call->method = plan_method(peval->param_type, run->table);
+        call->args[0] = run->start;
+        call->args[1] = (ULONG_PTR)((DWORD *)pres->regs.tables[run->table] + get_offset_reg(run->table, run->start));
+        call->args[2] = run->count;
+    }
+    return TRUE;
+}
+
+#endif /* SWTOR_MANAGER_BATCH */
 
 #endif /* __WINE_SWTOR_EVAL_H */

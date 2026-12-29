@@ -1,6 +1,6 @@
 #!/bin/bash
-# gw2 (docs/gw2/adr/0036): d3dx9's prepared evaluation of shader constants against the code it stands in
-# for, on Linux x86_64 with gcc and without Wine. fixture.c says how. Lint runs it.
+# gw2 (docs/gw2/adr/0036): d3dx9's prepared evaluation of shader constants and its batches of state
+# manager calls against the code they stand in for, on Linux x86_64 with gcc and without Wine. fixture.c says how. Lint runs it.
 #
 #   run.sh [<seeds>] [<source folder>]
 #                     under ASan with UBSan, 96 seeds when not named, in four processes with the same
@@ -20,12 +20,15 @@ flags=(-std=gnu2x -O1 -g -fshort-wchar -fno-strict-aliasing -ffunction-sections 
   -Wno-format -Wno-unused-variable -Wno-unused-but-set-variable
   "-fsanitize=address,undefined" "-fno-sanitize=null,nonnull-attribute,alignment" -fno-sanitize-recover=all
   -D__WINESRC__ -DWIN32_LEAN_AND_MEAN -DWINE_NO_TRACE_MSGS -DWINE_NO_DEBUG_MSGS -DD3DX_SDK_VERSION=43
-  "-DPRESHADER=\"$src/preshader.c\"" -I"$here/include" -I"$src" -I"$root/include")
+  -DSWTOR_MANAGER_BATCH -DBATCH_MAX_CALLS=14 "-DPRESHADER=\"$src/preshader.c\"" -I"$here/include" -I"$src" -I"$root/include")
 pids=()
 for f in "$src/effect.c" "$src/shader.c" "$here/fixture.c"; do
   "${CC:-gcc}" "${flags[@]}" -c -o "$work/$(basename "$f" .c).o" "$f" &
   pids+=($!)
 done
+# the x64 code, which Linux runs as it is
+"${CC:-gcc}" "${flags[@]}" -D__arm64ec_x64__ -c -o "$work/swtor_batch_x64.o" "$src/swtor_batch_x64.c" &
+pids+=($!)
 for pid in "${pids[@]}"; do wait "$pid"; done
 # what only effects from source and D9MT_SCENE_SCALE would call
 unused=()
@@ -33,8 +36,8 @@ for name in GetModuleHandleW GetProcAddress D3DCompile CreateFileA GetFileSize R
   unused+=("-Wl,--defsym=$name=not_here")
 done
 "${CC:-gcc}" -fsanitize=address,undefined -Wl,--gc-sections "${unused[@]}" \
-  -Wl,--wrap=d3dx_create_param_eval,--wrap=d3dx_free_param_eval \
-  -o "$work/fixture" "$work"/{effect,shader,fixture}.o -lm
+  -Wl,--wrap=d3dx_create_param_eval,--wrap=d3dx_free_param_eval,--wrap=d3dx_run_manager_batch \
+  -o "$work/fixture" "$work"/{effect,shader,swtor_batch_x64,fixture}.o -lm
 
 # Wine never frees an effect's copy of its file. Any other leak fails
 echo leak:d3dx9_effect_init_from_binary >"$work/leaks"

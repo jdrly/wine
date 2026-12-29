@@ -1,7 +1,7 @@
 # d3dx9_43.dll is a fourth file of mine, for SWTOR on Mac
 
 Decided 2026-12-24. Status: accepted. Amended 2026-12-25 with the scene scale
-and 2026-12-29 with the prepared evaluation.
+and 2026-12-29 with the prepared evaluation and the batched state manager.
 
 SWTOR draws through D3DX9 effects, Wine's `d3dx9_43.dll`. It sets an effect's parameters again in each
 effect phase, also those that hold the value already, and at each commit Wine reruns the preshaders
@@ -107,6 +107,54 @@ calls took 1.16 ms instead of 1.77 with warm caches and 1.50 instead of 2.45 wit
 That was the build before I added two checks, for a register that a parameter shares with the
 preshader and for the pool moving during a call, and compared a handle a byte at a time. What it saves in the game is still to be measured.
 
+## The batched state manager
+
+SWTOR's renderer gives its effects an `ID3DXEffectStateManager`, and its methods are x64 code. `BeginPass`
+called them one by one, for a shader, each run of its constants and each state of its samplers, and every
+call left ARM64EC code for the emulator and came back.
+
+Now `swtor_manager.h` lists these calls, and x64 code inside `d3dx9_43.dll`, `swtor_batch_x64.c`, makes
+them. That is one transition for a shader. I look at one thing only: whether the manager's `SetTexture` is x64
+code, which `RtlIsEcCode` says. What the manager does with a call I neither know nor ask. One that is ARM64EC
+code gets its calls as before, and so does the device when there is no manager.
+
+**The manager sees no difference:** the same calls, in the same order, with the same arguments, and the
+effect in the same state. A batch evaluates the constants before the shader is set, where Wine does it after.
+So:
+
+- the x64 code records the evaluation after the shader was set, and not before, because a manager can commit
+  or begin a pass from that call,
+- the batch stops at a call that failed, and at one that took a new version of a parameter: it set one, or began
+  or committed a pass. `SetStateManager` takes a version too, so a batch also stops when its manager is
+  replaced. The calls left are made one by one, as Wine makes them. When it was the shader's own call, the
+  constants are evaluated again,
+- a shader whose constants come out different when they are evaluated twice gets no batch. That is one with a
+  preshader that reads a temporary register before it writes it, and one with a matrix of another type than its
+  registers, which Wine converts in place with the components the matrix doesn't fill. Neither does a shader
+  without a plan or with more than 64 calls,
+- a shader gets no batch while the state manager is getting its registers. A manager can set a parameter and
+  begin the pass again from such a call. When the shader can't be set then, Wine leaves the registers as they
+  were, and a batch would already have the new values in them.
+
+One case is left. `OnLostDevice` releases an effect's textures without a new version of their parameters. A
+manager that calls it from the middle of a batch would still get the old pointer for a texture later in that
+batch, where Wine passes null.
+
+**The build rule is Wine's.** `#pragma makedep arm64ec_x64` compiles a source with `x86_64_CC` for the ARM64EC
+half of a module, as `oleaut32` and `rpcrt4` have it for their thunks. So the file is one more line in
+`dlls/d3dx9_43/Makefile.in`, and `wine.zsh` and the workflow stay as they are. In the ARM64 half the object is
+empty. Other versions of the DLL don't have the line, and `swtor_batch.h` leaves batches out of them.
+
+**The file has one import more,** `RtlIsEcCode` from `kernel32.dll`, in the ARM64EC view alone. The engine's
+`kernel32.dll` exports it. `pe.zsh compare` allows that import in `d3dx9_43.dll` once and nothing else, and
+`pe.zsh objects` allows `swtor_batch_x64.o` as a new object, when it is x64 code in the ARM64EC half and ARM64
+code in the other.
+
+**It has not run on a Mac.** I built the whole ARM64X file on Linux with the llvm-mingw the workflow pins. Its x64
+code is in the X64 range of the code map, and both gates pass against a build of the engine's commit there. In
+the benchmark above, an earlier version with the x64 code in a module of its own took the frame from 1.16 to
+1.02 ms with warm caches and from 1.50 to 1.37 with cold ones.
+
 ## What equal sets can change for a program
 
 A parameter set to its own value isn't uploaded again at the next commit. A program can see that when
@@ -126,25 +174,30 @@ had this on for the game since 0.1.11.
   checked, stripped, tested and published as `mmdevapi.dll` is (ADR 0025), as
   `d3dx9-arm64-<commit>.tar.xz` in `arm64-builds`.
 - Its sources are in `dlls/d3dx9_36`, which every `d3dx9_*.dll` of Wine is built from. I build the one
-  the game loads. The copies and compares are in `swtor_d3dx9.h` and the plans in
-  `swtor_eval.h`, files of mine, with hooks in `effect.c`, `preshader.c` and `shader.c`.
+  the game loads. The copies and compares are in `swtor_d3dx9.h`, the plans in `swtor_eval.h` and the batches
+  in `swtor_manager.h`, `swtor_batch.h` and `swtor_batch_x64.c`, files of mine, with hooks in `effect.c`,
+  `preshader.c` and `shader.c`.
 - Up to the prepared evaluation I left `d3dx9_private.h` alone, and `pe.zsh objects` held every object but
   two to my base build's. The plan and the versions need fields in that header, and all objects but
   `d3dx_helpers.o` include it. So the gate now lets those differ, and holds `d3dx_helpers.o` alone. In
   a local build of the commits before and after, with debug info stripped, only `effect.o`,
   `preshader.o` and `shader.o` differed, for both architectures. `pe.zsh compare` still holds the whole
-  file to the engine's sections, exports and imports, and the prepared evaluation adds no import.
+  file to the engine's sections, exports and imports, but for the batch's one import. The prepared
+  evaluation adds none.
 - A pull request that reaches only this file builds and tests only this file (ADR 0032). A full run
   builds one more module, and its lane `full-window` runs `tests/gw2/d3dx9.zsh`.
 - `tests/gw2/d3dx9_effect.c` counts what an effect uploads, through a state manager and a stub of a
   device. Under the engine with my file every check has to pass. Under the engine's own only the last
   has to fail, a value held already that is uploaded again. A third run has my file with
-  `D9MT_SCENE_SCALE=0.6666667`, and the three parameters have to come out of a preshader scaled.
+  `D9MT_SCENE_SCALE=0.6666667`, and the three parameters have to come out of a preshader scaled. Its state
+  manager is x64 code, so under my file each `BeginPass` is a batch.
 - `tests/gw2/d3dx9_eval` builds `effect.c`, `preshader.c` and `shader.c` with gcc for Linux, and Lint runs
   it under ASan and UBSan. It makes the same random calls on two sets of random effects, one with
   plans and one without, and compares each call on the device and the state manager. The effects are
   cloned, share pools that grow, record and apply parameter blocks, and some of the calls fail or set
-  parameters from a callback.
+  parameters from a callback. For the batches Linux runs the x64 code as it is. Only the set with plans has
+  them, the callbacks also replace the state manager and begin and commit passes, and before each batch the
+  constants are evaluated twice and have to stay the same.
 - No test here draws anything or measures time. How much it saves in the game on this engine is a
   measurement on a Mac.
 

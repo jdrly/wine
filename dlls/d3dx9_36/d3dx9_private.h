@@ -256,6 +256,9 @@ struct d3dx_param_eval
     struct eval_plan *plan; /* swtor_eval.h */
     BOOL plan_tried;
     enum { SAMPLERS_UNKNOWN, SAMPLERS_SIMPLE, SAMPLERS_OTHER } samplers;
+    struct sampler_call *sampler_calls; /* swtor_manager.h */
+    unsigned int sampler_call_count;
+    BOOL uploading; /* the state manager is getting the registers */
 };
 
 struct param_rb_entry

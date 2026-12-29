@@ -16,7 +16,8 @@
 #                                            report, never a gate: how many bytes differ, and the
 #                                            first of them. The link stamps the file with the time
 #                                            and with a hash of its contents, so no two builds
-#                                            match byte for byte.
+#                                            match byte for byte. A d3dx9_43.dll may import
+#                                            RtlIsEcCode from kernel32.dll besides, once
 #   pe.zsh objects <base> <head> <name>...   the gate: <base> and <head> hold the same PE objects
 #                                            (*.o) and compiled resources (*.res, the COM
 #                                            registration of an .idl) of one module, a directory
@@ -27,7 +28,10 @@
 #                                            audiosessionmanager.o) is the same, byte for byte. An
 #                                            object's COFF header has the compile's time in bytes
 #                                            4 to 7 (LLVM's WinCOFFObjectWriter), which the gate
-#                                            leaves out
+#                                            leaves out. <head> may have swtor_batch_x64.o besides,
+#                                            d3dx9_43.dll's x64 code, when it is one of the <name>s:
+#                                            an x64 object in arm64ec-windows/ and an ARM64 one in
+#                                            aarch64-windows/
 #
 # Each prints Markdown for the job summary. llvm-readobj and llvm-strip are $MINGW_DIR's, the
 # llvm-mingw Mach9 builds its PE files with.
@@ -80,6 +84,12 @@ compare() {
   shape "$ref" >"$b"
   print "### ${f:t} against ${ref:t} (${ref:h:t}/)"
   print '```'
+  # docs/gw2/adr/0036: the ARM64EC half asks whether a state manager is x64 code. The number is a hint
+  if [[ ${f:t} == d3dx9_43.dll ]] && ! grep ' RtlIsEcCode ' "$b" >/dev/null && grep ' RtlIsEcCode ' "$a"; then
+    awk '!seen && /^Import kernel32\.dll RtlIsEcCode \([0-9]+\)$/ { seen = 1; next } { print }' "$a" >"$a.rest"
+    mv "$a.rest" "$a"
+    print "shape: the import above is allowed once"
+  fi
   # a shape the parser read nothing of would match any other
   if ! grep '^Machine: ' "$b" >/dev/null || ! grep '^export ' "$b" >/dev/null || ! grep '^Import ' "$b" >/dev/null; then
     print "shape: the reference's has no machine, export or import line, so llvm-readobj's output isn't what this script reads"
@@ -102,8 +112,12 @@ compare() {
   print '```'
 }
 
+# machine <object>: the two bytes a COFF object begins with, in hex
+machine() { head -c 2 "$1" | od -An -tx1 | tr -d ' \n' }
+
 objects() {
-  local base=$1 head=$2 rc=0 arch name verdict
+  local base=$1 head=$2 rc=0 arch name verdict x64=swtor_batch_x64.o
+  local -A machines=(aarch64 64aa arm64ec 6486)
   shift 2
   local -a may=("$@") seen
   print "### The module's objects against my build of the engine's commit"
@@ -111,6 +125,17 @@ objects() {
   for arch in aarch64 arm64ec; do
     local -a b=("$base/$arch-windows"/**/*.(o|res)(N)) h=("$head/$arch-windows"/**/*.(o|res)(N))
     b=(${b#$base/$arch-windows/}) h=(${h#$head/$arch-windows/})
+    # docs/gw2/adr/0036
+    if (( ${may[(Ie)$x64]} && ${h[(Ie)$x64]} && ! ${b[(Ie)$x64]} )); then
+      h=(${h:#$x64})
+      seen+=($x64)
+      if [[ $(machine "$head/$arch-windows/$x64") == $machines[$arch] ]]; then
+        print "$arch-windows/$x64: new, and for the machine it should be"
+      else
+        print "$arch-windows/$x64: new, but for the machine $(machine "$head/$arch-windows/$x64"), not $machines[$arch]"
+        rc=1
+      fi
+    fi
     if (( ! ${#b} )) || [[ ${(j: :)b} != ${(j: :)h} ]]; then
       print "$arch-windows: the base build has ${b:-nothing}, this one ${h:-nothing}"
       rc=1

@@ -1368,6 +1368,7 @@ void d3dx_free_param_eval(struct d3dx_param_eval *peval)
     d3dx_free_preshader(&peval->pres);
     d3dx_free_const_tab(&peval->shader_inputs);
     free(peval->plan);
+    free(peval->sampler_calls);
     free(peval);
 }
 

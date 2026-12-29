@@ -122,8 +122,8 @@ prefix_guard() {
 # UBSan and under TSan
 steamclient() { tests/gw2/steamclient/run.sh; }
 
-# docs/gw2/adr/0036: d3dx9's prepared evaluation of shader constants against the code it stands in for,
-# under ASan with UBSan
+# docs/gw2/adr/0036: d3dx9's prepared evaluation of shader constants and its batches of state manager calls
+# against the code they stand in for, under ASan with UBSan
 d3dx9_eval() { tests/gw2/d3dx9_eval/run.sh; }
 
 # docs/gw2/adr/0044: CursorScale's options, sizes, hot spots and pixels, under ASan with UBSan
