@@ -78,8 +78,8 @@
         if (why == swtor_mouse_refused) return;
         swtor_mouse_refused = why;
         WARN_(rawmouse)("no relative mode: %s, error %d, win %p, capture %p, skipped %d %s\n", why, error,
-                        lastTargetWindow.hwnd, mouseCaptureWindow.hwnd, nfs_pointer_skipped,
-                        nfs_pointer_skipped_name);
+                        macdrv_get_window_hwnd(lastTargetWindow), macdrv_get_window_hwnd(mouseCaptureWindow),
+                        nfs_pointer_skipped, nfs_pointer_skipped_name);
     }
 
     - (void) swtorMouseBegin
@@ -169,8 +169,8 @@
         WARN_(rawmouse)("%s: %s, error %d, win %p, active Space %d, capture %p, got %.1f,%.1f sent %ld,%ld "
                         "held %.1f,%.1f dropped %.1f,%.1f, %u moves %u sends %u SetCursorPos, slowest %.1f ms, "
                         "lost axis %u, clips %u, capture call %.1f ms, skipped %d %s\n",
-                        what, why, error, lastTargetWindow.hwnd, [lastTargetWindow isOnActiveSpace],
-                        mouseCaptureWindow.hwnd,
+                        what, why, error, macdrv_get_window_hwnd(lastTargetWindow), [lastTargetWindow isOnActiveSpace],
+                        macdrv_get_window_hwnd(mouseCaptureWindow),
                         log->got_x, log->got_y, log->sent_x, log->sent_y, swtor_mouse.look.sum_x,
                         swtor_mouse.look.sum_y, log->dropped_x, log->dropped_y, log->moves, log->sends,
                         log->recentres, log->slowest * 1000, log->locks, swtor_mouse_clips,

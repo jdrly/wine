@@ -50,7 +50,7 @@
     - (struct nfs_pointer_window) nfsPointerWindow:(NSWindow*)window number:(NSInteger)number
     {
         struct nfs_pointer_window facts = {0};
-        NSArray* list;
+        CFArrayRef list;
         NSDictionary* info;
 
         if (window)
@@ -63,11 +63,12 @@
         }
 
         /* the owner and the opacity need no permission to record the screen */
-        list = [(NSArray*)CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)number) autorelease];
-        info = [list firstObject];
+        list = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)number);
+        info = [(NSArray*)list firstObject];
         facts.has_app = !info || [NSRunningApplication runningApplicationWithProcessIdentifier:
                                      [info[(NSString*)kCGWindowOwnerPID] intValue]];
         facts.clear = info[(NSString*)kCGWindowAlpha] && [info[(NSString*)kCGWindowAlpha] doubleValue] <= 0;
+        if (list) CFRelease(list);
         return facts;
     }
 
