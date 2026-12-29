@@ -1,0 +1,51 @@
+#!/bin/bash
+# gw2 (docs/gw2/adr/0036): d3dx9's prepared evaluation of shader constants against the code it stands in
+# for, on Linux x86_64 with gcc and without Wine. fixture.c says how. Lint runs it.
+#
+#   run.sh [<seeds>] [<source folder>]
+#                     under ASan with UBSan, 96 seeds when not named, in four processes. The source
+#                     folder is dlls/d3dx9_36 unless named, for a copy with a deliberate bug
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../.." && pwd)
+seeds=${1:-96}
+src=${2:-$root/dlls/d3dx9_36}
+work=$(mktemp -d "${TMPDIR:-/tmp}/gw2-d3dx9-eval.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+
+# The checks left out: Wine's own code takes a member's address through a null pool, copies 0 bytes to an
+# empty table, and reads an effect's data as it comes
+flags=(-std=gnu2x -O1 -g -fshort-wchar -fno-strict-aliasing -ffunction-sections -fdata-sections -Wall -Werror
+  -Wno-format -Wno-unused-variable -Wno-unused-but-set-variable
+  "-fsanitize=address,undefined" "-fno-sanitize=null,nonnull-attribute,alignment" -fno-sanitize-recover=all
+  -D__WINESRC__ -DWIN32_LEAN_AND_MEAN -DWINE_NO_TRACE_MSGS -DWINE_NO_DEBUG_MSGS -DD3DX_SDK_VERSION=43
+  "-DPRESHADER=\"$src/preshader.c\"" -I"$here/include" -I"$src" -I"$root/include")
+pids=()
+for f in "$src/effect.c" "$src/shader.c" "$here/fixture.c"; do
+  "${CC:-gcc}" "${flags[@]}" -c -o "$work/$(basename "$f" .c).o" "$f" &
+  pids+=($!)
+done
+for pid in "${pids[@]}"; do wait "$pid"; done
+# what only effects from source and D9MT_SCENE_SCALE would call
+unused=()
+for name in GetModuleHandleW GetProcAddress D3DCompile CreateFileA GetFileSize ReadFile CloseHandle; do
+  unused+=("-Wl,--defsym=$name=not_here")
+done
+"${CC:-gcc}" -fsanitize=address,undefined -Wl,--gc-sections "${unused[@]}" \
+  -Wl,--wrap=d3dx_create_param_eval,--wrap=d3dx_free_param_eval \
+  -o "$work/fixture" "$work"/{effect,shader,fixture}.o -lm
+
+# Wine never frees an effect's copy of its file. Any other leak fails
+echo leak:d3dx9_effect_init_from_binary >"$work/leaks"
+export LSAN_OPTIONS=suppressions=$work/leaks:print_suppressions=0
+pids=()
+for i in 0 1 2 3; do
+  "$work/fixture" $((1 + i * (seeds / 4))) $((seeds / 4)) 2500 >"$work/$i.log" 2>&1 &
+  pids+=($!)
+done
+bad=0
+for i in 0 1 2 3; do
+  wait "${pids[$i]}" || bad=1
+  cat "$work/$i.log"
+done
+exit $bad

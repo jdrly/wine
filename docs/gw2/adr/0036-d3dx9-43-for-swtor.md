@@ -1,6 +1,7 @@
 # d3dx9_43.dll is a fourth file of mine, for SWTOR on Mac
 
-Decided 2026-12-24. Status: accepted. Amended 2026-12-25 with the scene scale.
+Decided 2026-12-24. Status: accepted. Amended 2026-12-25 with the scene scale
+and 2026-12-29 with the prepared evaluation.
 
 SWTOR draws through D3DX9 effects, Wine's `d3dx9_43.dll`. It sets an effect's parameters again in each
 effect phase, also those that hold the value already, and at each commit Wine reruns the preshaders
@@ -72,6 +73,40 @@ A parameter block records the values as they are set, and applying it stores the
 read back with `GetVector` returns the scaled values. SWTOR on Mac's patch does both too. The default
 values in an effect file stay as they are.
 
+## The prepared evaluation
+
+`BeginPass` and `CommitChanges` work out the constants of both shaders each time. Per call Wine looked
+each constant's parameter up through the effect's copy of a shared one, derived the shape of each upload
+again, interpreted the preshader operand by operand, and walked all samplers of the pass. The answers
+don't change between two calls, so an evaluator now makes a plan when it is first used, in
+`swtor_eval.h`, and keeps it:
+
+- where each parameter's version and value are, how its value gets into the registers, and which
+  registers go up in one call,
+- the preshader as a flat list of operations. When none of its inputs has other bytes than last time, it
+  doesn't run, and its outputs still go up as before,
+- whether a commit has samplers to look at. When their states come only from constants and objects, there
+  is nothing to set until an object changes.
+
+A setter also compares a handle's four magic bytes inline, where `strncmp` was a call into
+`ucrtbase.dll`.
+
+**The device and the state manager see no difference:** the same calls, in the same order, with the same
+bytes, also when a call fails or a state manager sets a parameter in the middle of a commit. So it
+has no switch, for the same reason as the first two patches above. What a plan can't express, more than
+64 constants or a preshader that indexes its registers for instance, stays with Wine's code.
+
+**A plan holds addresses in the pool,** and a pool moves its shared parameters when a new effect makes it
+grow. The pool counts its moves, and a plan with an older count looks its addresses up again, also after
+each call of the state manager, which could have created that effect.
+
+**A plan costs memory:** about 2 KB for each shader that is used, kept until the effect goes.
+
+**It has not run in the game.** In a benchmark on my M5 Max, a made-up frame of 3,778 draws, the effect
+calls took 1.16 ms instead of 1.77 with warm caches and 1.50 instead of 2.45 with cold ones (medians).
+That was the build before I added two checks, for a register that a parameter shares with the
+preshader and for the pool moving during a call. What it saves in the game is still to be measured.
+
 ## What equal sets can change for a program
 
 A parameter set to its own value isn't uploaded again at the next commit. A program can see that when
@@ -91,15 +126,25 @@ had this on for the game since 0.1.11.
   checked, stripped, tested and published as `mmdevapi.dll` is (ADR 0025), as
   `d3dx9-arm64-<commit>.tar.xz` in `arm64-builds`.
 - Its sources are in `dlls/d3dx9_36`, which every `d3dx9_*.dll` of Wine is built from. I build the one
-  the game loads. The copies and compares are in `swtor_d3dx9.h`, a file of mine, with hooks in
-  `effect.c` and `preshader.c`. I left `d3dx9_private.h` alone, so only those two objects may differ
-  from my base build's, and `pe.zsh objects` holds the others to it.
+  the game loads. The copies and compares are in `swtor_d3dx9.h` and the plans in
+  `swtor_eval.h`, files of mine, with hooks in `effect.c`, `preshader.c` and `shader.c`.
+- Up to the prepared evaluation I left `d3dx9_private.h` alone, and `pe.zsh objects` held every object but
+  two to my base build's. The plan and the versions need fields in that header, and all objects but
+  `d3dx_helpers.o` include it. So the gate now lets those differ, and holds `d3dx_helpers.o` alone. In
+  a local build of the commits before and after, with debug info stripped, only `effect.o`,
+  `preshader.o` and `shader.o` differed, for both architectures. `pe.zsh compare` still holds the whole
+  file to the engine's sections, exports and imports, and the prepared evaluation adds no import.
 - A pull request that reaches only this file builds and tests only this file (ADR 0032). A full run
   builds one more module, and its lane `full-window` runs `tests/gw2/d3dx9.zsh`.
 - `tests/gw2/d3dx9_effect.c` counts what an effect uploads, through a state manager and a stub of a
   device. Under the engine with my file every check has to pass. Under the engine's own only the last
   has to fail, a value held already that is uploaded again. A third run has my file with
   `D9MT_SCENE_SCALE=0.6666667`, and the three parameters have to come out of a preshader scaled.
+- `tests/gw2/d3dx9_eval` builds `effect.c`, `preshader.c` and `shader.c` with gcc for Linux, and Lint runs
+  it under ASan and UBSan. It makes the same random calls on two sets of random effects, one with
+  plans and one without, and compares each call on the device and the state manager. The effects are
+  cloned, share pools that grow, record and apply parameter blocks, and some of the calls fail or set
+  parameters from a callback.
 - No test here draws anything or measures time. How much it saves in the game on this engine is a
   measurement on a Mac.
 

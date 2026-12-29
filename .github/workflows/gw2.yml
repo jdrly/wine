@@ -908,6 +908,7 @@ jobs:
             include
             dlls/ntdll/unix
             dlls/winemac.drv
+            dlls/d3dx9_36
             dlls/gw2steamclient
             tests/gw2
           persist-credentials: false

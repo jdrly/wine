@@ -187,7 +187,7 @@ struct d3dx_effect
     struct d3dx_pass *active_pass;
     BOOL started;
     DWORD begin_flags;
-    ULONG64 version_counter;
+    struct d3dx_versions versions;
 
     D3DLIGHT9 current_light[8];
     unsigned int light_updated;
@@ -214,7 +214,7 @@ struct d3dx_effect_pool
     struct d3dx_shared_data *shared_data;
     unsigned int size;
 
-    ULONG64 version_counter;
+    struct d3dx_versions versions;
 };
 
 struct ID3DXEffectCompilerImpl
@@ -505,13 +505,24 @@ static struct d3dx_pass *get_valid_pass(struct d3dx_effect *effect, D3DXHANDLE p
     return NULL;
 }
 
-static struct d3dx_parameter *get_valid_parameter(struct d3dx_effect *effect, D3DXHANDLE parameter)
+/* !strncmp(magic_string, parameter_magic_string, 4), which was a call into ucrtbase in every setter.
+ * A handle can be a name too, so an unaligned one is read a byte at a time, as far as it matches. */
+static FORCEINLINE BOOL is_parameter_handle(D3DXHANDLE handle)
 {
-    struct d3dx_parameter *handle_param = (struct d3dx_parameter *)parameter;
+    DWORD value, magic;
 
-    if (handle_param && !strncmp(handle_param->magic_string, parameter_magic_string,
-            sizeof(parameter_magic_string)))
-        return handle_param;
+    if ((ULONG_PTR)handle & 3)
+        return handle[0] == parameter_magic_string[0] && handle[1] == parameter_magic_string[1]
+                && handle[2] == parameter_magic_string[2] && handle[3] == parameter_magic_string[3];
+    __builtin_memcpy(&value, handle, sizeof(value));
+    __builtin_memcpy(&magic, parameter_magic_string, sizeof(magic));
+    return value == magic;
+}
+
+static FORCEINLINE struct d3dx_parameter *get_valid_parameter(struct d3dx_effect *effect, D3DXHANDLE parameter)
+{
+    if (parameter && is_parameter_handle(parameter))
+        return (struct d3dx_parameter *)parameter;
 
     return effect->flags & D3DXFX_LARGEADDRESSAWARE ? NULL : get_parameter_by_name(&effect->params, NULL, parameter);
 }
@@ -1289,14 +1300,14 @@ static BOOL walk_parameter_tree(struct d3dx_parameter *param, walk_parameter_dep
     return FALSE;
 }
 
-static ULONG64 *get_version_counter_ptr(struct d3dx_effect *effect)
+static struct d3dx_versions *get_versions(struct d3dx_effect *effect)
 {
-    return effect->pool ? &effect->pool->version_counter : &effect->version_counter;
+    return effect->pool ? &effect->pool->versions : &effect->versions;
 }
 
 static ULONG64 next_effect_update_version(struct d3dx_effect *effect)
 {
-    return next_update_version(get_version_counter_ptr(effect));
+    return next_update_version(get_versions(effect));
 }
 
 static void *record_parameter(struct d3dx_effect *effect, struct d3dx_parameter *param, unsigned int bytes)
@@ -1342,7 +1353,9 @@ static void set_dirty(struct d3dx_parameter *param)
     if (!top_param)
         return;
 
-    new_update_version = next_update_version(top_param->version_counter);
+    new_update_version = next_update_version(top_param->versions);
+    if (top_param->param.class == D3DXPC_OBJECT)
+        top_param->versions->object_version = new_update_version;
     if ((shared_data = top_param->shared_data))
         shared_data->update_version = new_update_version;
     else
@@ -1583,6 +1596,42 @@ static HRESULT d3dx_set_shader_const_state(struct d3dx_effect *effect, enum SHAD
 static HRESULT d3dx9_apply_state(struct d3dx_effect *effect, struct d3dx_pass *pass,
         struct d3dx_state *state, unsigned int parent_index, BOOL update_all);
 
+/* Whether the states of a shader's samplers are constants or come from textures and other objects:
+ * then a commit has none to set until an object changes. */
+static BOOL has_simple_samplers(struct d3dx_param_eval *peval)
+{
+    unsigned int i, j, k;
+
+    if (peval->samplers == SAMPLERS_UNKNOWN)
+    {
+        peval->samplers = SAMPLERS_SIMPLE;
+        for (i = 0; i < peval->shader_inputs.input_count; ++i)
+        {
+            struct d3dx_parameter *param = peval->shader_inputs.inputs_param[i];
+
+            if (!param || param->class != D3DXPC_OBJECT || !is_param_type_sampler(param->type))
+                continue;
+            for (j = 0; j < peval->shader_inputs.inputs[i].RegisterCount; ++j)
+            {
+                struct d3dx_sampler *sampler = param->element_count ? param->members[j].data : param->data;
+
+                for (k = 0; k < sampler->state_count; ++k)
+                {
+                    const struct d3dx_state *state = &sampler->states[k];
+
+                    if ((state_table[state->operation].class != SC_TEXTURE
+                            && state_table[state->operation].class != SC_SAMPLERSTATE)
+                            || (state->type != ST_CONSTANT && (state->type != ST_PARAMETER
+                            || !state->referenced_param->top_level_param
+                            || state->referenced_param->top_level_param->param.class != D3DXPC_OBJECT)))
+                        peval->samplers = SAMPLERS_OTHER;
+                }
+            }
+        }
+    }
+    return peval->samplers == SAMPLERS_SIMPLE;
+}
+
 static HRESULT d3dx_set_shader_constants(struct d3dx_effect *effect, struct d3dx_pass *pass,
         struct d3dx_parameter *param, BOOL vs, BOOL update_all)
 {
@@ -1600,6 +1649,9 @@ static HRESULT d3dx_set_shader_constants(struct d3dx_effect *effect, struct d3dx
     if (FAILED(hr = d3dx_param_eval_set_shader_constants(effect->manager, effect->device,
             param->param_eval, update_all)))
         return hr;
+    if (!update_all && pass->update_version >= get_versions(effect)->object_version
+            && has_simple_samplers(param->param_eval))
+        return D3D_OK;
     params = param->param_eval->shader_inputs.inputs_param;
     cdesc = param->param_eval->shader_inputs.inputs;
     parameters_count = param->param_eval->shader_inputs.input_count;
@@ -1894,6 +1946,7 @@ static HRESULT d3dx_pool_sync_shared_parameter(struct d3dx_effect_pool *pool, st
                     for (j = 0; j < pool->size; ++j)
                         for (k = 0; k < new_alloc[j].count; ++k)
                             new_alloc[j].parameters[k]->shared_data = &new_alloc[j];
+                    ++pool->versions.generation;
                 }
             }
             pool->shared_data = new_alloc;
@@ -6184,7 +6237,7 @@ static HRESULT d3dx_parse_array_selector(struct d3dx_effect *effect, struct d3dx
         FIXME("Unaligned string_size %u.\n", string_size);
     if (FAILED(ret = d3dx_create_param_eval(&effect->params, (uint32_t *)(ptr + string_size) + 1,
             object->size - (string_size + sizeof(uint32_t)), D3DXPT_INT, &param->param_eval,
-            get_version_counter_ptr(effect), NULL, 0)))
+            get_versions(effect), NULL, 0)))
         return ret;
     ret = D3D_OK;
     param = state->referenced_param;
@@ -6204,7 +6257,7 @@ static HRESULT d3dx_parse_array_selector(struct d3dx_effect *effect, struct d3dx
                 TRACE("Creating preshader for object %u.\n", param->members[i].object_id);
                 object = &effect->objects[param->members[i].object_id];
                 if (FAILED(ret = d3dx_create_param_eval(&effect->params, object->data, object->size, param->type,
-                        &param->members[i].param_eval, get_version_counter_ptr(effect),
+                        &param->members[i].param_eval, get_versions(effect),
                         skip_constants, skip_constants_count)))
                     break;
             }
@@ -6322,7 +6375,7 @@ static HRESULT d3dx_parse_resource(struct d3dx_effect *effect, const char *data,
                         if (FAILED(hr = d3dx9_create_object(effect, object)))
                             return hr;
                         if (FAILED(hr = d3dx_create_param_eval(&effect->params, object->data, object->size, param->type,
-                                &param->param_eval, get_version_counter_ptr(effect),
+                                &param->param_eval, get_versions(effect),
                                 skip_constants, skip_constants_count)))
                             return hr;
                     }
@@ -6336,7 +6389,7 @@ static HRESULT d3dx_parse_resource(struct d3dx_effect *effect, const char *data,
                     if (FAILED(hr = d3dx9_copy_data(effect, param->object_id, ptr)))
                         return hr;
                     if (FAILED(hr = d3dx_create_param_eval(&effect->params, object->data, object->size, param->type,
-                            &param->param_eval, get_version_counter_ptr(effect), NULL, 0)))
+                            &param->param_eval, get_versions(effect), NULL, 0)))
                         return hr;
                     break;
 
@@ -6365,7 +6418,7 @@ static HRESULT d3dx_parse_resource(struct d3dx_effect *effect, const char *data,
                     if (!refpar->param_eval)
                     {
                         if (FAILED(hr = d3dx_create_param_eval(&effect->params, refobj->data, refobj->size,
-                                refpar->type, &refpar->param_eval, get_version_counter_ptr(effect),
+                                refpar->type, &refpar->param_eval, get_versions(effect),
                                 skip_constants, skip_constants_count)))
                             return hr;
                     }
@@ -6509,7 +6562,7 @@ static HRESULT d3dx_parse_effect(struct d3dx_effect *effect, const char *data, U
     {
         if (FAILED(hr = d3dx_pool_sync_shared_parameter(effect->pool, &effect->params.parameters[i])))
             goto err_out;
-        effect->params.parameters[i].version_counter = get_version_counter_ptr(effect);
+        effect->params.parameters[i].versions = get_versions(effect);
         set_dirty(&effect->params.parameters[i].param);
     }
     return D3D_OK;

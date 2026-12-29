@@ -3,8 +3,7 @@
  * scene's size for effects under D9MT_SCENE_SCALE
  *
  * Ported from SWTOR on Mac's d3dx9-fixed-copies.patch, d3dx9-equal-sets.patch and
- * d3dx9-scene-scale.patch. Only effect.c and preshader.c include this file, and not
- * d3dx9_private.h, so no other object of the DLL changes.
+ * d3dx9-scene-scale.patch. Only effect.c and preshader.c include this file.
  * docs/gw2/adr/0036 has the rest.
  *
  * This library is free software; you can redistribute it and/or

@@ -56,7 +56,7 @@ no_paid_trigger() {
 scripts() {
   local f
   for f in .github/gw2/*.zsh tests/gw2/*.zsh tests/gw2/native/*.zsh; do zsh -n "$f"; done
-  shellcheck .github/gw2/*.sh tests/gw2/steamclient/*.sh
+  shellcheck .github/gw2/*.sh tests/gw2/steamclient/*.sh tests/gw2/d3dx9_eval/*.sh
   PYTHONPYCACHEPREFIX=$tmp python3 -m py_compile .github/gw2/*.py
   for f in scope tested prune series; do python3 -I ".github/gw2/$f.py" --self-test; done
 }
@@ -107,6 +107,10 @@ prefix_guard() {
 # UBSan and under TSan
 steamclient() { tests/gw2/steamclient/run.sh; }
 
+# docs/gw2/adr/0036: d3dx9's prepared evaluation of shader constants against the code it stands in for,
+# under ASan with UBSan
+d3dx9_eval() { tests/gw2/d3dx9_eval/run.sh; }
+
 # docs/gw2/adr/0044: CursorScale's options, sizes, hot spots and pixels, under ASan with UBSan
 cursor_scale() {
   gcc -std=gnu2x -g -Wall -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -152,7 +156,7 @@ compare() {
   python3 -I .github/gw2/compare.py selftest "$tmp/engine/lib/wine/aarch64-unix"
 }
 
-all=(actionlint workflows_agree no_paid_trigger scripts switches heatreq series prefix_guard steamclient cursor_scale mouse_scale mouse_replay heat_raw compare)
+all=(actionlint workflows_agree no_paid_trigger scripts switches heatreq series prefix_guard steamclient d3dx9_eval cursor_scale mouse_scale mouse_replay heat_raw compare)
 (( $# )) || set -- "${all[@]}"
 for check in "$@"; do
   [[ " ${all[*]} " == *" $check "* ]] || { echo "lint.sh: the checks are ${all[*]}, not $check" >&2; exit 2; }

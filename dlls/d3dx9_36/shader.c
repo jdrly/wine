@@ -2390,7 +2390,7 @@ struct d3dx9_texture_shader
     LONG ref;
 
     ID3DXBuffer *byte_code;
-    ULONG64 version_counter;
+    struct d3dx_versions versions;
     struct d3dx_parameters_store parameters;
     struct d3dx_param_eval *eval;
 };
@@ -2690,7 +2690,7 @@ HRESULT WINAPI D3DXCreateTextureShader(const DWORD *function, ID3DXTextureShader
     }
 
     if (FAILED(hr = d3dx_create_param_eval(&object->parameters, ID3DXBuffer_GetBufferPointer(object->byte_code),
-            size, D3DXPT_FLOAT, &object->eval, &object->version_counter, NULL, 0)))
+            size, D3DXPT_FLOAT, &object->eval, &object->versions, NULL, 0)))
     {
         IUnknown_Release(&object->ID3DXTextureShader_iface);
         return hr;
