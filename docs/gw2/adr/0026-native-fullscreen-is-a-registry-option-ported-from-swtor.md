@@ -107,6 +107,26 @@ the window in its Space. That frame is AppKit's, so it is left alone now, in a h
 `tests/gw2/native/nativefs.c` has the decision and the hold. `fullscreen.exe`'s `givenback` run has the
 AppKit side.
 
+## A display mode set while the application is inactive
+
+A game can also set its mode before it is the active application, such as while a launcher is still in
+front. With `emulate_modeset=false` the driver stores the mode until the activation and tells Windows its
+size at once. The game's window then fills a monitor that the screen doesn't show yet. Two things kept it
+out of its Space after the activation:
+
+- On a Retina desktop 1920x1200 pixels are 960x600 points, which cover no screen. So AppKit moved the
+  window below the menu bar, and Wine took that position over. Now `constrainFrameRect:toScreen:` leaves
+  a window alone that fills the stored mode from the display's top left corner
+  (`nfs_fills_stored_mode` in `nativefs.h`), with `NativeFullscreen` on.
+- With Retina mode on, the activation sets a mode without the Retina scale, but nothing told the driver to
+  drop the scale. The window stayed at half its size. Wine lost that check in `7db10092d99`. Now
+  `macdrv_displays_changed` makes it before win32u reads the displays, and each window outside a Space
+  gets its position from Wine again. This has no switch: the scale was wrong for any program with Retina
+  mode on.
+
+`tests/gw2/native/nativefs.c` has the first rule. `fullscreen.exe`'s `latent` and `latent-retina` runs have
+both on a Mac.
+
 ## GW2's two fullscreen modes against the decision
 
 The decision doesn't know the game's mode. It asks two things of the window: does Wine's last

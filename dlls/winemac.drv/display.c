@@ -1122,7 +1122,14 @@ void macdrv_displays_changed(const macdrv_event *event)
        process it (by sending it to the desktop window). */
     if (event->displays_changed.activating ||
         NtUserGetWindowThread(hwnd, NULL) == GetCurrentThreadId())
+    {
+        /* GW2 on Mac (docs/gw2/adr/0026): the Retina scale of the mode set now.  Not in
+           macdrv_UpdateDisplayDevices, which runs under win32u's display lock: this waits for the
+           main thread. */
+        macdrv_reset_device_metrics();
+        macdrv_get_desktop_rect();
         NtUserCallNoParam(NtUserCallNoParam_DisplayModeChanged);
+    }
 }
 
 UINT macdrv_UpdateDisplayDevices(const struct gdi_device_manager *device_manager, void *param)
