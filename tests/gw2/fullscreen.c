@@ -33,7 +33,7 @@
  * Space puts the window where Windows asked. The workflow reads the NATIVEFS lines from the
  * log (warn+nativefs): their facts lines say which windows qualified, and why the others didn't.
  *
- * With on and housing GW2_TEST_NATIVEFS_LOG is this program's own log. A step ends once the driver has
+ * With on, housing and givenback GW2_TEST_NATIVEFS_LOG is this program's own log. A step ends once the driver has
  * said there what the step is for, or after a limit, and then a settle time that is longer than the
  * driver's own 1 s delays, so what comes late still shows. With off the driver says nothing, and each
  * step is the settle time alone.
@@ -63,6 +63,13 @@
  * 4. windowed and destroyed
  * At the end of 2 and 3 the window has to be at the monitor's rect.
  *
+ * GW2_TEST_NATIVEFS=givenback, with NativeFullscreen=y and the same compatdb rule, is a game at a mode
+ * of its own that loses the focus. It sets the largest smaller mode and goes into the Space with a popup
+ * covering the monitor. Then Finder is activated, which gives the user's mode back, and later this
+ * program again, which sets the game's. The client rect has to stay, with no WM_SIZE, and the driver may
+ * neither tell the Space's size nor leave it. Then windowed, the user's mode, and destroyed. Where the
+ * window never entered or no smaller mode exists it says so and passes, and winemac.zsh decides.
+ *
  * Without GW2_TEST_NATIVEFS, or without the Mac driver, it says so and passes: the matrix runs
  * every program. Prints "gw2 test fullscreen: passed", or names what failed and exits 1. */
 #include <stdio.h>
@@ -71,8 +78,8 @@
 #include <windows.h>
 
 static LONG (WINAPI *p__wine_unix_spawnvp)( char * const argv[], int wait );
-static char *activate_argv[2];
-static LONG activate_status;
+static LONG unix_status;
+static int sizes; /* the WM_SIZE messages window_proc got */
 static const RECT *insist; /* the rect window_proc sets again when the window gets another one */
 
 #define SETTLE_MS 1250  /* longer than the driver's 1 s for a frame after an exit (nfsKeepFrameUntil) */
@@ -96,6 +103,7 @@ static LRESULT CALLBACK window_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 {
     RECT r;
 
+    if (msg == WM_SIZE) sizes++;
     if (msg == WM_WINDOWPOSCHANGED && insist && GetWindowRect( hwnd, &r ) && !EqualRect( &r, insist ))
         SetWindowPos( hwnd, NULL, insist->left, insist->top, insist->right - insist->left,
                       insist->bottom - insist->top, SWP_NOZORDER | SWP_NOACTIVATE );
@@ -215,24 +223,22 @@ static void pump_exit( HWND hwnd, const char *facts )
     in_space = FALSE;
 }
 
-static DWORD WINAPI activate_thread( void *arg )
+static DWORD WINAPI unix_thread( void *arg )
 {
-    activate_status = p__wine_unix_spawnvp( activate_argv, 1 );
+    unix_status = p__wine_unix_spawnvp( arg, 1 );
     return 0;
 }
 
-/* runs activate on a thread of its own and takes the window's messages until it exits: the
+/* runs a macOS program on a thread of its own and takes the window's messages until it exits: an
    activation reaches the window as messages. Returns its exit status, or -1 if it didn't run. */
-static LONG run_activate( char *path )
+static LONG run_unix( char **argv )
 {
     HANDLE thread;
     MSG msg;
 
     if (!(p__wine_unix_spawnvp = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "__wine_unix_spawnvp" )))
         return -1;
-    activate_argv[0] = path;
-    activate_argv[1] = NULL;
-    if (!(thread = CreateThread( NULL, 0, activate_thread, NULL, 0, NULL ))) return -1;
+    if (!(thread = CreateThread( NULL, 0, unix_thread, argv, 0, NULL ))) return -1;
     while (MsgWaitForMultipleObjects( 1, &thread, FALSE, INFINITE, QS_ALLINPUT ) != WAIT_OBJECT_0)
     {
         while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE ))
@@ -242,7 +248,12 @@ static LONG run_activate( char *path )
         }
     }
     CloseHandle( thread );
-    return activate_status;
+    return unix_status;
+}
+
+static LONG run_activate( char *path )
+{
+    return run_unix( (char *[]){ path, NULL } );
 }
 
 /* prints the window's rect; FALSE when it can't be read */
@@ -523,6 +534,131 @@ static int test_housing( const WNDCLASSW *cls, const RECT *windowed, char *activ
     return 0;
 }
 
+/* the largest mode smaller than the current one both ways */
+static BOOL smaller_mode( DEVMODEW *found )
+{
+    DEVMODEW now = { .dmSize = sizeof(now) }, dm = { .dmSize = sizeof(dm) };
+    DWORD i, best = 0;
+
+    if (!EnumDisplaySettingsW( NULL, ENUM_CURRENT_SETTINGS, &now )) return FALSE;
+    for (i = 0; EnumDisplaySettingsW( NULL, i, &dm ); i++)
+    {
+        if (dm.dmPelsWidth >= now.dmPelsWidth || dm.dmPelsHeight >= now.dmPelsHeight) continue;
+        if (dm.dmPelsWidth * dm.dmPelsHeight <= best) continue;
+        best = dm.dmPelsWidth * dm.dmPelsHeight;
+        *found = dm;
+    }
+    return best != 0;
+}
+
+/* since the step began the game's window kept its client rect, and the driver kept it in the Space */
+static int check_kept( HWND hwnd, const RECT *client, const char *when )
+{
+    static const char *said[] = { "resize told", "fight", "exit reason=" };
+    RECT rect;
+    int i, bad = 0;
+
+    if (!GetClientRect( hwnd, &rect )) return fail( "GetClientRect" );
+    printf( "gw2 test fullscreen: %s: client %ldx%ld, %d WM_SIZE\n", when, rect.right, rect.bottom, sizes );
+    if (!EqualRect( &rect, client ) || sizes)
+    {
+        printf( "gw2 test fullscreen: %s: the window was resized from %ldx%ld\n", when, client->right, client->bottom );
+        bad = 1;
+    }
+    for (i = 0; i < ARRAYSIZE(said); i++)
+    {
+        if (!driver_said( hwnd, NULL, said[i] )) continue;
+        printf( "gw2 test fullscreen: %s: the driver said \"%s\"\n", when, said[i] );
+        bad = 1;
+    }
+    return bad;
+}
+
+/* GW2_TEST_NATIVEFS=givenback, see the top */
+static int test_given_back( const WNDCLASSW *cls, const RECT *windowed, char *activate )
+{
+    static char *finder[] = { (char *)"/usr/bin/open", (char *)"-a", (char *)"Finder", NULL };
+    MONITORINFO mi = { .cbSize = sizeof(mi) };
+    DEVMODEW dm = { .dmSize = sizeof(dm) };
+    RECT client;
+    HWND hwnd;
+    LONG ret;
+    int bad = 0;
+
+    /* a window of the desktop's loads the driver */
+    hwnd = CreateWindowExW( 0, cls->lpszClassName, L"gw2 test fullscreen", WS_POPUP, 0, 0, 1, 1, NULL, NULL,
+                            cls->hInstance, NULL );
+    if (!hwnd) return fail( "CreateWindowEx" );
+    if (!GetModuleHandleW( L"winemac.drv" ) || !activate)
+    {
+        printf( "gw2 test fullscreen: givenback needs the Mac driver and GW2_TEST_ACTIVATE\n" );
+        return 1;
+    }
+    ShowWindow( hwnd, SW_SHOW );
+    SetForegroundWindow( hwnd );
+    /* a mode set while inactive would wait for the activation */
+    printf( "gw2 test fullscreen: activate exited with %ld\n", run_activate( activate ) );
+    if (!smaller_mode( &dm ))
+    {
+        printf( "gw2 test fullscreen: no smaller mode here\n" );
+        printf( "gw2 test fullscreen: passed\n" );
+        return 0;
+    }
+    if ((ret = ChangeDisplaySettingsW( &dm, CDS_FULLSCREEN )) != DISP_CHANGE_SUCCESSFUL)
+    {
+        printf( "gw2 test fullscreen: ChangeDisplaySettings returned %ld\n", ret );
+        return 1;
+    }
+    pump( 1500 );
+    if (!GetMonitorInfoW( MonitorFromPoint( (POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY ), &mi ))
+        return fail( "GetMonitorInfo" );
+    printf( "gw2 test fullscreen: step 1, a popup covering the monitor at the mode %lux%lu, hwnd %#lx\n",
+            dm.dmPelsWidth, dm.dmPelsHeight, handle( hwnd ) );
+    begin_step();
+    if (!SetWindowPos( hwnd, NULL, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
+                       mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_NOZORDER | SWP_NOACTIVATE ))
+        return fail( "SetWindowPos" );
+    pump_enter( FIGHT_MS, hwnd, NULL );
+    if (in_space)
+    {
+        if (!GetClientRect( hwnd, &client )) return fail( "GetClientRect" );
+
+        printf( "gw2 test fullscreen: step 2, Finder in front\n" );
+        begin_step();
+        sizes = 0;
+        ret = run_unix( finder );
+        printf( "gw2 test fullscreen: open exited with %ld\n", ret );
+        pump_until( 6000, FIGHT_MS, hwnd, "active=0 space=1 givenback=1", NULL );
+        if (!driver_said( hwnd, "active=0 space=1 givenback=1", NULL ))
+        {
+            printf( "gw2 test fullscreen: the display's mode wasn't given back\n" );
+            bad = 1;
+        }
+        bad |= check_kept( hwnd, &client, "inactive" );
+
+        printf( "gw2 test fullscreen: step 3, in front again\n" );
+        begin_step();
+        sizes = 0;
+        printf( "gw2 test fullscreen: activate exited with %ld\n", run_activate( activate ) );
+        pump_until( 8000, FIGHT_MS, hwnd, "active=1 activespace=1 space=1 givenback=0", NULL );
+        if (!driver_said( hwnd, "active=1 activespace=1 space=1 givenback=0", NULL ))
+        {
+            printf( "gw2 test fullscreen: the hold didn't end\n" );
+            bad = 1;
+        }
+        bad |= check_kept( hwnd, &client, "active again" );
+    }
+
+    printf( "gw2 test fullscreen: step 4, windowed, the user's mode and destroyed\n" );
+    bad |= go_windowed( hwnd, windowed, "windowed" );
+    ChangeDisplaySettingsW( NULL, 0 );
+    pump( 1500 );
+    if (!DestroyWindow( hwnd )) return fail( "DestroyWindow" );
+    pump( 250 );
+    if (!bad) printf( "gw2 test fullscreen: passed\n" );
+    return bad;
+}
+
 int main( void )
 {
     WNDCLASSW cls = { .lpfnWndProc = window_proc, .lpszClassName = L"gw2 test fullscreen" };
@@ -547,9 +683,10 @@ int main( void )
         printf( "gw2 test fullscreen: passed\n" );
         return 0;
     }
-    if (strcmp( mode, "on" ) && strcmp( mode, "off" ) && strcmp( mode, "housing" ))
+    if (strcmp( mode, "on" ) && strcmp( mode, "off" ) && strcmp( mode, "housing" ) &&
+        strcmp( mode, "givenback" ))
     {
-        printf( "gw2 test fullscreen: GW2_TEST_NATIVEFS is on, off, prepare or housing, not %s\n", mode );
+        printf( "gw2 test fullscreen: GW2_TEST_NATIVEFS is on, off, prepare, housing or givenback, not %s\n", mode );
         return 1;
     }
     if (strcmp( mode, "off" ))
@@ -568,6 +705,7 @@ int main( void )
     cls.hbrBackground = GetStockObject( DKGRAY_BRUSH );
     if (!RegisterClassW( &cls )) return fail( "RegisterClass" );
     if (!strcmp( mode, "housing" )) return test_housing( &cls, &windowed, activate );
+    if (!strcmp( mode, "givenback" )) return test_given_back( &cls, &windowed, activate );
     if (!GetMonitorInfoW( MonitorFromPoint( (POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY ), &mi ))
         return fail( "GetMonitorInfo" );
     hwnd = CreateWindowExW( 0, cls.lpszClassName, L"gw2 test fullscreen", WS_POPUP, mi.rcMonitor.left,

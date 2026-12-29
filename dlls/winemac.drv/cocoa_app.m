@@ -1044,6 +1044,11 @@ static NSString* WineLocalizedString(unsigned int stringID)
                     [latentDisplayModes removeObjectForKey:displayIDKey];
                     [self reportLatentMode:NULL forDisplay:displayIDKey];
                     [self adjustWindowLevels];
+                    if (native_fullscreen) /* GW2 on Mac (docs/gw2/adr/0026): the program's mode now */
+                    {
+                        macdrv_nativefs_mode_set(displayID, false);
+                        macdrv_nativefs_reconcile_all();
+                    }
                     return TRUE;
                 }
             }
@@ -1446,6 +1451,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
                 continue;
             [latentDisplayModes setObject:(id)mode forKey:displayID];
             CGDisplayModeRelease(mode);
+            if (native_fullscreen) /* GW2 on Mac (docs/gw2/adr/0026) */
+                macdrv_nativefs_mode_given_back([displayID unsignedIntValue]);
         }
 
         CGRestorePermanentDisplayConfiguration();
@@ -2709,7 +2716,9 @@ static NSString* WineLocalizedString(unsigned int stringID)
         for (displayID in modesToRealize)
         {
             CGDisplayModeRef mode = (CGDisplayModeRef)modesToRealize[displayID];
-            [self setMode:mode forDisplay:[displayID unsignedIntValue]];
+            BOOL set = [self setMode:mode forDisplay:[displayID unsignedIntValue]];
+            if (native_fullscreen) /* GW2 on Mac (docs/gw2/adr/0026) */
+                macdrv_nativefs_mode_set([displayID unsignedIntValue], set);
         }
 
         [self updateFullscreenWindows];

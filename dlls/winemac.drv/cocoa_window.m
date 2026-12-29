@@ -3065,9 +3065,13 @@ static inline BOOL stage_manager_enabled(void)
             temp.height *= scale;
         self.contentMaxSize = temp;
 
-        ignore_windowResize = TRUE;
-        [self setFrameAndWineFrame:frame];
-        ignore_windowResize = FALSE;
+        /* GW2 on Mac (docs/gw2/adr/0026): in the Space the frame is AppKit's, in points */
+        if (!(native_fullscreen && [self nfsOwnsFrame]))
+        {
+            ignore_windowResize = TRUE;
+            [self setFrameAndWineFrame:frame];
+            ignore_windowResize = FALSE;
+        }
 
         if (self.contentViewMaskLayer)
         {
