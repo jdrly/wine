@@ -132,6 +132,13 @@ mouse_replay() {
     { echo "unhideCursor shows the cursor before relative mode has ended"; return 1; }
 }
 
+# WINE_HEAT_PROF_RAW's file and its look at FEX's block map, under ASan with UBSan
+heat_raw() {
+  gcc -std=gnu2x -g -Wall -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -o "$tmp/heat_raw" tests/gw2/native/heat_raw.c
+  "$tmp/heat_raw"
+}
+
 # compare.py's self-test: every address-bearing instruction of the engine's file changed in turn has to
 # show
 compare() {
@@ -145,7 +152,7 @@ compare() {
   python3 -I .github/gw2/compare.py selftest "$tmp/engine/lib/wine/aarch64-unix"
 }
 
-all=(actionlint workflows_agree no_paid_trigger scripts switches heatreq series prefix_guard steamclient cursor_scale mouse_scale mouse_replay compare)
+all=(actionlint workflows_agree no_paid_trigger scripts switches heatreq series prefix_guard steamclient cursor_scale mouse_scale mouse_replay heat_raw compare)
 (( $# )) || set -- "${all[@]}"
 for check in "$@"; do
   [[ " ${all[*]} " == *" $check "* ]] || { echo "lint.sh: the checks are ${all[*]}, not $check" >&2; exit 2; }

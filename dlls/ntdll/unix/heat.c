@@ -42,6 +42,8 @@
  *   WINE_HEAT_SPIN_PAUSE=<n>  waits without a spin after 4 misses in a row (default 32)
  *   WINE_HEAT_PROF=1     the game thread's sampler under FEX (heatprof.c, jdrly/gw2-on-mac#43).
  *                         With FEX_PROFILESTATS=1 the log also gets the game thread's FEX counters.
+ *   WINE_HEAT_PROF_RAW=1  with WINE_HEAT_PROF=1 and WINE_HEAT_LOG set, the same sampler, writing
+ *                         registers alone for a tool to resolve later (heatprof.c, heatraw.h).
  *   WINE_HEAT_PROF_HITCH=1  the same sampler, keeping its samples in memory and writing those around
  *                         a slow frame (heatprof.c, heathitch.h).
  *   WINE_HEAT_PROF_GAME=<name>  the game thread, for the sampler and for the counters, is the one

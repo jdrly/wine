@@ -4,8 +4,8 @@
 # .github/workflows/gw2.yml stays as it is.
 #
 #   ntdll.zsh core <work>    rundll.exe, and matrix.zsh's blocks 1, 2, 3, 3b and 8
-#   ntdll.zsh heat <work>    FEX's counters, and matrix.zsh's blocks 1b, 4, 5 and 6, the event pool,
-#                            the spins, the sampler and the requests log
+#   ntdll.zsh heat <work>    FEX's counters, the raw sampler's file, and matrix.zsh's blocks 1b, 4, 5
+#                            and 6, the event pool, the spins, the sampler and the requests log
 #
 # <work> has the trees engine and mine (tests/gw2/lib.zsh). GW2_FULL=0 is a run with the scope
 # ntdll: matrix.zsh's short runs. Anything else runs them at full length, and core tests
@@ -28,6 +28,12 @@ full=${GW2_FULL:-1}
 fexstats() {
   clang -std=gnu23 -O2 -Wall -Werror -o "$work/fexstats" "$gw2/native/fexstats.c"
   "$work/fexstats"
+}
+
+# WINE_HEAT_PROF_RAW's file and its look at FEX's block map, which Lint runs on Linux too
+heat_raw() {
+  clang -std=gnu23 -O2 -Wall -Werror -o "$work/heat_raw" "$gw2/native/heat_raw.c"
+  "$work/heat_raw"
 }
 
 # jdrly/gw2-on-mac#128: run.zsh's check for processes left behind. leftover.exe starts a Unix
@@ -108,6 +114,7 @@ case $lane in
     blocks=(1 2 3 3b 8) ;;
   heat)
     step fexstats fexstats
+    step heat_raw heat_raw
     blocks=(1b 4 5 6) ;;
 esac
 # not through step: its lines show as they come, and a job that hits its time limit still has them

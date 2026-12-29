@@ -1,8 +1,10 @@
 /*
- * GW2 on Mac: FEX's counters (FEX_PROFILESTATS=1) as heatreq.c and heatprof.c read them
+ * GW2 on Mac: FEX's counters (FEX_PROFILESTATS=1) as heatreq.c and heatprof.c read them, and the head
+ * of FEX's block map (FEX_BLOCKMAP_DIR) as heatprof.c reads it
  *
  * No Wine header and nothing of the process: tests/gw2/native/fexstats.c builds it natively and
- * feeds it stats objects of its own.
+ * feeds it stats objects of its own, and heat_raw.c there does the same with block maps. That one runs
+ * on Linux too, so what needs Mach is for macOS only.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -22,11 +24,18 @@
 #ifndef __NTDLL_UNIX_HEATFEX_H
 #define __NTDLL_UNIX_HEATFEX_H
 
+#include <fcntl.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#ifdef __APPLE__
 #include <mach/mach_time.h>
+#endif
 
 /* FEX_PROFILESTATS=1: the shared memory object fex-<pid>-stats
  * (Source/Windows/UnixLib/FEXUnixLib.cpp:154-157), a ThreadStatsHeader and then ThreadStats slots
@@ -101,12 +110,14 @@ struct heat_fex_clock
     unsigned long long mach;  /* mach_absolute_time() */
 };
 
+#ifdef __APPLE__
 /* one instruction a line: Apple's assembler takes ';' for the start of a comment */
 static inline void heat_fex_clock_read( struct heat_fex_clock *c )
 {
     c->mach = mach_absolute_time();
     __asm__ volatile( "isb\n\tmrs %0, CNTVCT_EL0" : "=r"(c->cnt) );
 }
+#endif
 
 /* Milliseconds per FEX tick, from a reading at <start> and one at <now>, <mach_ms> being
  * milliseconds per Mach tick. FEX counts in CNTVCT_EL0 ticks, and on my M5 Max they aren't Mach's:
@@ -222,6 +233,87 @@ static inline int heat_fex_parse_id( const char *s, unsigned char guid[16], unsi
     *age = a;
     *size = n;
     return 1;
+}
+
+/***********************************************************************
+ *  FEX's block map, fex-blockmap-<pid>.bin (WINE_HEAT_PROF_RAW=1)
+ *
+ * With FEX_BLOCKMAP_DIR set, my FEX fork writes down there which x86 code each piece of its translated
+ * code came from. I read only the head, for the cursor: the offset where the next record goes. FEX's
+ * writers move it before they write a record, so two readings around a sample say which records can
+ * have come in between. My fork asserts the same layout in Source/Windows/Common/GW2Contract.h.
+ */
+#define HEAT_FEX_BMAP_MAGIC   0x3150414d42584546ULL  /* "FEXBMAP1" */
+#define HEAT_FEX_BMAP_VERSION 1
+#define HEAT_FEX_BMAP_HEADER  256  /* sizeof(struct heat_fex_bmap), and the cursor's first value */
+
+struct heat_fex_bmap
+{
+    uint64_t magic;
+    uint32_t version;
+    uint32_t header_size;
+    uint32_t pid;
+    uint32_t flags;           /* 1 sealed, 2 overflow */
+    uint64_t capacity;        /* the file's size with this header */
+    uint32_t timebase_numer;
+    uint32_t timebase_denom;
+    uint64_t start_ticks;
+    char     build_id[48];
+    uint8_t  reserved0[32];
+    uint64_t cursor;          /* atomic, as the two after it */
+    uint64_t dropped;
+    uint64_t next_lifetime;
+    uint8_t  reserved1[104];
+};
+
+_Static_assert( offsetof(struct heat_fex_bmap, magic) == 0x00, "block map magic" );
+_Static_assert( offsetof(struct heat_fex_bmap, version) == 0x08, "block map version" );
+_Static_assert( offsetof(struct heat_fex_bmap, header_size) == 0x0c, "block map header_size" );
+_Static_assert( offsetof(struct heat_fex_bmap, pid) == 0x10, "block map pid" );
+_Static_assert( offsetof(struct heat_fex_bmap, flags) == 0x14, "block map flags" );
+_Static_assert( offsetof(struct heat_fex_bmap, capacity) == 0x18, "block map capacity" );
+_Static_assert( offsetof(struct heat_fex_bmap, timebase_numer) == 0x20, "block map timebase_numer" );
+_Static_assert( offsetof(struct heat_fex_bmap, timebase_denom) == 0x24, "block map timebase_denom" );
+_Static_assert( offsetof(struct heat_fex_bmap, start_ticks) == 0x28, "block map start_ticks" );
+_Static_assert( offsetof(struct heat_fex_bmap, build_id) == 0x30, "block map build_id" );
+_Static_assert( offsetof(struct heat_fex_bmap, reserved0) == 0x60, "block map reserved0" );
+_Static_assert( offsetof(struct heat_fex_bmap, cursor) == 0x80, "block map cursor" );
+_Static_assert( offsetof(struct heat_fex_bmap, dropped) == 0x88, "block map dropped" );
+_Static_assert( offsetof(struct heat_fex_bmap, next_lifetime) == 0x90, "block map next_lifetime" );
+_Static_assert( offsetof(struct heat_fex_bmap, reserved1) == 0x98, "block map reserved1" );
+_Static_assert( sizeof(struct heat_fex_bmap) == HEAT_FEX_BMAP_HEADER, "block map header" );
+
+/* the cursor, 0 without a map */
+static inline uint64_t heat_fex_bmap_cursor( const struct heat_fex_bmap *map )
+{
+    return map ? __atomic_load_n( &map->cursor, __ATOMIC_ACQUIRE ) : 0;
+}
+
+/* The head of <pid>'s block map in <dir>, mapped read-only for good, or NULL when there is none that I
+ * can read yet. FEX sizes the file before it fills in the header, so I can come too early and the caller
+ * tries again. Nothing here waits: O_NONBLOCK is for a pipe that has the file's name. */
+static inline const struct heat_fex_bmap *heat_fex_bmap_open( const char *dir, unsigned int pid )
+{
+    const struct heat_fex_bmap *map;
+    void *base = MAP_FAILED;
+    char path[1100];
+    struct stat st;
+    int fd, len = snprintf( path, sizeof(path), "%s/fex-blockmap-%u.bin", dir, pid );
+
+    if (len < 0 || (size_t)len >= sizeof(path)) return NULL;
+    if ((fd = open( path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC )) == -1) return NULL;
+    /* reading a mapping past the file's end would be a SIGBUS */
+    if (!fstat( fd, &st ) && S_ISREG( st.st_mode ) && st.st_size >= HEAT_FEX_BMAP_HEADER)
+        base = mmap( NULL, HEAT_FEX_BMAP_HEADER, PROT_READ, MAP_SHARED, fd, 0 );
+    close( fd );
+    if (base == MAP_FAILED) return NULL;
+    map = base;
+    if (map->magic == HEAT_FEX_BMAP_MAGIC && map->version == HEAT_FEX_BMAP_VERSION &&
+        map->header_size >= HEAT_FEX_BMAP_HEADER && map->pid == pid && map->capacity >= HEAT_FEX_BMAP_HEADER &&
+        heat_fex_bmap_cursor( map ) >= HEAT_FEX_BMAP_HEADER)
+        return map;
+    munmap( base, HEAT_FEX_BMAP_HEADER );
+    return NULL;
 }
 
 #endif /* __NTDLL_UNIX_HEATFEX_H */

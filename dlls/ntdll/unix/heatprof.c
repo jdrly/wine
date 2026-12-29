@@ -56,6 +56,14 @@
  * resolved: samples whose pc has an x86 address, is FEX's own work, or lies in a PE module or a unix
  * image. truncated: the window began before the oldest sample in memory. missed: hitches lost so far.
  *
+ * With WINE_HEAT_PROF_RAW=1 beside WINE_HEAT_PROF=1 and a WINE_HEAT_LOG that is set, I write none of
+ * these files and resolve nothing. The handler copies pc, lr, sp, x17, x23 and x28 from the signal's
+ * context, and reads no memory but Wine's own thread data and this file's. The sampler thread writes
+ * heat-raw-<pid>.bin (heatraw.h), with the cursor of FEX's block map from before and after each sample
+ * (heatfex.h), and a tool finds the x86 addresses once the game has ended. It takes any FEX, since it
+ * needs none of heatprof.h's offsets. When the file can't be made, fails or is full, the sampler ends and
+ * the game goes on. It wins over WINE_HEAT_PROF_HITCH, whose handler reads FEX's memory.
+ *
  * A thread joins the list in spawn_thread() and leaves it in pthread_exit_wrapper(), under the
  * lock the sampler holds around pthread_kill(), so no signal goes to a thread that has exited.
  *
@@ -109,6 +117,7 @@
 #include "heatprof.h"
 #include "heatfex.h"
 #include "heathitch.h"
+#include "heatraw.h"
 
 #define HEAT_PROF_TARGETS 3     /* 0 game, 1 render, 2 worker */
 #define HEAT_PROF_RING    512   /* samples a target's ring holds */
@@ -143,6 +152,9 @@ struct heat_prof_target
     unsigned long long  sent, skipped, recorded, dropped, cpu_ms;
     int                 pipe[2];
     struct heat_prof_rec *ring;
+    /* WINE_HEAT_PROF_RAW: its ring in place of the other, and the request <pending> stands for */
+    struct heat_raw_sample *raw;
+    uint64_t            seq, lo_cursor;
 };
 
 static struct heat_prof_thread heat_prof_threads[HEAT_PROF_THREADS];
@@ -173,6 +185,13 @@ static unsigned int heat_prof_nkept[HEAT_PROF_TARGETS];
 static struct { ULONG_PTR lo, hi; } heat_prof_images[HEAT_PROF_MODULES];
 static unsigned int heat_prof_nimages;
 static char heat_prof_dir[1000];
+/* WINE_HEAT_PROF_RAW. The file and the map are under heat_prof_file_lock, the number is the sampler thread's */
+static BOOL heat_prof_raw;
+static char heat_prof_bmap_dir[1000];  /* FEX_BLOCKMAP_DIR, empty for none */
+static struct heat_raw_file heat_prof_raw_file = { -1, 1 };
+static const struct heat_fex_bmap *heat_prof_bmap;
+static uint64_t heat_prof_raw_seq;
+static unsigned int heat_prof_raw_full;  /* samples a full ring had no room for, over all targets */
 
 static double heat_prof_seconds(void)
 {
@@ -271,6 +290,31 @@ done:
     rec->flags = flags;
 }
 
+/* WINE_HEAT_PROF_RAW: only the signal's context and Wine's own thread data, not even the TEB */
+static void heat_prof_sample_raw( struct heat_raw_sample *rec, const struct heat_prof_target *t, unsigned int target,
+                                  const ucontext_t *uc )
+{
+    struct thread_data *data = get_thread_data();
+    const char *stack = data ? get_kernel_stack( data ) : NULL;
+
+    rec->ticks = mach_continuous_time();
+    rec->tid = data ? data->tid : 0;
+    rec->flags = 0;
+    rec->seq = t->seq;
+    rec->lo_cursor = t->lo_cursor;
+    rec->hi_cursor = 0;
+    rec->pc = uc->uc_mcontext->__ss.__pc;
+    rec->lr = uc->uc_mcontext->__ss.__lr;
+    rec->sp = uc->uc_mcontext->__ss.__sp;
+    rec->x17 = uc->uc_mcontext->__ss.__x[17];
+    rec->x23 = uc->uc_mcontext->__ss.__x[23];
+    rec->x28 = uc->uc_mcontext->__ss.__x[28];
+    rec->reserved = 0;
+    if (stack && rec->sp >= (ULONG_PTR)stack && rec->sp < (ULONG_PTR)stack + kernel_stack_size)
+        rec->flags |= HEAT_RAW_SYSCALL;
+    if (!target && heat_game_name[0]) rec->flags |= HEAT_RAW_GAMETHREAD;
+}
+
 static void heat_prof_handler( int sig, siginfo_t *info, void *ucv )
 {
     struct heat_prof_target *t = NULL;
@@ -298,14 +342,21 @@ static void heat_prof_handler( int sig, siginfo_t *info, void *ucv )
     }
     if (__atomic_load_n( &t->thread, __ATOMIC_ACQUIRE ) != self)
         __atomic_fetch_add( &heat_prof_late, 1, __ATOMIC_RELAXED );
+    /* a signal from before the thread stopped being the target and became it again: its request is gone */
+    else if (heat_prof_raw && __atomic_load_n( &t->pending, __ATOMIC_ACQUIRE ) != self)
+        __atomic_fetch_add( &heat_prof_late, 1, __ATOMIC_RELAXED );
     else
     {
         w = t->write;
         if (w - __atomic_load_n( &t->read, __ATOMIC_ACQUIRE ) >= HEAT_PROF_RING)
+        {
             __atomic_fetch_add( &t->dropped, 1, __ATOMIC_RELAXED );
+            if (heat_prof_raw) __atomic_fetch_add( &heat_prof_raw_full, 1, __ATOMIC_RELAXED );
+        }
         else
         {
-            heat_prof_sample( &t->ring[w % HEAT_PROF_RING], k, ucv, t->pipe );
+            if (heat_prof_raw) heat_prof_sample_raw( &t->raw[w % HEAT_PROF_RING], t, k, ucv );
+            else heat_prof_sample( &t->ring[w % HEAT_PROF_RING], k, ucv, t->pipe );
             __atomic_store_n( &t->write, w + 1, __ATOMIC_RELEASE );
             __atomic_fetch_add( &t->recorded, 1, __ATOMIC_RELAXED );
         }
@@ -537,6 +588,7 @@ static void heat_prof_retarget(void)
 /* a signal to each target whose last one was handled */
 static void heat_prof_send(void)
 {
+    uint64_t lo_cursor = heat_fex_bmap_cursor( heat_prof_bmap );  /* before any request goes out, 0 without a map */
     unsigned int k;
 
     pthread_mutex_lock( &heat_prof_lock );
@@ -549,6 +601,11 @@ static void heat_prof_send(void)
         {
             t->skipped++;
             continue;
+        }
+        if (heat_prof_raw)
+        {
+            t->seq = ++heat_prof_raw_seq;
+            t->lo_cursor = lo_cursor;
         }
         __atomic_store_n( &t->pending, t->thread, __ATOMIC_RELEASE );
         if (pthread_kill( t->thread, SIGPROF )) __atomic_store_n( &t->pending, (pthread_t)0, __ATOMIC_RELEASE );
@@ -987,6 +1044,57 @@ static void heat_prof_drain(void)
     pthread_mutex_unlock( &heat_prof_file_lock );
 }
 
+/***********************************************************************
+ *  WINE_HEAT_PROF_RAW
+ */
+
+/* every sample handled since the last call, into heat-raw-<pid>.bin. FALSE once it takes no more, and
+ * the file is closed then. */
+static BOOL heat_prof_drain_raw( BOOL last )
+{
+    BOOL open;
+    unsigned int k;
+
+    pthread_mutex_lock( &heat_prof_file_lock );
+    for (k = 0; k < HEAT_PROF_TARGETS; k++)
+    {
+        struct heat_prof_target *t = &heat_prof_targets[k];
+        unsigned int w = __atomic_load_n( &t->write, __ATOMIC_ACQUIRE );
+        uint64_t hi = heat_fex_bmap_cursor( heat_prof_bmap );  /* after the samples up to <w> */
+
+        while (t->read != w)
+        {
+            struct heat_raw_sample *rec = &t->raw[t->read % HEAT_PROF_RING];
+            heat_raw_watermark( rec, hi );
+            heat_raw_write( &heat_prof_raw_file, rec );
+            __atomic_store_n( &t->read, t->read + 1, __ATOMIC_RELEASE );
+        }
+    }
+    if (last || heat_prof_raw_file.stopped)
+        heat_raw_close( &heat_prof_raw_file, __atomic_load_n( &heat_prof_raw_full, __ATOMIC_RELAXED ) +
+                                             __atomic_load_n( &heat_prof_late, __ATOMIC_RELAXED ) );
+    open = heat_prof_raw_file.fd != -1;
+    pthread_mutex_unlock( &heat_prof_file_lock );
+    return open;
+}
+
+static void heat_prof_atexit_raw(void)
+{
+    heat_prof_drain_raw( TRUE );
+}
+
+/* FEX may make its map after I start, so I look once a second until it is there */
+static void heat_prof_find_bmap(void)
+{
+    const struct heat_fex_bmap *map = NULL;
+
+    if (heat_prof_bmap_dir[0]) map = heat_fex_bmap_open( heat_prof_bmap_dir, getpid() );
+    if (!map) map = heat_fex_bmap_open( heat_prof_dir, getpid() );
+    pthread_mutex_lock( &heat_prof_file_lock );
+    heat_prof_bmap = map;
+    pthread_mutex_unlock( &heat_prof_file_lock );
+}
+
 static void heat_prof_counts(void)
 {
     unsigned int k;
@@ -1042,16 +1150,25 @@ static void *heat_prof_main( void *arg )
     char found[128];
     BOOL pinned;
 
-    if (!heat_prof_hitch && !(heat_prof_bin = fopen( heat_prof_bin_path, "wb" ))) return NULL;
-    if (!(heat_prof_txt = fopen( heat_prof_txt_path, "w" ))) goto off;
-    if (heat_prof_bin) heat_prof_header( heat_prof_bin );
+    if (!heat_prof_raw)
+    {
+        if (!heat_prof_hitch && !(heat_prof_bin = fopen( heat_prof_bin_path, "wb" ))) return NULL;
+        if (!(heat_prof_txt = fopen( heat_prof_txt_path, "w" ))) goto off;
+        if (heat_prof_bin) heat_prof_header( heat_prof_bin );
+    }
 
     /* FEX is loaded by the PE side's process init, after heat_init() */
     while (!(fex = heat_prof_modules())) heat_prof_wait( kq, 100000000 );
-    pinned = heat_prof_fex_pinned( fex, found, sizeof(found) );
-    fprintf( heat_prof_txt, "F %.3f fex %s %s\n", heat_prof_seconds(), found, pinned ? "pinned" : "refused" );
-    fflush( heat_prof_txt );
-    if (!pinned) goto off;
+    if (!heat_prof_raw)
+    {
+        pinned = heat_prof_fex_pinned( fex, found, sizeof(found) );
+        fprintf( heat_prof_txt, "F %.3f fex %s %s\n", heat_prof_seconds(), found, pinned ? "pinned" : "refused" );
+        fflush( heat_prof_txt );
+        if (!pinned) goto off;
+    }
+    else if (!heat_raw_open( &heat_prof_raw_file, heat_prof_dir, getpid(), heat_prof_timebase.numer,
+                             heat_prof_timebase.denom, mach_continuous_time() ))
+        goto off;
 
     if (peb->ImageBaseAddress)
     {
@@ -1072,7 +1189,7 @@ static void *heat_prof_main( void *arg )
     sa.sa_mask = server_block_set;
     sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
     if (sigaction( SIGPROF, &sa, NULL ) == -1) goto off;
-    atexit( heat_prof_atexit );
+    atexit( heat_prof_raw ? heat_prof_atexit_raw : heat_prof_atexit );
 
     for (;;)
     {
@@ -1081,14 +1198,22 @@ static void *heat_prof_main( void *arg )
         if (now - second >= 1000000000ull)
         {
             heat_prof_retarget();
-            /* heat_prof_own and the text file are heat_prof_atexit()'s too from here on */
-            pthread_mutex_lock( &heat_prof_file_lock );
-            heat_prof_modules();
-            pthread_mutex_unlock( &heat_prof_file_lock );
-            heat_prof_counts();
+            if (heat_prof_raw)
+            {
+                if (!heat_prof_bmap) heat_prof_find_bmap();
+            }
+            else
+            {
+                /* heat_prof_own and the text file are heat_prof_atexit()'s too from here on */
+                pthread_mutex_lock( &heat_prof_file_lock );
+                heat_prof_modules();
+                pthread_mutex_unlock( &heat_prof_file_lock );
+                heat_prof_counts();
+            }
             second = now;
         }
-        heat_prof_drain();
+        if (!heat_prof_raw) heat_prof_drain();
+        else if (!heat_prof_drain_raw( FALSE )) goto off;
         if (heat_prof_hitch)
         {
             heat_prof_take_presenter();
@@ -1204,7 +1329,8 @@ static BOOL heat_prof_pipe( int fd[2] )
 BOOL heat_prof_init( const char *dir, BOOL hitch )
 {
     const char *p;
-    struct heat_prof_rec *rings;
+    struct heat_prof_rec *rings = NULL;
+    struct heat_raw_sample *raw = NULL;
     sigset_t all, old;
     pthread_t thread;
     unsigned int k;
@@ -1225,6 +1351,15 @@ BOOL heat_prof_init( const char *dir, BOOL hitch )
     /* jdrly/gw2-on-mac#111: heatfex.h has the form; a value not in it names no FEX */
     if ((p = getenv( "WINE_HEAT_PROF_FEX" )))
         heat_fex_parse_id( p, heat_prof_fex_guid, &heat_prof_fex_age, &heat_prof_fex_size );
+    if ((p = getenv( "WINE_HEAT_PROF_RAW" )) && !strcmp( p, "1" ) &&
+        (p = getenv( "WINE_HEAT_PROF" )) && !strcmp( p, "1" ) &&
+        (p = getenv( "WINE_HEAT_LOG" )) && *p)
+    {
+        heat_prof_raw = TRUE;
+        hitch = FALSE;
+        snprintf( heat_prof_dir, sizeof(heat_prof_dir), "%s", dir );
+        if ((p = getenv( "FEX_BLOCKMAP_DIR" ))) snprintf( heat_prof_bmap_dir, sizeof(heat_prof_bmap_dir), "%s", p );
+    }
     if (hitch)
     {
         heat_prof_hz = HEAT_HITCH_HZ;
@@ -1234,9 +1369,18 @@ BOOL heat_prof_init( const char *dir, BOOL hitch )
         if (heat_prof_kept == MAP_FAILED) return FALSE;
         snprintf( heat_prof_dir, sizeof(heat_prof_dir), "%s", dir );
     }
-    rings = mmap( NULL, HEAT_PROF_TARGETS * HEAT_PROF_RING * sizeof(*rings), PROT_READ | PROT_WRITE,
-                  MAP_PRIVATE | MAP_ANON, -1, 0 );
-    if (rings == MAP_FAILED) return FALSE;
+    if (heat_prof_raw)
+    {
+        raw = mmap( NULL, HEAT_PROF_TARGETS * HEAT_PROF_RING * sizeof(*raw), PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANON, -1, 0 );
+        if (raw == MAP_FAILED) return FALSE;
+    }
+    else
+    {
+        rings = mmap( NULL, HEAT_PROF_TARGETS * HEAT_PROF_RING * sizeof(*rings), PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANON, -1, 0 );
+        if (rings == MAP_FAILED) return FALSE;
+    }
     heat_prof_named = mmap( NULL, HEAT_PROF_NAMED * sizeof(*heat_prof_named), PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANON, -1, 0 );
     if (heat_prof_named == MAP_FAILED) heat_prof_named = NULL;
@@ -1244,7 +1388,8 @@ BOOL heat_prof_init( const char *dir, BOOL hitch )
     for (k = 0; k < HEAT_PROF_TARGETS; k++)
     {
         heat_prof_targets[k].entry = -1;
-        heat_prof_targets[k].ring = rings + k * HEAT_PROF_RING;
+        if (raw) heat_prof_targets[k].raw = raw + k * HEAT_PROF_RING;
+        else heat_prof_targets[k].ring = rings + k * HEAT_PROF_RING;
         if (!heat_prof_pipe( heat_prof_targets[k].pipe )) return FALSE;
     }
     mach_timebase_info( &heat_prof_timebase );
