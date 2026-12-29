@@ -612,8 +612,6 @@ static int test_latent( const WNDCLASSW *cls, const RECT *windowed, char *activa
     /* the first window shown makes the process a regular application, which also asks to be active */
     ShowWindow( hwnd, SW_SHOWNOACTIVATE );
     pump( 1500 );
-    printf( "gw2 test fullscreen: open exited with %ld\n", run_unix( finder ) );
-    pump_until( 4000, SETTLE_MS, hwnd, "shown=1 active=0", NULL );
     snprintf( request, sizeof(request), "request=(%ld,%ld)-(%ld,%ld)pt", windowed->left / scale, windowed->top / scale,
               windowed->right / scale, windowed->bottom / scale );
     if (!driver_said( hwnd, request, NULL ))
@@ -621,6 +619,10 @@ static int test_latent( const WNDCLASSW *cls, const RECT *windowed, char *activa
         printf( "gw2 test fullscreen: the driver has no %s, so the Retina scale isn't %d\n", request, scale );
         bad = 1;
     }
+    /* the line from before that activation doesn't say that Finder took the front */
+    if (driver_said( hwnd, "active=1", NULL )) begin_step();
+    printf( "gw2 test fullscreen: open exited with %ld\n", run_unix( finder ) );
+    pump_until( 4000, SETTLE_MS, hwnd, "shown=1 active=0", NULL );
     if (!smaller_mode( windowed, &dm ))
     {
         printf( "gw2 test fullscreen: no smaller mode here\n" );
