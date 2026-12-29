@@ -836,9 +836,6 @@ static HRESULT init_set_constants_param(struct d3dx_const_tab *const_tab, ID3DXC
             && !info.transpose && info.minor == info.major_stride
             && info.count == get_offset_reg(const_set.table, const_set.register_count)
             && info.count * sizeof(unsigned int) <= param->bytes;
-    if (info.minor_remainder && !const_set.direct_copy && !info.transpose)
-        FIXME("Incomplete last row for not transposed matrix which cannot be directly copied, parameter %s.\n",
-                debugstr_a(param->name));
 
     if (info.major_count > info.major
             || (info.major_count == info.major && info.minor_remainder))
@@ -1228,7 +1225,8 @@ static HRESULT parse_preshader(struct d3dx_preshader *pres, unsigned int *ptr, u
     }
     if (FAILED(regstore_alloc_table(&pres->regs, PRES_REGTAB_IMMED)))
         return E_OUTOFMEMORY;
-    regstore_set_values(&pres->regs, PRES_REGTAB_IMMED, dconst, 0, const_count);
+    if (const_count)
+        regstore_set_values(&pres->regs, PRES_REGTAB_IMMED, dconst, 0, const_count);
 
     return D3D_OK;
 }
@@ -1506,9 +1504,11 @@ static void stage_const_set(struct d3dx_regstore *rs, const struct d3dx_const_pa
     param_type = table_type_from_param_type(param->type);
     if (const_set->constant_class == D3DXPC_SCALAR || const_set->constant_class == D3DXPC_VECTOR)
     {
-        unsigned int count = max(param->rows, param->columns);
+        unsigned int size = max(param->rows, param->columns);
+        /* The constant can have fewer boolean registers than the parameter has components. */
+        unsigned int count = min(size, get_offset_reg(table, const_set->register_count));
 
-        if (count >= get_reg_components(table))
+        if (count == size && count >= get_reg_components(table))
         {
             regstore_set_data(rs, table, start_offset, data,
                     count * const_set->element_count, param_type);
@@ -1516,8 +1516,9 @@ static void stage_const_set(struct d3dx_regstore *rs, const struct d3dx_const_pa
         else
         {
             for (element = 0; element < const_set->element_count; ++element)
-                regstore_set_data(rs, table, start_offset + get_offset_reg(table, element),
-                        &data[element * count], count, param_type);
+                regstore_set_data(rs, table, start_offset
+                        + get_offset_reg(table, element * const_set->register_count),
+                        &data[element * size], count, param_type);
         }
         return;
     }
@@ -1542,6 +1543,9 @@ static void stage_const_set(struct d3dx_regstore *rs, const struct d3dx_const_pa
             for (i = 0; i < info.major_count; ++i)
                 for (j = 0; j < info.minor; ++j)
                     out[i * info.major_stride + j] = data[i * info.minor + j];
+
+            for (j = 0; j < info.minor_remainder; ++j)
+                out[i * info.major_stride + j] = data[i * info.minor + j];
         }
         start_offset += get_offset_reg(table, const_set->register_count);
         data += param->rows * param->columns;

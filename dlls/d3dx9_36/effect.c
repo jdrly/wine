@@ -722,7 +722,8 @@ static void free_technique(struct d3dx_technique *technique)
 
 static unsigned int get_recorded_parameter_size(const struct d3dx_recorded_parameter *record)
 {
-    return sizeof(*record) + record->bytes;
+    /* The next record and its value can hold pointers. */
+    return (sizeof(*record) + record->bytes + sizeof(void *) - 1) & ~(sizeof(void *) - 1);
 }
 
 static void free_parameter_block(struct d3dx_parameter_block *block)
@@ -819,6 +820,8 @@ static void d3dx_effect_cleanup(struct d3dx_effect *effect)
         IUnknown_Release(effect->manager);
 
     IDirect3DDevice9_Release(effect->device);
+    free(effect->source);
+    free(effect->skip_constants_string);
     free(effect);
 }
 
@@ -1517,7 +1520,7 @@ static HRESULT d3dx_set_shader_const_state(struct d3dx_effect *effect, enum SHAD
     BOOL is_heap_buffer = FALSE;
     unsigned int element_count;
     void *buffer = value_ptr;
-    D3DXVECTOR4 value;
+    D3DXVECTOR4 value = {0};
     HRESULT ret;
 
     assert(op < ARRAY_SIZE(const_tbl));
@@ -4499,7 +4502,7 @@ static HRESULT WINAPI d3dx_effect_CloneEffect(ID3DXEffect *iface, IDirect3DDevic
         return E_OUTOFMEMORY;
 
     if (FAILED(hr = d3dx9_effect_init_from_binary(dst, device, src->source, src->source_size,
-            src->flags, &src->pool->ID3DXEffectPool_iface, src->skip_constants_string)))
+            src->flags, src->pool ? &src->pool->ID3DXEffectPool_iface : NULL, src->skip_constants_string)))
     {
         free(dst);
         return hr;
