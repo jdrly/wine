@@ -534,8 +534,8 @@ static int test_housing( const WNDCLASSW *cls, const RECT *windowed, char *activ
     return 0;
 }
 
-/* the largest mode smaller than the current one both ways */
-static BOOL smaller_mode( DEVMODEW *found )
+/* the largest mode smaller than the current one both ways that has room for <windowed> */
+static BOOL smaller_mode( const RECT *windowed, DEVMODEW *found )
 {
     DEVMODEW now = { .dmSize = sizeof(now) }, dm = { .dmSize = sizeof(dm) };
     DWORD i, best = 0;
@@ -544,6 +544,7 @@ static BOOL smaller_mode( DEVMODEW *found )
     for (i = 0; EnumDisplaySettingsW( NULL, i, &dm ); i++)
     {
         if (dm.dmPelsWidth >= now.dmPelsWidth || dm.dmPelsHeight >= now.dmPelsHeight) continue;
+        if (dm.dmPelsWidth < windowed->right + 100 || dm.dmPelsHeight < windowed->bottom + 100) continue;
         if (dm.dmPelsWidth * dm.dmPelsHeight <= best) continue;
         best = dm.dmPelsWidth * dm.dmPelsHeight;
         *found = dm;
@@ -551,10 +552,11 @@ static BOOL smaller_mode( DEVMODEW *found )
     return best != 0;
 }
 
-/* since the step began the game's window kept its client rect, and the driver kept it in the Space */
-static int check_kept( HWND hwnd, const RECT *client, const char *when )
+/* since the step began the game's window kept its client rect, and the driver kept it in the Space.
+   <told>: it may tell the Space's frame again, the one the window has */
+static int check_kept( HWND hwnd, const RECT *client, BOOL told, const char *when )
 {
-    static const char *said[] = { "resize told", "fight", "exit reason=" };
+    static const char *said[] = { "fight", "exit reason=", "resize told" };
     RECT rect;
     int i, bad = 0;
 
@@ -565,7 +567,7 @@ static int check_kept( HWND hwnd, const RECT *client, const char *when )
         printf( "gw2 test fullscreen: %s: the window was resized from %ldx%ld\n", when, client->right, client->bottom );
         bad = 1;
     }
-    for (i = 0; i < ARRAYSIZE(said); i++)
+    for (i = 0; i < ARRAYSIZE(said) - (told ? 1 : 0); i++)
     {
         if (!driver_said( hwnd, NULL, said[i] )) continue;
         printf( "gw2 test fullscreen: %s: the driver said \"%s\"\n", when, said[i] );
@@ -583,6 +585,7 @@ static int test_given_back( const WNDCLASSW *cls, const RECT *windowed, char *ac
     RECT client;
     HWND hwnd;
     LONG ret;
+    BOOL told;
     int bad = 0;
 
     /* a window of the desktop's loads the driver */
@@ -598,7 +601,7 @@ static int test_given_back( const WNDCLASSW *cls, const RECT *windowed, char *ac
     SetForegroundWindow( hwnd );
     /* a mode set while inactive would wait for the activation */
     printf( "gw2 test fullscreen: activate exited with %ld\n", run_activate( activate ) );
-    if (!smaller_mode( &dm ))
+    if (!smaller_mode( windowed, &dm ))
     {
         printf( "gw2 test fullscreen: no smaller mode here\n" );
         printf( "gw2 test fullscreen: passed\n" );
@@ -622,6 +625,8 @@ static int test_given_back( const WNDCLASSW *cls, const RECT *windowed, char *ac
     if (in_space)
     {
         if (!GetClientRect( hwnd, &client )) return fail( "GetClientRect" );
+        /* below a camera housing the Space is shorter than the monitor: a display change has it told again */
+        told = driver_said( hwnd, NULL, "resize told" );
 
         printf( "gw2 test fullscreen: step 2, Finder in front\n" );
         begin_step();
@@ -634,7 +639,7 @@ static int test_given_back( const WNDCLASSW *cls, const RECT *windowed, char *ac
             printf( "gw2 test fullscreen: the display's mode wasn't given back\n" );
             bad = 1;
         }
-        bad |= check_kept( hwnd, &client, "inactive" );
+        bad |= check_kept( hwnd, &client, FALSE, "inactive" );
 
         printf( "gw2 test fullscreen: step 3, in front again\n" );
         begin_step();
@@ -646,7 +651,7 @@ static int test_given_back( const WNDCLASSW *cls, const RECT *windowed, char *ac
             printf( "gw2 test fullscreen: the hold didn't end\n" );
             bad = 1;
         }
-        bad |= check_kept( hwnd, &client, "active again" );
+        bad |= check_kept( hwnd, &client, told, "active again" );
     }
 
     printf( "gw2 test fullscreen: step 4, windowed, the user's mode and destroyed\n" );
