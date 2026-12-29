@@ -80,8 +80,9 @@ static const RECT *insist; /* the rect window_proc sets again when the window ge
 #define FIGHT_MS 2250   /* longer than NFS_FIGHT_WINDOW */
 
 static const char *driver_log; /* GW2_TEST_NATIVEFS_LOG, NULL when the driver has nothing to say */
-#define ENTERED "NATIVEFS: entered content="
-#define EXITED "NATIVEFS: exited frame="
+/* the driver's lines without their NATIVEFS:, since this program prints them into the log it reads */
+#define ENTERED "entered content="
+#define EXITED "exited frame="
 static long step_at;           /* where in it the current step began */
 static BOOL in_space;          /* the driver said it entered, and hasn't said it left */
 
@@ -164,7 +165,8 @@ static BOOL driver_said( HWND hwnd, const char *facts, const char *event )
     int n;
 
     read_log( step_at, text, sizeof(text) );
-    if (event && !strstr( text, event )) return FALSE;
+    snprintf( want, sizeof(want), "NATIVEFS: %s", event ? event : "" );
+    if (event && !strstr( text, want )) return FALSE;
     if (!facts) return TRUE;
     snprintf( want, sizeof(want), "NATIVEFS: facts hwnd=%#lx ", handle( hwnd ) );
     for (line = text; (next = strchr( line, '\n' )); line = next + 1)

@@ -81,11 +81,12 @@ touched() {
   echo '#include "dwrite_private.h"' | tee "$module"/{font.c,shapers/arabic.c,tests/font.c} >"$module/scripts.h"
   echo '#include "scripts.h"' >"$module/analyzer.c"
   names() { .github/gw2/touched.sh "$tmp/pe" dlls/dwrite "$@" | sort | tr '\n' ' '; }
-  diff <(printf '%s\n' 'font.o shapers/arabic.o ' 'font.o shapers/arabic.o ' 'analyzer.o ' '') \
+  diff <(printf '%s\n' 'font.o shapers/arabic.o ' 'font.o shapers/arabic.o ' 'analyzer.o ' '' '') \
     <(names dlls/dwrite/font.c dlls/dwrite/shapers/arabic.c dlls/dwrite/tests/font.c dlls/dwrite2/x.c; echo
       names dlls/dwrite/dwrite_private.h; echo
       names dlls/dwrite/scripts.h; echo
-      names dlls/ntdll/unix/heat.c dlls/dwrite/tests/x.h; echo)
+      names dlls/ntdll/unix/heat.c dlls/dwrite/tests/x.h; echo
+      names; echo)
 }
 
 # run.zsh ends a prefix's wineserver only when the prefix is a test's own. A shell script stands in for

@@ -12,7 +12,7 @@ set -euo pipefail
 cd "$1/$2"
 from=$2
 shift 2
-for f in "$@"; do
+for f; do
   [[ $f == "$from"/* && $f != "$from"/tests/* ]] || continue
   f=${f#"$from"/}
   case $f in
