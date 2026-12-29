@@ -69,7 +69,7 @@ enum plan_op_kind
     PLAN_OP_MAD,
     PLAN_OP_CMP,        /* a >= 0 ? b : c */
     PLAN_OP_FUNC,       /* pres_op_info's function of a, b and c */
-    PLAN_OP_CALL,       /* more operands, or not a float's result: a is the instruction, b the component */
+    PLAN_OP_CALL,       /* more operands, or not a float's result: temp is the instruction, out the component */
 };
 
 struct plan_op
@@ -295,8 +295,10 @@ static BOOL plan_ops(struct eval_plan *plan, struct d3dx_preshader *pres, unsign
                 return FALSE;
             if (call)
             {
-                op->a = i;
-                op->b = j;
+                /* plan_execute() reads a, b and c for every kind */
+                op->a = op->b = op->c = 0;
+                op->temp = i;
+                op->out = j;
                 continue;
             }
             switch (ins->op)
@@ -449,7 +451,7 @@ static void plan_create(struct d3dx_param_eval *peval)
 /* One of the few instructions the loop below doesn't know. */
 static DECLSPEC_NOINLINE void plan_call(struct eval_plan *plan, struct d3dx_preshader *pres, const struct plan_op *op)
 {
-    const struct d3dx_pres_ins *ins = &pres->ins[op->a];
+    const struct d3dx_pres_ins *ins = &pres->ins[op->temp];
     const struct op_info *oi = &pres_op_info[ins->op];
     unsigned int i, j, count = oi->func_all_comps ? ins->component_count : 1;
     double args[ARGS_ARRAY_SIZE], res;
@@ -457,12 +459,12 @@ static DECLSPEC_NOINLINE void plan_call(struct eval_plan *plan, struct d3dx_pres
     for (i = 0; i < oi->input_count; ++i)
         for (j = 0; j < count; ++j)
             args[i * count + j] = plan->regs[plan_operand(plan, &pres->regs, &ins->inputs[i],
-                    ins->scalar_op && !i ? 0 : op->b + j)];
+                    ins->scalar_op && !i ? 0 : op->out + j)];
     res = oi->func(args, ins->component_count);
     if (ins->output.reg.table == PRES_REGTAB_TEMP)
-        plan->regs[plan->temp_base + ins->output.reg.offset + op->b] = (float)res;
+        plan->regs[plan->temp_base + ins->output.reg.offset + op->out] = (float)res;
     else
-        regstore_set_double(&pres->regs, ins->output.reg.table, ins->output.reg.offset + op->b, res);
+        regstore_set_double(&pres->regs, ins->output.reg.table, ins->output.reg.offset + op->out, res);
 }
 
 /* an operation by its own function */

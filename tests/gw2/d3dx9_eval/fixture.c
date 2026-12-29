@@ -325,7 +325,8 @@ static void put_preshader(struct buffer *b, UINT first, UINT outputs)
 
         put_bytes(&literals, &v, sizeof(v));
     }
-    instructions = outputs + rnd(3 * outputs + 4);
+    /* some have more instructions than registers */
+    instructions = outputs + rnd(3 * outputs + 4) + (rnd(8) ? 0 : 60);
     put(&code, instructions);
     for (i = 0; i < instructions; ++i)
     {
@@ -616,35 +617,44 @@ struct set
     D3DXHANDLE block[EFFECTS];
     struct call calls[CALLS];
     UINT call_count, total, depth;
+    const struct d3dx_versions *pool_versions;
 };
 
 static struct set sets[2]; /* the original code's, and the plans' */
 static BOOL original;
 static unsigned int seed, fail_every, callback_every;
 static struct buffer blobs[EFFECTS];
-static struct {unsigned int calls, failures, callbacks, created;} seen;
+static struct {unsigned int calls, failures, callbacks, created, moved;} seen;
+static struct set *creating; /* the set that is adding an effect to its pool */
+static BOOL early, committing; /* a commit with many calls, where the pool grows at first */
+static char moved_in; /* the method whose callback moved the pool's data in this commit */
 
 static void add_effect(struct set *set, UINT i, BOOL pool, UINT manager);
 static void set_parameter(ID3DXEffect *effect, struct set *set, D3DXHANDLE handle, UINT p, UINT how, UINT part);
 static DWORD values[1280]; /* the longest parameter is five structs of three times five matrices */
 
 /* a state manager's callback that uses the effects, the same one in both sets */
-static void callback(struct set *set)
+static void callback(struct set *set, char method)
 {
     unsigned int r = mix(set->total, seed), i, p;
+    BOOL grow = early && committing;
 
-    if (!callback_every || set->depth || r % callback_every)
+    if (!callback_every || set->depth || r % (grow ? 3 : callback_every))
         return;
     ++set->depth;
     ++seen.callbacks;
     r = mix(r, 1);
     i = r % EFFECTS;
-    for (p = 0; p < EFFECTS && set->effect[i] && r & 0x100000; ++p)
+    for (p = 0; p < EFFECTS && set->effect[i] && (grow || r & 0x100000); ++p)
         i = (i + 1) % EFFECTS;
-    if (!set->effect[i])
+    if (!set->effect[i] && (grow || !early))
     {
+        ULONG64 generation = set->pool_versions ? set->pool_versions->generation : 0;
+
         ++seen.created;
         add_effect(set, i, TRUE, r >> 8 & 1);
+        if (committing && set->pool_versions->generation != generation)
+            moved_in = method;
     }
     for (p = r >> 16 & 3; set->effect[i] && p < PARAMS; p += 4)
         set_parameter(set->effect[i], set, shapes[p].name, p, mix(r, p) % 3, mix(r, p + 1));
@@ -663,6 +673,11 @@ static HRESULT record(void *iface, char method, UINT start, UINT count, const vo
         FAIL("seed %u: an operation made more than %u calls", seed, CALLS);
     ++set->call_count;
     ++seen.calls;
+    if (moved_in == method && !set->depth)
+    {
+        ++seen.moved;
+        moved_in = 0;
+    }
     call->who = object == &set->manager ? 'm' : 'd';
     call->method = method;
     call->start = start;
@@ -678,7 +693,7 @@ static HRESULT record(void *iface, char method, UINT start, UINT count, const vo
     }
     i = call->hr;
     if (call->who == 'm')
-        callback(set);
+        callback(set, method);
     return i;
 }
 
@@ -780,6 +795,8 @@ HRESULT __wrap_d3dx_create_param_eval(struct d3dx_parameters_store *parameters, 
 {
     HRESULT hr = __real_d3dx_create_param_eval(parameters, byte_code, size, type, out, versions, skip, skip_count);
 
+    if (creating)
+        creating->pool_versions = versions;
     if (SUCCEEDED(hr) && *out && original)
     {
         (*out)->plan_tried = TRUE;
@@ -805,7 +822,12 @@ void __wrap_d3dx_free_param_eval(struct d3dx_param_eval *peval)
                 ++kinds[plan->sets[i].kind];
             for (i = 0; i < plan->op_count; ++i)
             {
-                ++op_kinds[plan->ops[i].kind];
+                const struct plan_op *op = &plan->ops[i];
+
+                /* the loop reads all three before it looks at the kind */
+                if (max(op->a, max(op->b, op->c)) >= (double *)plan->ranges - plan->regs)
+                    FAIL("an operand of operation %u is outside the plan's registers", i);
+                ++op_kinds[op->kind];
                 ++ops_seen[plan->ops[i].op];
             }
             for (i = 1; i < plan->set_count; ++i)
@@ -829,8 +851,10 @@ static void add_effect(struct set *set, UINT i, BOOL pool, UINT manager)
     HRESULT hr;
 
     original = set == &sets[0];
+    creating = pool ? set : NULL;
     hr = D3DXCreateEffectEx((IDirect3DDevice9 *)&set->device, blobs[i].data, blobs[i].count * sizeof(DWORD), NULL, NULL,
             NULL, 0, pool ? set->pool : NULL, &set->effect[i], NULL);
+    creating = NULL;
     if (hr != D3D_OK)
         FAIL("seed %u: creating effect %u returned %#x", seed, i, (unsigned int)hr);
     set->block[i] = NULL;
@@ -910,13 +934,13 @@ struct step
 
 static HRESULT run_step(struct set *set, const struct step *step)
 {
-    static char names[2][16] __attribute__((aligned(4)));
     ID3DXEffect *effect = set->effect[step->effect], *clone;
-    char *name = names[set - sets] + step->r % 4;
     D3DXHANDLE handle, block;
     HRESULT hr;
+    UINT p;
 
     original = set == &sets[0];
+    early = step->early;
     if (!effect)
     {
         /* with callbacks, at first only the callbacks add to the first effect, so that the pool grows in one */
@@ -928,14 +952,27 @@ static HRESULT run_step(struct set *set, const struct step *step)
     switch (step->op)
     {
         case SET:
-            /* by name at any alignment, or by handle */
+        {
+            /* by name at any alignment, with nothing behind it, or by handle */
+            char *buffer = malloc(step->r % 4 + strlen(shapes[step->p].name) + 1), *name = buffer + step->r % 4;
+
             strcpy(name, shapes[step->p].name);
             handle = step->r & 16 ? name : effect->lpVtbl->GetParameterByName(effect, NULL, name);
             set_parameter(effect, set, handle, step->p, step->how, step->part);
+            free(buffer);
             return set_result;
+        }
         case BEGIN: return effect->lpVtbl->Begin(effect, NULL, step->r % 5 ? D3DXFX_DONOTSAVESTATE : 0);
         case BEGIN_PASS: return effect->lpVtbl->BeginPass(effect, step->r % PASSES);
-        case COMMIT: return effect->lpVtbl->CommitChanges(effect);
+        case COMMIT:
+            /* only between two calls does a plan look whether the pool moved */
+            if ((committing = step->early && callback_every && !(step->r & 7)))
+                for (p = 0; p < NUMERIC; ++p)
+                    set_parameter(effect, set, shapes[p].name, p, step->how, 0);
+            hr = effect->lpVtbl->CommitChanges(effect);
+            committing = FALSE;
+            moved_in = 0;
+            return hr;
         case END_PASS: return effect->lpVtbl->EndPass(effect);
         case END: return effect->lpVtbl->End(effect);
         case RECORD: return effect->lpVtbl->BeginParameterBlock(effect);
@@ -1054,8 +1091,9 @@ int main(int argc, char **argv)
     for (seed = first; seed < first + count; ++seed)
         run_seed(operations);
 
-    printf("gw2 test d3dx9_eval: seeds %u to %u, %u operations each: %u calls, %u failed, %u callbacks, %u effects created in one\n",
-            first, first + count - 1, operations, seen.calls / 2, seen.failures / 2, seen.callbacks / 2, seen.created / 2);
+    printf("gw2 test d3dx9_eval: seeds %u to %u, %u operations each: %u calls, %u failed, %u callbacks, %u effects created in one,"
+            " %u pools moved in a commit with more to come\n",
+            first, first + count - 1, operations, seen.calls / 2, seen.failures / 2, seen.callbacks / 2, seen.created / 2, seen.moved / 2);
     printf("gw2 test d3dx9_eval: %u plans, preshaders: %u pure, %u not, %u overlapped, %u interpreted; %u without a plan;"
             " samplers: %u simple, %u not\n", coverage.plans, coverage.pure, coverage.impure, coverage.overlap,
             coverage.interpreted, coverage.no_plan, coverage.simple, coverage.other);
@@ -1069,7 +1107,7 @@ int main(int argc, char **argv)
         if (!ops_seen[i])
             FAIL("no instruction %s came up", pres_op_info[i].mnem);
     if (!coverage.pure || !coverage.impure || !coverage.overlap || !coverage.interpreted || !coverage.no_plan
-            || !coverage.simple || !coverage.other || !seen.failures || !seen.callbacks || !seen.created)
+            || !coverage.simple || !coverage.other || !seen.failures || !seen.callbacks || !seen.created || !seen.moved)
         FAIL("something above came up zero times");
     printf("gw2 test d3dx9_eval: passed\n");
     return 0;

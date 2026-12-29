@@ -3,12 +3,13 @@
 # for, on Linux x86_64 with gcc and without Wine. fixture.c says how. Lint runs it.
 #
 #   run.sh [<seeds>] [<source folder>]
-#                     under ASan with UBSan, 96 seeds when not named, in four processes. The source
-#                     folder is dlls/d3dx9_36 unless named, for a copy with a deliberate bug
+#                     under ASan with UBSan, 96 seeds when not named, in four processes with the same
+#                     number, rounded up. The source folder is dlls/d3dx9_36 unless named, for a copy
+#                     with a deliberate bug. With few seeds a case may not come up, which fails
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
-seeds=${1:-96}
+seeds=$(((${1:-96} + 3) / 4)) # of each process
 src=${2:-$root/dlls/d3dx9_36}
 work=$(mktemp -d "${TMPDIR:-/tmp}/gw2-d3dx9-eval.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -40,7 +41,7 @@ echo leak:d3dx9_effect_init_from_binary >"$work/leaks"
 export LSAN_OPTIONS=suppressions=$work/leaks:print_suppressions=0
 pids=()
 for i in 0 1 2 3; do
-  "$work/fixture" $((1 + i * (seeds / 4))) $((seeds / 4)) 2500 >"$work/$i.log" 2>&1 &
+  "$work/fixture" $((1 + i * seeds)) "$seeds" 2500 >"$work/$i.log" 2>&1 &
   pids+=($!)
 done
 bad=0

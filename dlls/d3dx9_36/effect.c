@@ -505,18 +505,12 @@ static struct d3dx_pass *get_valid_pass(struct d3dx_effect *effect, D3DXHANDLE p
     return NULL;
 }
 
-/* !strncmp(magic_string, parameter_magic_string, 4), which was a call into ucrtbase in every setter.
- * A handle can be a name too, so an unaligned one is read a byte at a time, as far as it matches. */
+/* gw2 (docs/gw2/adr/0036): !strncmp(handle, parameter_magic_string, 4), which was a call into ucrtbase in
+ * every setter. A handle can be a shorter name too, so this reads no further than it matches. */
 static FORCEINLINE BOOL is_parameter_handle(D3DXHANDLE handle)
 {
-    DWORD value, magic;
-
-    if ((ULONG_PTR)handle & 3)
-        return handle[0] == parameter_magic_string[0] && handle[1] == parameter_magic_string[1]
-                && handle[2] == parameter_magic_string[2] && handle[3] == parameter_magic_string[3];
-    __builtin_memcpy(&value, handle, sizeof(value));
-    __builtin_memcpy(&magic, parameter_magic_string, sizeof(magic));
-    return value == magic;
+    return handle[0] == parameter_magic_string[0] && handle[1] == parameter_magic_string[1]
+            && handle[2] == parameter_magic_string[2] && handle[3] == parameter_magic_string[3];
 }
 
 static FORCEINLINE struct d3dx_parameter *get_valid_parameter(struct d3dx_effect *effect, D3DXHANDLE parameter)
@@ -1596,8 +1590,8 @@ static HRESULT d3dx_set_shader_const_state(struct d3dx_effect *effect, enum SHAD
 static HRESULT d3dx9_apply_state(struct d3dx_effect *effect, struct d3dx_pass *pass,
         struct d3dx_state *state, unsigned int parent_index, BOOL update_all);
 
-/* Whether the states of a shader's samplers are constants or come from textures and other objects:
- * then a commit has none to set until an object changes. */
+/* gw2 (docs/gw2/adr/0036): whether the states of a shader's samplers are constants or come from textures
+ * and other objects: then a commit has none to set until an object changes. */
 static BOOL has_simple_samplers(struct d3dx_param_eval *peval)
 {
     unsigned int i, j, k;

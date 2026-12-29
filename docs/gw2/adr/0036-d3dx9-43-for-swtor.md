@@ -105,7 +105,7 @@ each call of the state manager, which could have created that effect.
 **It has not run in the game.** In a benchmark on my M5 Max, a made-up frame of 3,778 draws, the effect
 calls took 1.16 ms instead of 1.77 with warm caches and 1.50 instead of 2.45 with cold ones (medians).
 That was the build before I added two checks, for a register that a parameter shares with the
-preshader and for the pool moving during a call. What it saves in the game is still to be measured.
+preshader and for the pool moving during a call, and compared a handle a byte at a time. What it saves in the game is still to be measured.
 
 ## What equal sets can change for a program
 
