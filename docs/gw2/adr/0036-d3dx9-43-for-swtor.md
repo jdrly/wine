@@ -1,7 +1,7 @@
 # d3dx9_43.dll is a fourth file of mine, for SWTOR on Mac
 
 Decided 2026-12-24. Status: accepted. Amended 2026-12-25 with the scene scale
-and 2026-12-29 with the prepared evaluation and the batched state manager.
+and 2026-12-29 with the prepared evaluation, the batched state manager and the fixes to Wine's own code.
 
 SWTOR draws through D3DX9 effects, Wine's `d3dx9_43.dll`. It sets an effect's parameters again in each
 effect phase, also those that hold the value already, and at each commit Wine reruns the preshaders
@@ -155,6 +155,23 @@ code is in the X64 range of the code map, and both gates pass against a build of
 the benchmark above, an earlier version with the x64 code in a module of its own took the frame from 1.16 to
 1.02 ms with warm caches and from 1.50 to 1.37 with cold ones.
 
+## Fixes to Wine's own code
+
+The test for the two parts above had to leave out some of the sanitizers' checks, since Wine's own code
+failed them. These bugs are in the engine's file too, and I fixed them in mine, so the test leaves out nothing:
+
+- a vector of floats or integers in fewer boolean registers than it has components wrote past the end of the
+  register table. A matrix there lost the part of its last row that has registers,
+- a preshader without a literal section failed an assertion, and one with an empty section copied 0 bytes to null,
+- an effect never freed its copy of its file, nor the names of the constants to skip. Each clone has a copy too,
+- a pass that sets one register from a shorter value (`VertexShaderConstant1[1] = 3.0f`) sent what was on the
+  stack for the rest. Wine's own test found garbage there on native as well. It is 0 now,
+- a value of 4 bytes in a parameter block put the next record, with its pointers, at an address that isn't
+  aligned for them, and `CloneEffect` took an address in a null pool. Both worked, but C leaves them undefined.
+
+A pass that sets several registers still sends only the first vector and zeros for the others. That looks like
+a bug, but native does it, and Wine's test holds it to that (`test_effect_states`).
+
 ## What equal sets can change for a program
 
 A parameter set to its own value isn't uploaded again at the next commit. A program can see that when
@@ -197,7 +214,8 @@ had this on for the game since 0.1.11.
   cloned, share pools that grow, record and apply parameter blocks, and some of the calls fail or set
   parameters from a callback. For the batches Linux runs the x64 code as it is. Only the set with plans has
   them, the callbacks also replace the state manager and begin and commit passes, and before each batch the
-  constants are evaluated twice and have to stay the same.
+  constants are evaluated twice and have to stay the same. Before the random effects it runs a small one for each
+  bug of Wine's under "Fixes to Wine's own code".
 - No test here draws anything or measures time. How much it saves in the game on this engine is a
   measurement on a Mac.
 

@@ -3,6 +3,9 @@
  * builds effect.c, preshader.c, shader.c and swtor_batch_x64.c with gcc for Linux.
  *
  *   fixture <first seed> <seeds> <operations>
+ *   fixture <case>
+ *
+ * A case is a small effect for one bug of Wine's own code (docs/gw2/adr/0036).
  *
  * Each seed makes eight effects from random parameters, shaders, preshaders and samplers, some of them
  * in a pool, and makes the same random calls on two sets of them. The evaluators of the first set get no
@@ -394,9 +397,8 @@ static void put_shader(struct buffer *b, BOOL vs, UINT samplers)
                 : c->shape->type == D3DXPT_BOOL ? D3DXRS_BOOL : D3DXRS_FLOAT4;
         c->other_class = !rnd(3);
         c->count = register_count(c->shape, c->set, c->other_class);
-        /* fewer registers than the parameter fills. Not for a vector of booleans: Wine writes past the table */
-        if (c->count > 1 && !rnd(4) && (c->set != D3DXRS_BOOL || (!c->shape->elements && c->shape->class >= D3DXPC_MATRIX_ROWS
-                && c->shape->class <= D3DXPC_MATRIX_COLUMNS)))
+        /* fewer registers than the parameter fills */
+        if (c->count > 1 && !rnd(4))
             c->count -= 1 + rnd(c->count - 1);
         c->index = next[c->set];
         if (c->set == D3DXRS_FLOAT4 && outputs && !overlap && c->index < first + outputs && c->index + c->count > first)
@@ -455,7 +457,7 @@ static UINT put_typedef(struct buffer *b, const struct shape *s)
     return start;
 }
 
-enum {VERTEX_SHADER = 0x92, PIXEL_SHADER = 0x93, TEXTURE = 0xa4, ADDRESS_U = 0xa5}; /* in effect.c's state_table */
+enum {VERTEX_SHADER = 0x92, PIXEL_SHADER = 0x93, VERTEX_CONSTANT = 0x98, TEXTURE = 0xa4, ADDRESS_U = 0xa5}; /* in effect.c's state_table */
 #define PASSES 3
 #define SAMPLERS 2
 
@@ -1254,6 +1256,199 @@ static void run_seed(unsigned int operations)
     }
 }
 
+/* ---- the cases */
+
+#define CASE_FLOATS 9
+
+/* A pass that sets a vertex shader with the constant c, or without one sets the value to a state. */
+struct small
+{
+    struct shape param; /* of floats, all 1 */
+    struct constant c;
+    BOOL preshader; /* moves c0 to oc0 and has no literals */
+    UINT state;
+    const char *skip;
+};
+
+static void make_small(struct buffer *b, const struct small *small)
+{
+    static const struct shape texture = {D3DXPC_OBJECT, D3DXPT_TEXTURE, 0, 0, 0, 0, "t"}, vertex = {D3DXPC_OBJECT, D3DXPT_VERTEXSHADER};
+    static const DWORD move[] = {1, 0x10000004, 1, 0, 2, 0, 0, 4, 0};
+    static const float ones[16] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    static struct buffer body, shader, preshader, code;
+    UINT type, value, texture_type, texture_value, state_type, state_value;
+
+    body.count = shader.count = preshader.count = code.count = b->count = 0;
+    put(&body, 0);
+    type = put_typedef(&body, &small->param);
+    value = put_bytes(&body, ones, shape_bytes(&small->param));
+    texture_type = put_typedef(&body, &texture);
+    texture_value = put(&body, 1);
+    state_type = small->state ? type : put_typedef(&body, &vertex);
+    state_value = small->state ? value : put(&body, 2);
+
+    if (small->preshader)
+    {
+        put(&preshader, 0x46580201);
+        put_constant_table(&preshader, 0x46580201, &small->c, 1);
+        put_bytes(&code, move, sizeof(move));
+        put_comment(&preshader, MAKEFOURCC('F', 'X', 'L', 'C'), &code);
+    }
+    if (!small->state)
+    {
+        put(&shader, D3DVS_VERSION(3, 0));
+        if (small->preshader)
+            put_comment(&shader, MAKEFOURCC('P', 'R', 'E', 'S'), &preshader);
+        put_constant_table(&shader, D3DVS_VERSION(3, 0), &small->c, !small->preshader);
+        put(&shader, D3DSIO_END);
+    }
+
+    put(b, 0xfeff0901);
+    put(b, body.count * sizeof(DWORD));
+    put_bytes(b, body.data, body.count * sizeof(DWORD));
+    {
+        const DWORD rest[] = {2, 1, 1, 3, /* parameters, techniques, shaders, objects */
+                type, value, 0, 0, texture_type, texture_value, 0, 0,
+                0, 0, 1, /* the technique */
+                0, 0, 1, small->state ? small->state : VERTEX_SHADER, 0, state_type, state_value, /* its pass */
+                0, !small->state}; /* strings, resources */
+        const DWORD resource[] = {0, 0, ~0u, 0, 0, shader.count * sizeof(DWORD)};
+
+        put_bytes(b, rest, sizeof(rest));
+        if (!small->state)
+        {
+            put_bytes(b, resource, sizeof(resource));
+            put_bytes(b, shader.data, shader.count * sizeof(DWORD));
+        }
+    }
+}
+
+static ID3DXEffect *create_small(struct set *set, const struct small *small)
+{
+    ID3DXEffect *effect;
+    HRESULT hr;
+
+    make_small(&blobs[0], small);
+    hr = D3DXCreateEffectEx((IDirect3DDevice9 *)&set->device, blobs[0].data, blobs[0].count * sizeof(DWORD), NULL, NULL,
+            small->skip, 0, NULL, &effect, NULL);
+    if (hr != D3D_OK)
+        FAIL("creating the effect returned %#x", (unsigned int)hr);
+    return effect;
+}
+
+static UINT uploaded_start, uploaded_count;
+static DWORD uploaded[4 * CASE_FLOATS];
+static HRESULT WINAPI keep_floats(void *iface, UINT start, const float *data, UINT count)
+{
+    uploaded_start = start;
+    memcpy(uploaded, data, (uploaded_count = 4 * count) * sizeof(DWORD));
+    return D3D_OK;
+}
+static HRESULT WINAPI keep_bools(void *iface, UINT start, const BOOL *data, UINT count)
+{
+    uploaded_start = start;
+    memcpy(uploaded, data, (uploaded_count = count) * sizeof(DWORD));
+    return D3D_OK;
+}
+
+/* The pass has to upload these numbers from register 0 on. */
+static void check_upload(struct set *set, const struct small *small, const DWORD *expected, UINT count)
+{
+    ID3DXEffect *effect = create_small(set, small);
+    UINT i;
+
+    uploaded_count = 0;
+    if (effect->lpVtbl->Begin(effect, NULL, D3DXFX_DONOTSAVESTATE) != D3D_OK || effect->lpVtbl->BeginPass(effect, 0) != D3D_OK)
+        FAIL("the pass didn't begin");
+    if (uploaded_start || uploaded_count != count)
+        FAIL("%u numbers from register %u went up, not %u from 0", uploaded_count, uploaded_start, count);
+    for (i = 0; i < count; ++i)
+        if (uploaded[i] != expected[i])
+            FAIL("number %u of %u is %#x, not %#x", i, count, (unsigned int)uploaded[i], (unsigned int)expected[i]);
+    effect->lpVtbl->EndPass(effect);
+    effect->lpVtbl->End(effect);
+    effect->lpVtbl->Release(effect);
+}
+
+#define ONE 0x3f800000
+#define FLOATS(class, rows, columns, elements) {class, D3DXPT_FLOAT, rows, columns, elements, 0, "p"}
+
+static int run_case(const char *name)
+{
+    static const struct shape scalar = FLOATS(D3DXPC_SCALAR, 1, 1, 0), nine = FLOATS(D3DXPC_SCALAR, 1, 1, 9),
+            vector = FLOATS(D3DXPC_VECTOR, 1, 4, 0), vectors = FLOATS(D3DXPC_VECTOR, 1, 4, 2),
+            shorter = FLOATS(D3DXPC_VECTOR, 1, 3, 2), matrix = FLOATS(D3DXPC_MATRIX_ROWS, 2, 2, 0);
+    static const DWORD bools[] = {1, 1, 1, 1, 1, 1}, first[12] = {ONE}, first_vector[12] = {ONE, ONE, ONE, ONE},
+            all[4] = {ONE, ONE, ONE, ONE};
+    void **vtbl;
+    UINT i;
+
+    for (i = 0; i < 2; ++i)
+    {
+        struct set *set = &sets[i];
+        ID3DXEffect *effect, *clone;
+        D3DXHANDLE block;
+
+        original = !i;
+        init_set(set);
+        vtbl = (void **)set->device.vtbl;
+        vtbl[offsetof(IDirect3DDevice9Vtbl, SetVertexShaderConstantF) / sizeof(void *)] = keep_floats;
+        vtbl[offsetof(IDirect3DDevice9Vtbl, SetVertexShaderConstantB) / sizeof(void *)] = keep_bools;
+
+        if (!strcmp(name, "bool-vector")) /* floats in fewer boolean registers than they have components */
+        {
+            check_upload(set, &(struct small){vector, {&vector, D3DXRS_BOOL, 0, 2}}, bools, 2);
+            check_upload(set, &(struct small){vectors, {&vectors, D3DXRS_BOOL, 0, 6}}, bools, 6);
+            check_upload(set, &(struct small){vectors, {&shorter, D3DXRS_BOOL, 0, 6}}, bools, 6);
+        }
+        else if (!strcmp(name, "bool-matrix")) /* the registers end within a row */
+            check_upload(set, &(struct small){matrix, {&matrix, D3DXRS_BOOL, 0, 3}}, bools, 3);
+        else if (!strcmp(name, "no-literals"))
+            check_upload(set, &(struct small){vector, {&vector, D3DXRS_FLOAT4, 0, 1}, TRUE}, all, 4);
+        else if (!strcmp(name, "constant-state")) /* native only sets the first vector of a longer value */
+        {
+            check_upload(set, &(struct small){scalar, .state = VERTEX_CONSTANT}, first, 4);
+            check_upload(set, &(struct small){vectors, .state = VERTEX_CONSTANT}, first_vector, 8);
+            check_upload(set, &(struct small){nine, .state = VERTEX_CONSTANT}, first_vector, 12);
+        }
+        else if (!strcmp(name, "source-leak"))
+        {
+            effect = create_small(set, &(struct small){scalar, .state = VERTEX_CONSTANT, .skip = "none"});
+            effect->lpVtbl->Release(effect);
+        }
+        else if (!strcmp(name, "clone-without-pool"))
+        {
+            effect = create_small(set, &(struct small){scalar, .state = VERTEX_CONSTANT});
+            if (effect->lpVtbl->CloneEffect(effect, (IDirect3DDevice9 *)&set->device, &clone) != D3D_OK)
+                FAIL("CloneEffect");
+            clone->lpVtbl->Release(clone);
+            effect->lpVtbl->Release(effect);
+        }
+        else if (!strcmp(name, "parameter-block")) /* a pointer after a value of 4 bytes */
+        {
+            IDirect3DBaseTexture9 *texture = NULL;
+            float f = 0;
+
+            effect = create_small(set, &(struct small){scalar, .state = VERTEX_CONSTANT});
+            effect->lpVtbl->BeginParameterBlock(effect);
+            effect->lpVtbl->SetFloat(effect, "p", 2.0f);
+            effect->lpVtbl->SetTexture(effect, "t", (IDirect3DBaseTexture9 *)&set->textures[0]);
+            block = effect->lpVtbl->EndParameterBlock(effect);
+            if (effect->lpVtbl->ApplyParameterBlock(effect, block) != D3D_OK
+                    || effect->lpVtbl->GetFloat(effect, "p", &f) != D3D_OK || f != 2.0f
+                    || effect->lpVtbl->GetTexture(effect, "t", &texture) != D3D_OK || texture != (void *)&set->textures[0])
+                FAIL("the block didn't set its parameters");
+            effect->lpVtbl->DeleteParameterBlock(effect, block);
+            effect->lpVtbl->Release(effect);
+        }
+        else
+            FAIL("no case has this name");
+        set->pool->lpVtbl->Release(set->pool);
+    }
+    printf("ok %s\n", name);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
 #define METHOD(name) offsetof(ID3DXEffectStateManagerVtbl, name)
@@ -1262,9 +1457,11 @@ int main(int argc, char **argv)
             METHOD(SetPixelShaderConstantI), METHOD(SetPixelShaderConstantB), METHOD(SetTexture), METHOD(SetSamplerState)};
     unsigned int first, count, operations, i;
 
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc == 2)
+        return run_case(argv[1]);
     if (argc != 4)
         return 2;
-    setvbuf(stdout, NULL, _IONBF, 0);
     first = atoi(argv[1]);
     count = atoi(argv[2]);
     operations = atoi(argv[3]);
