@@ -4,6 +4,7 @@ Decided 2026-11-30. Status: accepted.
 
 Changed on 2026-12-23 by ADR 0029: a window that asks again for the rect the driver has just
 corrected leaves the Space, and `MonitorBelowHousing` is a second registry option.
+Changed on 2026-12-29: in the Space the pointer looks through macOS's own invisible windows.
 
 SWTOR on Mac's Mac driver can move the game's borderless window that covers one screen into a
 fullscreen Space of its own, so Cmd-Tab, Mission Control and Space swipes treat it as a Mac game
@@ -59,6 +60,29 @@ program.
     `windowDidResize:` posts it.
   - SWTOR's last hunk in `windowDidResize:` is left out: the two early returns before it leave
     `nfsOwnsFrame` false there.
+
+## The pointer at the top of the Space
+
+macOS keeps a window of its own along the top of a fullscreen Space, also when the menu bar can't drop
+down. The driver took the topmost window for the one under the pointer. In about the top 5% of the screen
+that was no Wine window, so the arrow replaced the game's cursor, and a cursor hidden there got no relative
+mode (ADR 0035). I take the window's class, `NSToolbarFullScreenWindow`, from AppKit's known behaviour. No
+log names it yet.
+
+Now `wineWindowUnderPoint:` looks through such windows to the game's. `nativefs_pointer.h` has the decision:
+
+- Only in the driver's Space, for the active application, with a fullscreen Wine window at that point, and
+  with no menu, drag or modal window. The driver's Space hides the menu bar for good. In a Space the player
+  opens for another window the bar can drop down, so nothing changes there or on the desktop.
+- Of this process's windows, it looks through AppKit's, but not a panel, a sheet, the key window or one as
+  high as a menu.
+- Of other processes' windows, it looks through one with opacity 0 and the window server's own. A window of
+  another application still gets the arrow.
+
+It only decides which window the cursor belongs to. A click still goes to the window macOS gives it to.
+
+When the application asks to become active and isn't a second later, `warn+nativefs` says which one is in
+front, since an inactive game doesn't enter its Space.
 
 ## GW2's two fullscreen modes against the decision
 

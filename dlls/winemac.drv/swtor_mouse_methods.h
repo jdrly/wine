@@ -20,15 +20,20 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+    WINE_DECLARE_DEBUG_CHANNEL(rawmouse);
+
     static bool swtor_mouse_relative;        /* relative mode is on; other threads read it */
     static int swtor_mouse_queued;           /* SetCursorPos calls the main thread hasn't taken yet */
     static CGPoint swtor_mouse_position;     /* the Windows cursor in relative mode, y down, in points */
-    static struct swtor_mouse_look swtor_mouse_look;     /* the movement not sent yet */
+    static struct swtor_mouse swtor_mouse;   /* the movement not sent yet and its generation */
     static HWND swtor_mouse_hwnd;            /* the window it is for */
     static NSTimeInterval swtor_mouse_time;  /* its last event's timestamp */
-    static BOOL swtor_mouse_timer;           /* a swtorMouseSendDue is on its way */
     static CGPoint swtor_mouse_before_warp;
     static CGPoint swtor_mouse_warped;       /* how far warps moved the cursor since the last mouse move */
+    /* for warn+rawmouse, since its last line about a look */
+    static unsigned int swtor_mouse_clips;   /* changes of the cursor clip */
+    static unsigned int swtor_mouse_capture_us;  /* the longest macdrv_set_mouse_capture_window; any thread */
+    static const char* swtor_mouse_refused;  /* why a hidden cursor has no relative mode, once said */
 
     - (CGPoint) swtorMouseLocation
     {
@@ -48,22 +53,49 @@
         swtor_mouse_warped.y += pos.y - swtor_mouse_before_warp.y;
     }
 
-    /* The event tap's clipping has the mouse and the cursor apart itself. */
+    /* Why there is no relative mode now, or NULL when there should be. */
+    - (const char*) swtorMouseRefusal
+    {
+        if (!clientWantsCursorHidden) return "cursor shown";
+        if (!lastTargetWindow) return "no window under the pointer";
+        if (![NSApp isActive]) return "application inactive";
+        if (![lastTargetWindow isVisible]) return "window hidden";
+        if (![lastTargetWindow isOnActiveSpace]) return "window on another Space";
+        if ([windowsBeingDragged count]) return "window dragged";
+        /* The event tap's clipping has the mouse and the cursor apart itself. */
+        if (self.clippingCursor && [clipCursorHandler isKindOfClass:[WineEventTapClipCursorHandler class]])
+            return "event tap clips the cursor";
+        return NULL;
+    }
+
     - (BOOL) swtorMouseWantsRelative
     {
-        return clientWantsCursorHidden && lastTargetWindow && [NSApp isActive] &&
-               [lastTargetWindow isVisible] && [lastTargetWindow isOnActiveSpace] &&
-               ![windowsBeingDragged count] &&
-               !(self.clippingCursor && [clipCursorHandler isKindOfClass:[WineEventTapClipCursorHandler class]]);
+        return ![self swtorMouseRefusal];
+    }
+
+    - (void) swtorMouseSayRefused:(const char*)why error:(CGError)error
+    {
+        if (why == swtor_mouse_refused) return;
+        swtor_mouse_refused = why;
+        WARN_(rawmouse)("no relative mode: %s, error %d, win %p, capture %p, skipped %d %s\n", why, error,
+                        lastTargetWindow.hwnd, mouseCaptureWindow.hwnd, nfs_pointer_skipped,
+                        nfs_pointer_skipped_name);
     }
 
     - (void) swtorMouseBegin
     {
-        if (CGAssociateMouseAndMouseCursorPosition(false) != kCGErrorSuccess) return;
+        CGError error = CGAssociateMouseAndMouseCursorPosition(false);
+
+        if (error != kCGErrorSuccess)
+        {
+            [self swtorMouseSayRefused:"the mouse stays with the cursor" error:error];
+            return;
+        }
 
         TRACE("relative mode begins\n");
+        swtor_mouse_refused = NULL;
         swtor_mouse_position = [self swtorMouseLocation];
-        memset(&swtor_mouse_look, 0, sizeof(swtor_mouse_look));
+        swtor_mouse_begin(&swtor_mouse);
         __atomic_store_n(&swtor_mouse_relative, true, __ATOMIC_SEQ_CST);
     }
 
@@ -77,7 +109,7 @@
         int x, y;
 
         if (!swtor_mouse_relative) return;
-        if (!swtor_mouse_take_move(&swtor_mouse_look, [[NSProcessInfo processInfo] systemUptime], &x, &y)) return;
+        if (!swtor_mouse_take_move(&swtor_mouse.look, [[NSProcessInfo processInfo] systemUptime], &x, &y)) return;
 
         if (self.clippingCursor)
             bounds = clipCursorHandler.cursorClipRect;
@@ -103,32 +135,57 @@
     /* Sends the movement if it is due, and otherwise comes back when the hold is over. */
     - (void) swtorMouseSendDue
     {
-        NSTimeInterval now = [[NSProcessInfo processInfo] systemUptime];
-        double left;
+        unsigned int generation = swtor_mouse.generation;
+        double wait;
 
         if (!swtor_mouse_relative) return;
-        if (swtor_mouse_due(&swtor_mouse_look, __atomic_load_n(&swtor_mouse_queued, __ATOMIC_SEQ_CST), now))
-        {
+        if (swtor_mouse_send_now(&swtor_mouse, __atomic_load_n(&swtor_mouse_queued, __ATOMIC_SEQ_CST),
+                                 [[NSProcessInfo processInfo] systemUptime], &wait))
             [self swtorMouseSend];
-            return;
-        }
+        else if (wait)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (swtor_mouse_timer_fired(&swtor_mouse, generation)) [self swtorMouseSendDue];
+            });
+    }
 
-        /* a queued SetCursorPos sends the rest itself, so it needs no timer */
-        left = swtor_mouse_hold_left(&swtor_mouse_look, now);
-        if (left <= 0 || swtor_mouse_timer) return;
-        swtor_mouse_timer = TRUE;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(left * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            swtor_mouse_timer = FALSE;
-            if (fabs(swtor_mouse_look.sum_x) >= 1 || fabs(swtor_mouse_look.sum_y) >= 1)
-                [self swtorMouseSendDue];
-        });
+    /* Ahead of a button's release. A second move before the game has re-centred would count the first one
+       again and twitch the camera, so that one stays held while another button is down, and the last
+       button's release drops it. */
+    - (void) swtorMouseRelease:(BOOL)last
+    {
+        if (!swtor_mouse_relative) return;
+        if (swtor_mouse_release_sends(&swtor_mouse, __atomic_load_n(&swtor_mouse_queued, __ATOMIC_SEQ_CST)))
+            [self swtorMouseSend];
+        if (last) swtor_mouse_released(&swtor_mouse);
+    }
+
+    /* One line for a look, at its end or when it seems to have lost an axis. */
+    - (void) swtorMouseSay:(const char*)what why:(const char*)why error:(CGError)error
+    {
+        const struct swtor_mouse_log* log = &swtor_mouse.look.log;
+
+        if (!WARN_ON(rawmouse)) return;
+        WARN_(rawmouse)("%s: %s, error %d, win %p, active Space %d, capture %p, got %.1f,%.1f sent %ld,%ld "
+                        "held %.1f,%.1f dropped %.1f,%.1f, %u moves %u sends %u SetCursorPos, slowest %.1f ms, "
+                        "lost axis %u, clips %u, capture call %.1f ms, skipped %d %s\n",
+                        what, why, error, lastTargetWindow.hwnd, [lastTargetWindow isOnActiveSpace],
+                        mouseCaptureWindow.hwnd,
+                        log->got_x, log->got_y, log->sent_x, log->sent_y, swtor_mouse.look.sum_x,
+                        swtor_mouse.look.sum_y, log->dropped_x, log->dropped_y, log->moves, log->sends,
+                        log->recentres, log->slowest * 1000, log->locks, swtor_mouse_clips,
+                        __atomic_load_n(&swtor_mouse_capture_us, __ATOMIC_SEQ_CST) / 1000.0, nfs_pointer_skipped,
+                        nfs_pointer_skipped_name);
     }
 
     /* Gives the pointer back, where the Windows cursor is. Safe to call at any time. */
     - (void) swtorMouseEnd
     {
+        const char* why;
+        CGError error;
+
         if (!swtor_mouse_relative) return;
+        why = [self swtorMouseRefusal];
 
         TRACE("relative mode ends\n");
         /* ahead of the warp, which goes where this move leaves the Windows cursor */
@@ -139,16 +196,21 @@
         if (CGWarpMouseCursorPosition(swtor_mouse_position) == kCGErrorSuccess)
             [self swtorMouseDidWarp:swtor_mouse_position];
         CGSetLocalEventsSuppressionInterval(0.25);
-        CGAssociateMouseAndMouseCursorPosition(true);
+        error = CGAssociateMouseAndMouseCursorPosition(true);
         lastSetCursorPositionTime = [[NSProcessInfo processInfo] systemUptime];
         forceNextMouseMoveAbsolute = TRUE;
+        swtor_mouse_next_generation(&swtor_mouse);
         /* after the warp, so that a thread that reads it finds the cursor in place */
         __atomic_store_n(&swtor_mouse_relative, false, __ATOMIC_SEQ_CST);
+
+        [self swtorMouseSay:"look ends" why:why ? why : "clip, menu or window change" error:error];
+        swtor_mouse_clips = 0;
+        __atomic_store_n(&swtor_mouse_capture_us, 0, __ATOMIC_SEQ_CST);
     }
 
     - (void) swtorMouseUpdate
     {
-        BOOL want;
+        const char* why;
 
         /* A warp brings the pointer over a window without a mouse move, so the program can hide the
            cursor before the driver knows the window. */
@@ -156,9 +218,15 @@
             (lastTargetWindow = [self wineWindowUnderPoint:[NSEvent mouseLocation]]))
             [self updateCursorLocationAssistance];
 
-        want = [self swtorMouseWantsRelative];
-        if (want && !swtor_mouse_relative) [self swtorMouseBegin];
-        else if (!want) [self swtorMouseEnd];
+        why = [self swtorMouseRefusal];
+        if (!why)
+        {
+            if (!swtor_mouse_relative) [self swtorMouseBegin];
+            return;
+        }
+        [self swtorMouseEnd];
+        if (clientWantsCursorHidden) [self swtorMouseSayRefused:why error:kCGErrorSuccess];
+        else swtor_mouse_refused = NULL;
     }
 
     /* The window went to another Space while the application stays active. The button's release goes
@@ -201,18 +269,21 @@
     }
 
     /* setCursorPosition: in relative mode. The server has the position already, and the Mac's cursor
-       goes there when the mode ends. What the mouse moved since the last move goes out from there. */
-    - (BOOL) swtorMouseTakesPosition:(CGPoint)pos
+       goes there when the mode ends. What the mouse moved since the last move goes out from there, unless
+       the call is from an earlier look. */
+    - (BOOL) swtorMouseTakesPosition:(CGPoint)pos generation:(unsigned int)generation
     {
         if (!swtor_mouse_relative) return FALSE;
         swtor_mouse_position = pos;
-        /* with another call queued behind this one, the server's position is already that one's */
-        if (__atomic_load_n(&swtor_mouse_queued, __ATOMIC_SEQ_CST) <= 1)
-        {
-            swtor_mouse_recentred(&swtor_mouse_look);
+        if (swtor_mouse_position_taken(&swtor_mouse, generation, __atomic_load_n(&swtor_mouse_queued, __ATOMIC_SEQ_CST),
+                                       [[NSProcessInfo processInfo] systemUptime]))
             [self swtorMouseSend];
-        }
         return TRUE;
+    }
+
+    - (BOOL) swtorMouseTakesPosition:(CGPoint)pos
+    {
+        return [self swtorMouseTakesPosition:pos generation:swtor_mouse.generation];
     }
 
     /* handleMouseMove: in relative mode. Returns TRUE when the move is dealt with here. */
@@ -239,8 +310,9 @@
         window = mouseCaptureWindow ? mouseCaptureWindow : lastTargetWindow;
         swtor_mouse_hwnd = macdrv_get_window_hwnd(window);
         swtor_mouse_time = [event timestamp];
-        swtor_mouse_add_move(&swtor_mouse_look, [event deltaX] - warped.x, [event deltaY] - warped.y,
-                             retina_on ? 2 : 1, gcmouse_scale);
+        if (swtor_mouse_add_move(&swtor_mouse.look, [event deltaX] - warped.x, [event deltaY] - warped.y,
+                                 retina_on ? 2 : 1, gcmouse_scale))
+            [self swtorMouseSay:"look goes on" why:"moves on one axis only" error:kCGErrorSuccess];
         [self swtorMouseSendDue];
         [self updateCursor:FALSE];
         return TRUE;
@@ -273,18 +345,41 @@
        the cursor. */
     static BOOL swtor_mouse_queue_position(CGPoint pos)
     {
+        /* first, so that a look which begins just now doesn't take a call from before it */
+        unsigned int generation = __atomic_load_n(&swtor_mouse.generation, __ATOMIC_SEQ_CST);
+
         if (!__atomic_load_n(&swtor_mouse_relative, __ATOMIC_SEQ_CST)) return FALSE;
 
         __atomic_add_fetch(&swtor_mouse_queued, 1, __ATOMIC_SEQ_CST);
         OnMainThreadAsync(^{
+            WineApplicationController* controller = [WineApplicationController sharedController];
+            CGPoint point = cgpoint_mac_from_win(pos);
+
             @try
             {
-                [[WineApplicationController sharedController] setCursorPosition:cgpoint_mac_from_win(pos)];
+                if (![controller swtorMouseTakesPosition:point generation:generation])
+                    [controller setCursorPosition:point];
             }
             @finally
             {
                 __atomic_sub_fetch(&swtor_mouse_queued, 1, __ATOMIC_SEQ_CST);
             }
+            /* It answered nothing, but the count may have kept back a move that is due without it. */
+            if (generation != swtor_mouse.generation) [controller swtorMouseSendDue];
         });
         return TRUE;
+    }
+
+    static double swtor_mouse_seconds(void)
+    {
+        return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+    }
+
+    /* macdrv_set_mouse_capture_window on the calling thread, which waits for the main thread there */
+    static void swtor_mouse_capture_took(double seconds)
+    {
+        unsigned int us = seconds * 1e6;
+
+        if (us > __atomic_load_n(&swtor_mouse_capture_us, __ATOMIC_SEQ_CST))
+            __atomic_store_n(&swtor_mouse_capture_us, us, __ATOMIC_SEQ_CST);
     }

@@ -8,8 +8,8 @@
  * holds the Mac's cursor still while the program hides it and sends the mouse's own movement.
  *
  * This header has the arithmetic, without a Wine or Cocoa type, so tests/gw2/native/mouse_scale.c
- * builds it into a native test, and what mouse.c, cocoa_app.m and macdrv_main.c share. The Cocoa side
- * is in swtor_mouse_methods.h.
+ * and mouse_replay.c build it into native tests, and what mouse.c, cocoa_app.m and macdrv_main.c share.
+ * The Cocoa side is in swtor_mouse_methods.h.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -47,6 +47,21 @@ extern bool macdrv_swtor_mouse_keeps_position(void);
    SetCursorPos answers those. So I hold nothing until one has followed a move. */
 #define SWTOR_MOUSE_HOLD_MAX 0.05
 
+/* What a look did, for warn+rawmouse. What came in is what went out, what is held and what was dropped. */
+struct swtor_mouse_log
+{
+    double got_x, got_y;          /* pixels from the mouse */
+    long   sent_x, sent_y;
+    double dropped_x, dropped_y;  /* not sent by the last button's release */
+    unsigned int moves, sends, recentres;
+    double slowest;               /* the longest wait of a move for its SetCursorPos, in seconds */
+    unsigned int run_x, run_y;    /* the moves in a row on one axis only, up to now */
+    unsigned int locks;           /* the runs that got to SWTOR_MOUSE_LOCK_RUN */
+};
+
+/* This many moves in a row of 2 points or more on one axis and none on the other look like a lost axis */
+#define SWTOR_MOUSE_LOCK_RUN 20
+
 struct swtor_mouse_look
 {
     double sum_x, sum_y;  /* pixels not sent yet, fractions included */
@@ -54,15 +69,25 @@ struct swtor_mouse_look
     bool   moved;         /* a move went out since the mode began or a button went down */
     bool   recentring;    /* a SetCursorPos followed one, so the next move waits for the next call */
     bool   waiting;       /* a move went out while recentring, and no SetCursorPos since */
+    struct swtor_mouse_log log;
 };
 
 /* Adds one mouse event's deltas (points, y down) to the sums, in Windows pixels and times
-   WINE_MACDRV_MOUSE_SCALE. <pixels> is the Windows pixels in a point. */
-static inline void swtor_mouse_add_move(struct swtor_mouse_look *look, double delta_x, double delta_y,
+   WINE_MACDRV_MOUSE_SCALE. <pixels> is the Windows pixels in a point. Returns true when this look seems to
+   have lost an axis, once a look. */
+static inline bool swtor_mouse_add_move(struct swtor_mouse_look *look, double delta_x, double delta_y,
                                         double pixels, double scale)
 {
     /* gcmouse_add_movement takes GameController's y axis, which points up */
     gcmouse_add_movement(&look->sum_x, &look->sum_y, delta_x * pixels, -delta_y * pixels, scale);
+
+    look->log.moves++;
+    look->log.got_x += delta_x * pixels * scale;
+    look->log.got_y += delta_y * pixels * scale;
+    look->log.run_x = (delta_x >= 2 || delta_x <= -2) && !delta_y ? look->log.run_x + 1 : 0;
+    look->log.run_y = (delta_y >= 2 || delta_y <= -2) && !delta_x ? look->log.run_y + 1 : 0;
+    if (look->log.run_x != SWTOR_MOUSE_LOCK_RUN && look->log.run_y != SWTOR_MOUSE_LOCK_RUN) return false;
+    return ++look->log.locks == 1;
 }
 
 /* A button went down: the program may ignore moves again. What isn't sent yet stays. */
@@ -76,6 +101,7 @@ static inline void swtor_mouse_recentred(struct swtor_mouse_look *look)
 {
     look->recentring = look->moved;
     look->waiting = false;
+    look->log.recentres++;
 }
 
 /* The seconds until held movement has to go out without a SetCursorPos; 0 or less when it is due */
@@ -102,7 +128,82 @@ static inline bool swtor_mouse_take_move(struct swtor_mouse_look *look, double n
     look->sent = now;
     look->moved = true;
     look->waiting = look->recentring;
+    look->log.sends++;
+    look->log.sent_x += *x;
+    look->log.sent_y += *y;
     return true;
+}
+
+/* A look and what is on its way for it. The steps below decide, and swtor_mouse_methods.h and
+   tests/gw2/native/mouse_replay.c both send, wait and warp by them. All run on the main thread. */
+struct swtor_mouse
+{
+    struct swtor_mouse_look look;
+    unsigned int generation;  /* changes when a look begins or ends and when the last button goes up, so a
+                                 SetCursorPos or a timer from before shows. Any thread may read it */
+    unsigned int timer;       /* the generation with a timer on its way */
+};
+
+static inline void swtor_mouse_next_generation(struct swtor_mouse *mouse)
+{
+    __atomic_add_fetch(&mouse->generation, 1, __ATOMIC_SEQ_CST);
+}
+
+static inline void swtor_mouse_begin(struct swtor_mouse *mouse)
+{
+    memset(&mouse->look, 0, sizeof(mouse->look));
+    swtor_mouse_next_generation(mouse);
+}
+
+/* The mouse moved, or a queued SetCursorPos is gone. Returns true when the movement goes out now. Otherwise
+   <wait> is the seconds until a timer has to ask again, or 0 for no timer: a queued SetCursorPos sends the
+   rest itself. */
+static inline bool swtor_mouse_send_now(struct swtor_mouse *mouse, int queued, double now, double *wait)
+{
+    *wait = 0;
+    if (swtor_mouse_due(&mouse->look, queued, now)) return true;
+    if (mouse->timer == mouse->generation) return false;
+    *wait = swtor_mouse_hold_left(&mouse->look, now);
+    if (*wait > 0) mouse->timer = mouse->generation;
+    else *wait = 0;
+    return false;
+}
+
+/* The timer set in <generation> fired. Returns true when there is movement to ask about. */
+static inline bool swtor_mouse_timer_fired(struct swtor_mouse *mouse, unsigned int generation)
+{
+    if (generation != mouse->generation) return false;  /* what it was for is gone */
+    mouse->timer = 0;
+    return mouse->look.sum_x >= 1 || mouse->look.sum_x <= -1 || mouse->look.sum_y >= 1 || mouse->look.sum_y <= -1;
+}
+
+/* The main thread takes a SetCursorPos that was called in <generation>. Returns true when it answers the last
+   move, and the movement held for it goes out. One from an earlier look answers nothing. With another one
+   queued behind it, which <queued> counts too, the server's position is already that one's. */
+static inline bool swtor_mouse_position_taken(struct swtor_mouse *mouse, unsigned int generation, int queued,
+                                              double now)
+{
+    if (generation != mouse->generation || queued > 1) return false;
+    if (mouse->look.waiting && now - mouse->look.sent > mouse->look.log.slowest)
+        mouse->look.log.slowest = now - mouse->look.sent;
+    swtor_mouse_recentred(&mouse->look);
+    return true;
+}
+
+/* Whether held movement goes out ahead of a button's release. Not while the last move waits for its
+   SetCursorPos, however long: the game would count that move again. */
+static inline bool swtor_mouse_release_sends(const struct swtor_mouse *mouse, int queued)
+{
+    return !queued && !mouse->look.waiting;
+}
+
+/* The last button went up: what isn't sent, fractions included, never goes out. */
+static inline void swtor_mouse_released(struct swtor_mouse *mouse)
+{
+    mouse->look.log.dropped_x += mouse->look.sum_x;
+    mouse->look.log.dropped_y += mouse->look.sum_y;
+    mouse->look.sum_x = mouse->look.sum_y = 0;
+    swtor_mouse_next_generation(mouse);
 }
 
 /* Where the Windows cursor is on one axis, in points, after <moved> pixels were sent. It stays in

@@ -1290,9 +1290,9 @@ static NSString* WineLocalizedString(unsigned int stringID)
         if (clientWantsCursorHidden)
         {
             clientWantsCursorHidden = FALSE;
-            [self updateCursor:FALSE];
-            if (raw_mouse_when_cursor_hidden) /* GW2 on Mac (docs/gw2/adr/0035) */
+            if (raw_mouse_when_cursor_hidden) /* GW2 on Mac (docs/gw2/adr/0035): it warps, so before the cursor shows */
                 [self swtorMouseUpdate];
+            [self updateCursor:FALSE];
         }
     }
 
@@ -1496,6 +1496,9 @@ static NSString* WineLocalizedString(unsigned int stringID)
         }
     }
 
+    /* GW2 on Mac (docs/gw2/adr/0026): the pointer over what macOS keeps above the game's Space */
+#include "nativefs_app_methods.h"
+
     /* GW2 on Mac (docs/gw2/adr/0035): mouse-look with a hidden cursor */
 #include "swtor_mouse_methods.h"
 
@@ -1570,7 +1573,10 @@ static NSString* WineLocalizedString(unsigned int stringID)
             return TRUE;
 
         if (raw_mouse_when_cursor_hidden) /* GW2 on Mac (docs/gw2/adr/0035): the cursor has to be in place */
+        {
+            swtor_mouse_clips++;
             [self swtorMouseEnd];
+        }
 
         if (![clipCursorHandler startClippingCursor:rect])
             return FALSE;
@@ -1591,6 +1597,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
         if (![clipCursorHandler stopClippingCursor])
             return FALSE;
+        if (raw_mouse_when_cursor_hidden) /* GW2 on Mac (docs/gw2/adr/0035) */
+            swtor_mouse_clips++;
 
         lastSetCursorPositionTime = [[NSProcessInfo processInfo] systemUptime];
 
@@ -1692,6 +1700,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
         windowUnderNumber = [NSWindow windowNumberAtPoint:point
                               belowWindowWithWindowNumber:0];
         window = (WineWindow*)[NSApp windowWithWindowNumber:windowUnderNumber];
+        if (native_fullscreen) /* GW2 on Mac (docs/gw2/adr/0026) */
+            window = [self nfsWindow:window number:windowUnderNumber at:point];
         if (![window isKindOfClass:[WineWindow class]] ||
             !NSMouseInRect(point, [window contentRectForFrameRect:[window frame]], NO))
             window = nil;
@@ -1955,12 +1965,12 @@ static NSString* WineLocalizedString(unsigned int stringID)
                 pt = cgpoint_win_from_mac(pt);
 
                 if (raw_mouse_when_cursor_hidden && !pressed) /* GW2 on Mac (docs/gw2/adr/0035) */
-                    [self swtorMouseSend];
+                    [self swtorMouseRelease:!unmatchedMouseDowns];
 
                 if (pressed)
                 {
                     if (raw_mouse_when_cursor_hidden) /* GW2 on Mac (docs/gw2/adr/0035) */
-                        swtor_mouse_press(&swtor_mouse_look);
+                        swtor_mouse_press(&swtor_mouse.look);
 
                     switch (button)
                     {
@@ -2493,6 +2503,8 @@ static NSString* WineLocalizedString(unsigned int stringID)
 
         /* This is racy. See the note in otherWineAppWillActivate:. */
         [NSApp activate];
+        if (macdrv_nativefs_warn_on) /* GW2 on Mac (docs/gw2/adr/0026) */
+            [self nfsCheckActivation];
      }
 
     static BOOL InputSourceShouldBeIgnored(TISInputSourceRef inputSource)
@@ -3214,11 +3226,15 @@ bool macdrv_using_input_method(void)
  */
 void macdrv_set_mouse_capture_window(WineWindow *window)
 {
+    double start = raw_mouse_when_cursor_hidden ? swtor_mouse_seconds() : 0; /* GW2 on Mac (docs/gw2/adr/0035) */
+
     [window.queue discardEventsMatchingMask:event_mask_for_type(RELEASE_CAPTURE) forWindow:window];
 
     OnMainThread(^{
         [[WineApplicationController sharedController] setMouseCaptureWindow:window];
     });
+    if (raw_mouse_when_cursor_hidden) /* GW2 on Mac (docs/gw2/adr/0035) */
+        swtor_mouse_capture_took(swtor_mouse_seconds() - start);
 }
 
 const CFStringRef macdrv_input_source_input_key = CFSTR("input");

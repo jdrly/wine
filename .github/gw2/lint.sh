@@ -121,6 +121,17 @@ mouse_scale() {
   "$tmp/mouse_scale"
 }
 
+# docs/gw2/adr/0035 and 0026: whole mouse-looks and the pointer above the game's Space, under ASan with
+# UBSan. The replay can't see cocoa_app.m, so I also check there that the warp comes before the cursor shows.
+mouse_replay() {
+  gcc -std=gnu2x -g -Wall -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -o "$tmp/mouse_replay" tests/gw2/native/mouse_replay.c -lm
+  "$tmp/mouse_replay"
+  sed -n '/^    - (void) unhideCursor$/,/^    }$/p' dlls/winemac.drv/cocoa_app.m | tr '\n' ' ' |
+    grep -q 'swtorMouseUpdate\].*updateCursor:FALSE\]' ||
+    { echo "unhideCursor shows the cursor before relative mode has ended"; return 1; }
+}
+
 # compare.py's self-test: every address-bearing instruction of the engine's file changed in turn has to
 # show
 compare() {
@@ -134,7 +145,7 @@ compare() {
   python3 -I .github/gw2/compare.py selftest "$tmp/engine/lib/wine/aarch64-unix"
 }
 
-all=(actionlint workflows_agree no_paid_trigger scripts switches heatreq series prefix_guard steamclient cursor_scale mouse_scale compare)
+all=(actionlint workflows_agree no_paid_trigger scripts switches heatreq series prefix_guard steamclient cursor_scale mouse_scale mouse_replay compare)
 (( $# )) || set -- "${all[@]}"
 for check in "$@"; do
   [[ " ${all[*]} " == *" $check "* ]] || { echo "lint.sh: the checks are ${all[*]}, not $check" >&2; exit 2; }
