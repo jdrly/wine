@@ -51,7 +51,7 @@ TABLE = [(pattern, kind) for kind, patterns in (
                "tests/gw2/layered.c", "tests/gw2/window.c", "tests/gw2/native/activate.m",
                "tests/gw2/native/app_*", "tests/gw2/native/cursor_scale*", "tests/gw2/native/frames*",
                "tests/gw2/native/mouse_scale*", "tests/gw2/native/mouse_replay*",
-               "tests/gw2/native/nativefs*", "tests/gw2/native/ratio.c")),
+               "tests/gw2/native/nativefs*")),
     (MMDEVAPI, ("dlls/mmdevapi/*", "tests/gw2/mmdevapi*", "tests/gw2/sessions.c")),
     (D3DX9, ("dlls/d3dx9_36/*", "dlls/d3dx9_43/*", "tests/gw2/d3dx9*")),
     (DWRITE, ("dlls/dwrite/*", "tests/gw2/dwrite*")),
@@ -59,7 +59,7 @@ TABLE = [(pattern, kind) for kind, patterns in (
     (NTDLL, ("dlls/ntdll/*", "tests/gw2/ntdll*", "tests/gw2/matrix.zsh", "tests/gw2/addon/*",
              "tests/gw2/arm64/*", "tests/gw2/cases.h", "tests/gw2/heatlog.h") +
      tuple(f"tests/gw2/{name}.c" for name in (
-         "avx", "dlsuspend", "evpool", "gameprio", "mutexall", "prof", "putback", "requests",
+         "avx", "dlsuspend", "evpool", "gameprio", "prof", "putback", "requests",
          "rundll", "spin", "startup", "timeout", "timers", "unreg", "wakes")) +
      tuple(f"tests/gw2/native/{name}.c" for name in (
          "alert", "compat_trap", "fexstats", "heat_raw", "sem_eventcount", "sem_one",
@@ -67,13 +67,13 @@ TABLE = [(pattern, kind) for kind, patterns in (
 ) for pattern in patterns]
 
 # The tests of ntdll.zsh's core lane that its heat lane doesn't run. Any other ntdll file owes both.
-CORE_ONLY = ("tests/gw2/addon/*", "tests/gw2/avx.c", "tests/gw2/dlsuspend.c", "tests/gw2/mutexall.c",
-             "tests/gw2/putback.c", "tests/gw2/rundll.c", "tests/gw2/startup.c", "tests/gw2/timeout.c",
+CORE_ONLY = ("tests/gw2/addon/*", "tests/gw2/avx.c", "tests/gw2/dlsuspend.c", "tests/gw2/putback.c",
+             "tests/gw2/rundll.c", "tests/gw2/startup.c", "tests/gw2/timeout.c",
              "tests/gw2/unreg.c")
-# mutexall's and putback's runs under the engine's ntdll.so (jdrly/gw2-on-mac#324, ADR 0009) also
-# run when MACH9_VERSION changes
-ENGINE_BUGS = ("dlls/ntdll/unix/msync.c", "tests/gw2/mutexall.c", "tests/gw2/putback.c",
-               "tests/gw2/matrix.zsh", "tests/gw2/run.zsh")
+# What can change how a program that has to fail under the engine's ntdll.so ends there
+# (jdrly/gw2-on-mac#324, ADR 0009), as a new MACH9_VERSION can. No script reads it since Mach9 0.9.0
+ENGINE_BUGS = ("dlls/ntdll/unix/msync.c", "tests/gw2/putback.c", "tests/gw2/matrix.zsh",
+               "tests/gw2/run.zsh")
 # GitHub's copy of it (docs/gw2/adr/0040) has the same pins, and Lint holds the two together
 WORKFLOW = ".depot/workflows/gw2.yml"
 # What the two broken builds test. MACH9_VERSION and the rest of the engine's pins are in WORKFLOW.
@@ -242,7 +242,7 @@ def self_test():
     dwrite = ["dlls/dwrite/font.c", "dlls/dwrite/shapers/arabic.c", "tests/gw2/dwrite.zsh", "tests/gw2/dwrite_fonts.c"]
     steam = ["dlls/gw2steamclient/session.c", "dlls/gw2steamclient/Makefile.in", "tests/gw2/steamclient.zsh",
              "tests/gw2/steamclient/fixture.c", "tests/gw2/gw2steam.c"]
-    core = ["tests/gw2/mutexall.c", "tests/gw2/rundll.c", "tests/gw2/addon/d3d11.c", "tests/gw2/avx.c"]
+    core = ["tests/gw2/putback.c", "tests/gw2/rundll.c", "tests/gw2/addon/d3d11.c", "tests/gw2/avx.c"]
     heat = ["dlls/ntdll/unix/heat.c", "dlls/ntdll/unix/msync.c", "dlls/ntdll/loader.c", "tests/gw2/ntdll.zsh",
             "tests/gw2/matrix.zsh", "tests/gw2/wakes.c", "tests/gw2/spin.c", "tests/gw2/evpool.c",
             "tests/gw2/cases.h", "tests/gw2/heatlog.h", "tests/gw2/arm64/apflg.c",

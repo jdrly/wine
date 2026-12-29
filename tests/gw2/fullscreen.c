@@ -7,24 +7,24 @@
  * HKCU\Software\Wine\AppDefaults\fullscreen.exe\Mac Driver, before anything loads the driver,
  * which reads the option once, when it starts. With off it writes nothing, so the option is unset.
  * Then, where the Mac driver starts:
- * 1. a WS_POPUP window covering the primary monitor, shown and made the foreground window, for
- *    6 s: the driver enters after 300 ms of qualifying, and AppKit's animation takes about 1 s.
+ * 1. a WS_POPUP window covering the primary monitor, shown and made the foreground window: the
+ *    driver enters after 300 ms of qualifying, and AppKit's animation takes about 1 s.
  *    The driver enters only while the application is the active one, which nothing makes a Wine
  *    process on GitHub's runner. With GW2_TEST_ACTIVATE, the path of tests/gw2/native/activate
  *    (built natively), it first runs that, which sends this process the activate Apple event and
- *    says whether it came to the front; the 6 s start after it
- * 2. windowed: the style first, then the rect, 5 ms apart, as DXMT's LeaveFullscreenMode does, for
- *    4 s: the driver leaves 150 ms after the last change
+ *    says whether it came to the front
+ * 2. windowed: the style first, then the rect, 5 ms apart, as DXMT's LeaveFullscreenMode does: the
+ *    driver leaves 150 ms after the last change
  * 3. GW2's DX11 Fullscreen as I take it (jdrly/gw2-on-mac#435): the style made WS_POPUP, then
- *    the window maximized, which puts a window without a title bar at the monitor's rect, for 6 s:
- *    the driver enters, and the window has to stay maximized
- * 4. the same window made layered and drawn with UpdateLayeredWindow, per-pixel alpha, for 4 s:
- *    see-through, it no longer qualifies and the driver leaves (reason other), and Wine has to keep
- *    it maximized at the rect it had in the Space, the monitor's on a screen without a notch
+ *    the window maximized, which puts a window without a title bar at the monitor's rect: the
+ *    driver enters, and the window has to stay maximized
+ * 4. the same window made layered and drawn with UpdateLayeredWindow, per-pixel alpha: see-through,
+ *    it no longer qualifies and the driver leaves (reason other), and Wine has to keep it
+ *    maximized at the rect it had in the Space, the monitor's on a screen without a notch
  * 5. windowed again, as GW2 leaves fullscreen: restored, not layered, then the title bar and the
- *    windowed rect, for 4 s
+ *    windowed rect
  * 6. destroyed
- * 7. three windows that must not qualify, 2 s each and destroyed: a maximized window with a title
+ * 7. three windows that must not qualify, each destroyed: a maximized window with a title
  *    bar, a maximized borderless window on no screen, and a maximized layered window at 80%
  *    opacity, as a launcher's
  * It prints each window's handle, whether the window was the foreground window in step 1, and its
@@ -32,6 +32,11 @@
  * for, and at the end of step 4 step 3's, maximized, with the option set and unset: leaving the
  * Space puts the window where Windows asked. The workflow reads the NATIVEFS lines from the
  * log (warn+nativefs): their facts lines say which windows qualified, and why the others didn't.
+ *
+ * With on and housing GW2_TEST_NATIVEFS_LOG is this program's own log. A step ends once the driver has
+ * said there what the step is for, or after a limit, and then a settle time that is longer than the
+ * driver's own 1 s delays, so what comes late still shows. With off the driver says nothing, and each
+ * step is the settle time alone.
  *
  * With WINE_MACDRV_FAKE_HOUSING set, on and off first check that the primary monitor still starts at
  * 0: without MonitorBelowHousing it does nothing.
@@ -49,12 +54,12 @@
  * 1. the monitor starts at least a point below the inset, the current mode is where the monitor is
  *    and as large, the list of modes has it and not the display's whole height, the work area is
  *    inside the monitor, and setting the current mode and the default one changes none of it
- * 2. a popup covering the monitor, for 10 s, since it goes in and out in that time, that sets the
- *    monitor's rect again from inside WM_WINDOWPOSCHANGED whenever it gets another one: the driver
- *    enters, tells it the Space's content, and leaves on the answer (reason fight). Then 1x1 and
- *    the monitor's rect again, for 3 s: it stays out
- * 3. windowed, which ends the refusal, then the popup again, taking what it is told, for 6 s: the
- *    driver enters. Then 1x1 and the monitor's rect again, for 4 s: the driver leaves
+ * 2. a popup covering the monitor that sets the monitor's rect again from inside
+ *    WM_WINDOWPOSCHANGED whenever it gets another one: the driver enters, tells it the Space's
+ *    content, and leaves on the answer (reason fight). Then 1x1 and the monitor's rect again: it
+ *    stays out
+ * 3. windowed, which ends the refusal, then the popup again, taking what it is told: the driver
+ *    enters. Then 1x1 and the monitor's rect again: the driver leaves
  * 4. windowed and destroyed
  * At the end of 2 and 3 the window has to be at the monitor's rect.
  *
@@ -69,6 +74,17 @@ static LONG (WINAPI *p__wine_unix_spawnvp)( char * const argv[], int wait );
 static char *activate_argv[2];
 static LONG activate_status;
 static const RECT *insist; /* the rect window_proc sets again when the window gets another one */
+
+#define SETTLE_MS 1250  /* longer than the driver's 1 s for a frame after an exit (nfsKeepFrameUntil) */
+#define QUIET_MS 500    /* longer than NFS_ENTER_STABLE, for a window that must not enter */
+#define FIGHT_MS 2250   /* longer than NFS_FIGHT_WINDOW */
+
+static const char *driver_log; /* GW2_TEST_NATIVEFS_LOG, NULL when the driver has nothing to say */
+/* the driver's lines without their NATIVEFS:, since this program prints them into the log it reads */
+#define ENTERED "entered content="
+#define EXITED "exited frame="
+static long step_at;           /* where in it the current step began */
+static BOOL in_space;          /* the driver said it entered, and hasn't said it left */
 
 static int fail( const char *what )
 {
@@ -86,6 +102,12 @@ static LRESULT CALLBACK window_proc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
     return DefWindowProcW( hwnd, msg, wp, lp );
 }
 
+/* the handle as the driver's facts lines print it */
+static unsigned long handle( HWND hwnd )
+{
+    return (unsigned long)(ULONG_PTR)hwnd;
+}
+
 /* takes the window's messages for <ms> milliseconds */
 static void pump( DWORD ms )
 {
@@ -101,6 +123,96 @@ static void pump( DWORD ms )
         }
         Sleep( 10 );
     }
+}
+
+/* what the log has from <from> on, up to its last whole line; the size of the whole log */
+static long read_log( long from, char *text, size_t size )
+{
+    char path[1024];
+    long end;
+    size_t len;
+    FILE *f;
+
+    snprintf( path, sizeof(path), "Z:%s", driver_log );
+    if (!(f = fopen( path, "rb" )) || fseek( f, 0, SEEK_END ) || (end = ftell( f )) < 0 || fseek( f, from, SEEK_SET ))
+    {
+        printf( "gw2 test fullscreen: can't read the log %s\n", path );
+        exit( 1 );
+    }
+    len = fread( text, 1, size - 1, f );
+    fclose( f );
+    while (len && text[len - 1] != '\n') len--;
+    text[len] = 0;
+    return end;
+}
+
+/* only what the driver says from here on is the step's */
+static void begin_step(void)
+{
+    char none[1];
+
+    if (driver_log) step_at = read_log( 0, none, sizeof(none) );
+}
+
+/* whether the driver has said, since the step began, a line with <event>, and a facts line of
+   <hwnd> with each of the words <facts>, and without those that begin with a ! */
+static BOOL driver_said( HWND hwnd, const char *facts, const char *event )
+{
+    static char text[262144];
+    char *line, *next, word[64], want[80];
+    const char *p;
+    BOOL ok;
+    int n;
+
+    read_log( step_at, text, sizeof(text) );
+    snprintf( want, sizeof(want), "NATIVEFS: %s", event ? event : "" );
+    if (event && !strstr( text, want )) return FALSE;
+    if (!facts) return TRUE;
+    snprintf( want, sizeof(want), "NATIVEFS: facts hwnd=%#lx ", handle( hwnd ) );
+    for (line = text; (next = strchr( line, '\n' )); line = next + 1)
+    {
+        *next = 0;
+        if (!strstr( line, want )) continue;
+        for (p = facts, ok = TRUE; ok && sscanf( p, " %63s%n", word, &n ) == 1; p += n)
+        {
+            char key[80];
+
+            snprintf( key, sizeof(key), " %s ", word + (word[0] == '!') );
+            ok = !strstr( line, key ) == (word[0] == '!');
+        }
+        if (ok) return TRUE;
+    }
+    return FALSE;
+}
+
+/* takes messages until driver_said() so, <limit> ms at most, and then for <settle> ms. Past the limit
+   the test goes on: winemac.zsh reads the log and knows whether the line had to come. */
+static void pump_until( DWORD limit, DWORD settle, HWND hwnd, const char *facts, const char *event )
+{
+    DWORD start = GetTickCount();
+    BOOL said = FALSE;
+
+    if (driver_log && (facts || event))
+    {
+        while (!(said = driver_said( hwnd, facts, event )) && GetTickCount() - start < limit) pump( 50 );
+        printf( "gw2 test fullscreen: %s %s after %lu ms\n", event ? event : facts, said ? "came" : "didn't come",
+                GetTickCount() - start );
+    }
+    pump( settle );
+}
+
+/* the driver takes the window into its Space */
+static void pump_enter( DWORD settle, HWND hwnd, const char *facts )
+{
+    pump_until( 6000, settle, hwnd, facts, ENTERED );
+    in_space = driver_log && driver_said( hwnd, NULL, ENTERED );
+}
+
+/* the driver lets it out, where it had it in */
+static void pump_exit( HWND hwnd, const char *facts )
+{
+    pump_until( 4000, SETTLE_MS, hwnd, facts, in_space ? EXITED : NULL );
+    in_space = FALSE;
 }
 
 static DWORD WINAPI activate_thread( void *arg )
@@ -142,18 +254,13 @@ static BOOL print_rect( HWND hwnd, const char *when, RECT *r )
     return TRUE;
 }
 
-/* the handle as the driver's facts lines print it */
-static unsigned long handle( HWND hwnd )
-{
-    return (unsigned long)(ULONG_PTR)hwnd;
-}
-
-/* goes windowed: the style first, then the rect, 5 ms apart, for 4 s; 0 when the window ends at
-   the windowed rect, not maximized */
+/* goes windowed: the style first, then the rect, 5 ms apart; 0 when the window ends at the
+   windowed rect, not maximized */
 static int go_windowed( HWND hwnd, const RECT *windowed, const char *when )
 {
     RECT rect;
 
+    begin_step();
     SetLastError( 0 );
     if (!SetWindowLongPtrW( hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE ) && GetLastError())
         return fail( "SetWindowLongPtr" );
@@ -161,8 +268,8 @@ static int go_windowed( HWND hwnd, const RECT *windowed, const char *when )
     if (!SetWindowPos( hwnd, NULL, windowed->left, windowed->top, windowed->right - windowed->left,
                        windowed->bottom - windowed->top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED ))
         return fail( "SetWindowPos" );
-    pump( 4000 );
-    /* 4 s of messages: a frame Cocoa changed has come back as WM_WINDOWPOSCHANGED by now */
+    pump_exit( hwnd, "borderless=0" );
+    /* a frame Cocoa changed has come back as WM_WINDOWPOSCHANGED by now */
     if (!print_rect( hwnd, when, &rect )) return fail( "GetWindowRect" );
     if (!EqualRect( &rect, windowed ) || IsZoomed( hwnd ))
     {
@@ -208,11 +315,15 @@ static int draw_layered( HWND hwnd, const RECT *r )
     return ok ? 0 : fail( "UpdateLayeredWindow" );
 }
 
-/* a window that must not qualify, maximized and shown for 2 s, then destroyed; <style> may carry
-   WS_MAXIMIZE already, for a window that has to stay where it was created */
-static int must_not_qualify( const char *step, const char *what, DWORD ex_style, DWORD style, const RECT *r )
+/* a window that must not qualify for the reason in <facts>, maximized and shown, then destroyed;
+   <style> may carry WS_MAXIMIZE already, for a window that has to stay where it was created */
+static int must_not_qualify( const char *step, const char *what, const char *facts, DWORD ex_style, DWORD style,
+                             const RECT *r )
 {
-    HWND hwnd = CreateWindowExW( ex_style, L"gw2 test fullscreen", L"gw2 test fullscreen", style & ~WS_MAXIMIZE,
+    HWND hwnd;
+
+    begin_step();
+    hwnd = CreateWindowExW( ex_style, L"gw2 test fullscreen", L"gw2 test fullscreen", style & ~WS_MAXIMIZE,
                                  r->left, r->top, r->right - r->left, r->bottom - r->top, NULL, NULL,
                                  GetModuleHandleW( NULL ), NULL );
 
@@ -228,7 +339,7 @@ static int must_not_qualify( const char *step, const char *what, DWORD ex_style,
         ShowWindow( hwnd, SW_SHOWNA );
     }
     else ShowWindow( hwnd, SW_MAXIMIZE );
-    pump( 2000 );
+    pump_until( 2000, QUIET_MS, hwnd, facts, NULL );
     if (!IsZoomed( hwnd ))
     {
         printf( "gw2 test fullscreen: %s isn't maximized\n", step );
@@ -322,17 +433,18 @@ static int change_mode( const char *when, DEVMODEW *dm, int housing, const RECT 
     return 1;
 }
 
-/* 1x1, then the monitor's rect again, as a game resets its device; takes messages for <ms> and
-   checks that the window ends at the rect */
-static int through_1x1( HWND hwnd, const RECT *monitor, DWORD ms, const char *when )
+/* 1x1, then the monitor's rect again, as a game resets its device, which takes the window out of the
+   Space it is in; checks that the window ends at the rect */
+static int through_1x1( HWND hwnd, const RECT *monitor, const char *when )
 {
     RECT rect;
 
+    begin_step();
     if (!SetWindowPos( hwnd, NULL, monitor->left, monitor->top, 1, 1, SWP_NOZORDER | SWP_NOACTIVATE ) ||
         !SetWindowPos( hwnd, NULL, monitor->left, monitor->top, monitor->right - monitor->left,
                        monitor->bottom - monitor->top, SWP_NOZORDER | SWP_NOACTIVATE ))
         return fail( "SetWindowPos" );
-    pump( ms );
+    pump_exit( hwnd, NULL );
     if (!print_rect( hwnd, when, &rect )) return fail( "GetWindowRect" );
     if (EqualRect( &rect, monitor )) return 0;
     printf( "gw2 test fullscreen: the %s rect isn't the monitor's\n", when );
@@ -370,6 +482,7 @@ static int test_housing( const WNDCLASSW *cls, const RECT *windowed, char *activ
 
     printf( "gw2 test fullscreen: step 2, a popup that insists on the monitor's rect, hwnd %#lx\n", handle( hwnd ) );
     insist = &monitor;
+    begin_step();
     if (!SetWindowPos( hwnd, NULL, monitor.left, monitor.top, monitor.right - monitor.left,
                        monitor.bottom - monitor.top, SWP_NOZORDER | SWP_NOACTIVATE ))
         return fail( "SetWindowPos" );
@@ -378,7 +491,7 @@ static int test_housing( const WNDCLASSW *cls, const RECT *windowed, char *activ
     if (!UpdateWindow( hwnd )) return fail( "UpdateWindow" );
     if (activate)
         printf( "gw2 test fullscreen: activate exited with %ld\n", run_activate( activate ) );
-    pump( 10000 );
+    pump_until( 10000, SETTLE_MS, hwnd, NULL, EXITED );
     insist = NULL;
     if (!print_rect( hwnd, "insisted", &rect )) return fail( "GetWindowRect" );
     if (!EqualRect( &rect, &monitor ))
@@ -386,19 +499,21 @@ static int test_housing( const WNDCLASSW *cls, const RECT *windowed, char *activ
         printf( "gw2 test fullscreen: the insisted rect isn't the monitor's\n" );
         return 1;
     }
-    if (through_1x1( hwnd, &monitor, 3000, "refused" )) return 1;
+    if (through_1x1( hwnd, &monitor, "refused" )) return 1;
 
     printf( "gw2 test fullscreen: step 3, windowed, then the popup again\n" );
     if (go_windowed( hwnd, windowed, "windowed" )) return 1;
+    begin_step();
     SetLastError( 0 );
     if (!SetWindowLongPtrW( hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE ) && GetLastError())
         return fail( "SetWindowLongPtr" );
     if (!SetWindowPos( hwnd, NULL, monitor.left, monitor.top, monitor.right - monitor.left,
                        monitor.bottom - monitor.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED ))
         return fail( "SetWindowPos" );
-    pump( 6000 );
+    /* past the window of a fight, so the 1x1 below has to make one of its own */
+    pump_enter( FIGHT_MS, hwnd, NULL );
     if (!print_rect( hwnd, "taken", &rect )) return fail( "GetWindowRect" );
-    if (through_1x1( hwnd, &monitor, 4000, "set again" )) return 1;
+    if (through_1x1( hwnd, &monitor, "set again" )) return 1;
 
     printf( "gw2 test fullscreen: step 4, windowed and destroyed\n" );
     if (go_windowed( hwnd, windowed, "windowed again" )) return 1;
@@ -443,6 +558,11 @@ int main( void )
         printf( "gw2 test fullscreen: NativeFullscreen=y for fullscreen.exe\n" );
     }
     else printf( "gw2 test fullscreen: NativeFullscreen unset\n" );
+    if (strcmp( mode, "off" ) && !(driver_log = getenv( "GW2_TEST_NATIVEFS_LOG" )))
+    {
+        printf( "gw2 test fullscreen: %s needs GW2_TEST_NATIVEFS_LOG\n", mode );
+        return 1;
+    }
 
     cls.hInstance = GetModuleHandleW( NULL );
     cls.hbrBackground = GetStockObject( DKGRAY_BRUSH );
@@ -470,12 +590,13 @@ int main( void )
 
     printf( "gw2 test fullscreen: step 1, Windowed Fullscreen, a popup covering the monitor (%ld,%ld)-(%ld,%ld), hwnd %#lx\n",
             mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom, handle( hwnd ) );
+    begin_step();
     ShowWindow( hwnd, SW_SHOW );
     SetForegroundWindow( hwnd );
     if (!UpdateWindow( hwnd )) return fail( "UpdateWindow" );
     if (activate)
         printf( "gw2 test fullscreen: activate exited with %ld\n", run_activate( activate ) );
-    pump( 6000 );
+    pump_enter( SETTLE_MS, hwnd, "qualifies=1 maximized=0" );
     printf( "gw2 test fullscreen: the window %s the foreground window\n", GetForegroundWindow() == hwnd ? "is" : "isn't" );
     if (!print_rect( hwnd, "fullscreen", &rect )) return fail( "GetWindowRect" );
 
@@ -483,13 +604,14 @@ int main( void )
     if (go_windowed( hwnd, &windowed, "windowed" )) return 1;
 
     printf( "gw2 test fullscreen: step 3, Fullscreen as I take GW2 to make it: borderless, then maximized\n" );
+    begin_step();
     SetLastError( 0 );
     if (!SetWindowLongPtrW( hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE ) && GetLastError())
         return fail( "SetWindowLongPtr" );
     if (!SetWindowPos( hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED ))
         return fail( "SetWindowPos" );
     ShowWindow( hwnd, SW_MAXIMIZE );
-    pump( 6000 );
+    pump_enter( SETTLE_MS, hwnd, "qualifies=1 maximized=1" );
     /* in the Space the rect may be the Space's content, below a notch */
     if (!print_rect( hwnd, "in fullscreen", &in_space )) return fail( "GetWindowRect" );
     if (!IsZoomed( hwnd ))
@@ -499,8 +621,9 @@ int main( void )
     }
 
     printf( "gw2 test fullscreen: step 4, made layered with per-pixel alpha\n" );
+    begin_step();
     if (draw_layered( hwnd, &in_space )) return 1;
-    pump( 4000 );
+    pump_exit( hwnd, "qualifies=0 shown=1 maximized=1 seethrough=1" );
     if (!print_rect( hwnd, "maximized", &rect )) return fail( "GetWindowRect" );
     if (!EqualRect( &rect, &in_space ) || !IsZoomed( hwnd ))
     {
@@ -517,10 +640,13 @@ int main( void )
     if (!DestroyWindow( hwnd )) return fail( "DestroyWindow" );
     pump( 250 );
 
-    if (must_not_qualify( "step 7a", "a maximized window with a title bar", 0, WS_OVERLAPPEDWINDOW, &windowed ) ||
-        must_not_qualify( "step 7b", "a maximized borderless window on no screen", 0, WS_POPUP | WS_MAXIMIZE,
+    if (must_not_qualify( "step 7a", "a maximized window with a title bar",
+                          "qualifies=0 shown=1 maximized=1 seethrough=0 borderless=0", 0, WS_OVERLAPPEDWINDOW, &windowed ) ||
+        must_not_qualify( "step 7b", "a maximized borderless window on no screen",
+                          "qualifies=0 shown=1 maximized=1 seethrough=0 borderless=1 screen=0 offscreens=1", 0, WS_POPUP | WS_MAXIMIZE,
                           &(RECT){ -20000, -20000, -19360, -19520 } ) ||
-        must_not_qualify( "step 7c", "a maximized layered window at 80% opacity", WS_EX_LAYERED, WS_POPUP, &windowed ))
+        must_not_qualify( "step 7c", "a maximized layered window at 80% opacity",
+                          "qualifies=0 shown=1 maximized=1 seethrough=1 borderless=1 !screen=0", WS_EX_LAYERED, WS_POPUP, &windowed ))
         return 1;
     printf( "gw2 test fullscreen: passed\n" );
     return 0;

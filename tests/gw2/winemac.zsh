@@ -5,6 +5,7 @@
 #   winemac.zsh <work>
 #
 # <work> has the tree macdrv, the engine with my winemac.so, and its booted prefix (tests/gw2/lib.zsh).
+# Lint runs native/mouse_scale.c, mouse_replay.c and cursor_scale.c on Linux.
 # First the native tests, without Wine, then window.exe, which says whether the driver starts on this
 # machine at all, then the other programs. Where the driver doesn't start the run ends there and
 # fails. Each test runs even when an earlier one failed. Exits 1 when any did.
@@ -22,43 +23,6 @@ native=$gw2/native
 frames() {
   clang -std=gnu23 -O2 -Wall -Werror -o "$work/frames" "$native/frames.c"
   "$work/frames"
-}
-
-# test 5 of jdrly/gw2-on-mac#59: WINE_MACDRV_MOUSE_SCALE's arithmetic, built natively from
-# dlls/winemac.drv/gcmouse_scale.h. 1,000 reports of 0.3 at 1.5 post 450 counts, the sums at 1 are
-# the engine's, and the parse takes only a number above 0 and up to 100
-mouse_scale() {
-  clang -std=gnu23 -O2 -Wall -Werror -o "$work/mouse_scale" "$native/mouse_scale.c"
-  "$work/mouse_scale"
-}
-
-# docs/gw2/adr/0035 and 0026: whole mouse-looks with a model of the game, and the pointer above the game's
-# Space, built natively from dlls/winemac.drv/swtor_mouse.h and nativefs_pointer.h
-mouse_replay() {
-  clang -std=gnu23 -O2 -Wall -Werror -o "$work/mouse_replay" "$native/mouse_replay.c"
-  "$work/mouse_replay"
-}
-
-# jdrly/swtor-on-mac#20: CursorScale's options, sizes, hot spots and pixels, built natively from
-# dlls/winemac.drv/cursor_scale.h
-cursor_scale() {
-  clang -std=gnu23 -O2 -Wall -Werror -o "$work/cursor_scale" "$native/cursor_scale.c"
-  "$work/cursor_scale"
-}
-
-# jdrly/gw2-on-mac#159: gcd() and make_ratio() from win32u with the ratio definition from the same
-# commit. The code is the engine's, since my win32u.so is gone (jdrly/gw2-on-mac#374), so it can
-# only change with a new base, and one that brings back the abort shows here.
-ratio() {
-  local dir=$work/ratio-src
-  mkdir -p "$dir"
-  sed -n '/^struct ratio$/,/^};$/p' "$src/server/protocol.def" >"$dir/make_ratio.c"
-  awk '/^static UINT gcd\(/ { on = 1 } on { print } /^static struct ratio make_ratio\(/ { seen = 1 }
-    on && seen && /^}/ { exit }' "$src/dlls/win32u/sysparams.c" >>"$dir/make_ratio.c"
-  grep '^static struct ratio make_ratio(' "$dir/make_ratio.c" >/dev/null ||
-    { error "make_ratio() isn't where ratio.c's cut looks for it in dlls/win32u/sysparams.c"; return 1 }
-  clang -std=gnu23 -O2 -Wall -Werror -I"$dir" -o "$work/ratio" "$native/ratio.c"
-  "$work/ratio"
 }
 
 # whether the Mac driver starts here, with my winemac.so in the engine
@@ -323,8 +287,8 @@ overlay() {
 # application, which nothing makes a Wine process there, so native/activate sends it the activate
 # Apple event first. When that brings it to the front, the set run's log has to have two "enter",
 # two "entered", one "exit reason=windowed", one "exit reason=other" and two "exited" lines too. When
-# it doesn't, I warn, and those lines are a check on my Mac. Halfway through step 1 the frontmost
-# application is printed.
+# it doesn't, I warn, and those lines are a check on my Mac. The frontmost application after activate is
+# printed.
 # jdrly/gw2-on-mac#548: WINE_MACDRV_FAKE_HOUSING gives this machine's screen a camera housing of 59
 # points. Both runs have it and check that it moves nothing without MonitorBelowHousing. Then a third
 # prefix gets that option in one run (prepare), and the next one there (housing) checks the
@@ -367,19 +331,19 @@ spaces() {
 fullscreen_run() {
   local mode=$1 prefix=$2 front pid
   integer rc=0
-  GW2_TEST_NATIVEFS=$mode GW2_TEST_ACTIVATE=$work/activate GW2_TEST_WINEDEBUG=-all,warn+nativefs WINE_MACDRV_FAKE_HOUSING=59 \
+  GW2_TEST_NATIVEFS=$mode GW2_TEST_NATIVEFS_LOG=$prefix/fullscreen.log GW2_TEST_ACTIVATE=$work/activate \
+    GW2_TEST_WINEDEBUG=-all,warn+nativefs WINE_MACDRV_FAKE_HOUSING=59 \
     "$run" "$wine" "$prefix" "$exes/fullscreen.exe" >"$work/fullscreen-$mode.txt" 2>&1 &
   pid=$!
   if [[ $mode == (on|off) ]]; then
-    # 3 s into step 1, which lasts 6 s, which application is frontmost
+    # which application is frontmost once activate has run in step 1
     for _ in {1..600}; do
-      if grep -F 'step 1,' "$prefix/fullscreen.log" >/dev/null 2>&1; then break; fi
+      if grep -F 'activate exited with' "$prefix/fullscreen.log" >/dev/null 2>&1; then break; fi
       kill -0 $pid 2>/dev/null || break
       sleep 0.1
     done
-    sleep 3
     front=$(lsappinfo info -only name "$(lsappinfo front 2>/dev/null)" 2>/dev/null || true)
-    front="frontmost 3 s into step 1: ${front:-unknown}"
+    front="frontmost after activate: ${front:-unknown}"
   fi
   wait $pid || rc=$?
   tr -d '\r' <"$prefix/fullscreen.log" >"$work/fullscreen-$mode.log" || true
@@ -456,10 +420,6 @@ fullscreen() {
 }
 
 step frames frames
-step mouse_scale mouse_scale
-step mouse_replay mouse_replay
-step cursor_scale cursor_scale
-step ratio ratio
 # jdrly/gw2-on-mac#422: the native fullscreen decision, dlls/winemac.drv/nativefs.h, and five broken
 # stubs of it that have to fail
 step nativefs "$native/nativefs.zsh" "$work/nativefs"

@@ -66,6 +66,9 @@ So a run has one of three sizes:
   run less for each setting, and no `leftover.exe`. `matrix.zsh` no longer runs `dlsuspend.exe`,
   `fullscreen.exe`, `layered.exe` and `window.exe` a second time in block 2 there. The full lanes keep
   the 60 s soak and all of those, since a program with a window can hang on my `ntdll.so` too.
+  Since 2026-12-29 both lengths run `spin.exe` the same way, once for each setting and clock, and
+  neither runs `fullscreen.exe` in block 2, where it had nothing to do. The portable tests that Lint
+  runs on Linux no longer run on the Mac too.
 - Not set, `GW2_FULL` and `GW2_MATRIX_FULL` mean the long runs, so a forgotten variable costs minutes
   and hides nothing.
 - A new block of `matrix.zsh` has to go into one lane's list in `ntdll.zsh`, or no lane runs it.

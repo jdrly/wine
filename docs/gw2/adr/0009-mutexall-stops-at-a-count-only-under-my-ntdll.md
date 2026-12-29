@@ -42,6 +42,10 @@ fix holds, which a count does. So only my side is counted.
 - Since Mach9 0.9.0 (2026-12-27) the engine has athei's own fix of both bugs, `4e275ab78e5`. The runs
   that had to fail under the engine's file went, and with them what read `ENGINE_BUGS`. Block 2 runs
   both programs under the engine's file, where they have to pass.
+- Since 2026-12-29 `mutexall.c` is gone. The rollback it tests is athei's own code in both files. My
+  `msync.c` only passes one more argument to the wake after it. `putback.c` stays, since my wake modes
+  decide whom that wake reaches. It runs under mine with `WINE_HEAT_WAKE` unset, `one,skip` and
+  `eventcount`.
 
 ## Alternatives I rejected
 
