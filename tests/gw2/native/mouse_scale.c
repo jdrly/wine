@@ -5,6 +5,7 @@
  *
  * It also checks the arithmetic of mouse-look with a hidden cursor (swtor_mouse.h, docs/gw2/adr/0035),
  * which goes through the same sum, and that one move goes out per SetCursorPos (jdrly/swtor-on-mac#212).
+ * mouse_replay.c plays whole looks, with the buttons and the calls of a game.
  * It needs no Mac: gcc -std=gnu2x builds it too.
  *
  * Prints "gw2 test mouse_scale: passed" and exits 0, or names each case that failed and exits 1. */
@@ -326,6 +327,29 @@ static void check_hold( void )
     check( !swtor_mouse_take_move( &look, 2.002, &x, &y ) && !look.waiting, "no movement counts as a move" );
 }
 
+/* <n> moves of <dx>, <dy>; returns how often the lost axis is reported */
+static int moves( struct swtor_mouse_look *look, int n, double dx, double dy )
+{
+    int said = 0;
+
+    while (n--) said += swtor_mouse_add_move( look, dx, dy, 2, 1 );
+    return said;
+}
+
+static void check_lost_axis( void )
+{
+    struct swtor_mouse_look look = {0};
+
+    check( !moves( &look, 19, -2, 0 ) && !moves( &look, 1, 3, 1 ) && !moves( &look, 19, 2, 0 ),
+           "19 moves on one axis are a lost axis" );
+    check( moves( &look, 30, 2, 0 ) == 1 && look.log.locks == 1, "20 moves to the side aren't reported once" );
+    check( !moves( &look, 40, 0, -2 ) && look.log.locks == 2, "a second run is reported again or not counted" );
+    memset( &look, 0, sizeof(look) );
+    check( moves( &look, 20, 0, 2 ) == 1, "20 moves down aren't reported" );
+    memset( &look, 0, sizeof(look) );
+    check( !moves( &look, 100, 1, 0 ) && !moves( &look, 100, 0, 0 ), "slow moves are a lost axis" );
+}
+
 int main( void )
 {
     static const int every[] = { 1, 2, 3, 7, 1000 };
@@ -374,6 +398,7 @@ int main( void )
     check_turn( 1 );
     check_ignored_control();
     check_hold();
+    check_lost_axis();
 
     if (failed) return 1;
     printf( "gw2 test mouse_scale: passed\n" );

@@ -32,6 +32,13 @@ mouse_scale() {
   "$work/mouse_scale"
 }
 
+# docs/gw2/adr/0035 and 0026: whole mouse-looks with a model of the game, and the pointer above the game's
+# Space, built natively from dlls/winemac.drv/swtor_mouse.h and nativefs_pointer.h
+mouse_replay() {
+  clang -std=gnu23 -O2 -Wall -Werror -o "$work/mouse_replay" "$native/mouse_replay.c"
+  "$work/mouse_replay"
+}
+
 # jdrly/swtor-on-mac#20: CursorScale's options, sizes, hot spots and pixels, built natively from
 # dlls/winemac.drv/cursor_scale.h
 cursor_scale() {
@@ -450,6 +457,7 @@ fullscreen() {
 
 step frames frames
 step mouse_scale mouse_scale
+step mouse_replay mouse_replay
 step cursor_scale cursor_scale
 step ratio ratio
 # jdrly/gw2-on-mac#422: the native fullscreen decision, dlls/winemac.drv/nativefs.h, and five broken

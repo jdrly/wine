@@ -1,7 +1,8 @@
 # Mouse-look with a hidden cursor is a registry option, ported from SWTOR on Mac
 
 Decided 2026-12-24. Changed on 2026-12-27: one move for each `SetCursorPos`.
-Changed on 2026-12-28: the hold starts with the first `SetCursorPos` that follows a move. Status: accepted.
+Changed on 2026-12-28: the hold starts with the first `SetCursorPos` that follows a move.
+Changed on 2026-12-29: the last button's release drops what is held. Status: accepted.
 
 SWTOR turns its camera by `WM_MOUSEMOVE`. While the right button is down it hides the cursor, and after
 each move it puts it back with `SetCursorPos`. It never asks for raw input, so the GameController
@@ -49,10 +50,31 @@ GW2 on Mac. With it on:
   until a `SetCursorPos` has followed one, and each button press starts that again. Until then the game
   may count a move more than once, for about a frame.
 - **Held movement can't get stuck.** It goes out 50 ms after the last move if no `SetCursorPos` comes,
-  and the hold then ends until the next one. It also goes out ahead of a button's release, and when relative mode ends for any reason. In a frame where that happens
-  the game may still count a move twice. Each relative mode starts with nothing held.
+  and the hold then ends until the next one. It also goes out when relative mode ends for any reason. In a
+  frame where that happens the game may still count a move twice. Each relative mode starts with nothing held.
+- **A release sends no second move.** Held movement used to go out ahead of every button's release. When the
+  game hadn't re-centred yet, it counted the move before that one again, and the camera twitched as the
+  button went up. Now it goes out there only when no `SetCursorPos` is due first. Otherwise it stays held
+  while another button is down, as when I run with left and right, and the last button's release drops it,
+  fractions included. That is less than a frame of movement.
+- **A call from an earlier look answers nothing in this one.** The game puts the cursor back up to three times
+  when a look ends, and the next look can begin before the last of those. So each `SetCursorPos` and each
+  50 ms timer carries a number that changes when a look begins or ends and when the last button goes up. With
+  an older number the call still stores its position, and warps the cursor when no look is on, but it
+  neither ends a hold nor sends anything held.
+- **The warp comes before the cursor shows.** The Mac's cursor goes to the Windows cursor's place while it is
+  still blank, so it no longer shows up in the old place first.
 - **A warp's distance comes off the next move.** macOS adds it to that move's deltas, and the
   camera would jump when the program centres the cursor just before it hides it.
+
+## The log
+
+`warn+rawmouse` logs one line when a look ends: why, what the mouse moved, what went out, what the release
+dropped, how many `SetCursorPos` calls came and the longest a move waited for one, the changes of the
+clip, the longest `SetCapture` call, and the windows the pointer looked through (ADR 0026). It logs at once
+when a hidden cursor gets no relative mode, with the reason, and when 20 moves in a row of 2 points or more
+stay on one axis. I have a report of a camera that turned on one axis only and no log of it, so this is
+there to find the cause. A quick turn straight to the side can log that line too.
 
 ## Consequences
 
@@ -69,7 +91,10 @@ GW2 on Mac. With it on:
   a move several times. SWTOR on Mac has to set its default speed again.
 - A game that hides the cursor and never re-centres it gets each move as it comes.
 - `tests/gw2/native/mouse_scale.c` checks the arithmetic, and that a turn comes out the same at 60 and 120
-  frames a second, also when the game ignores the first move. Lint runs it on Linux under ASan and UBSan. `tests/gw2/window.c` checks the cursor's
+  frames a second, also when the game ignores the first move. Lint runs it on Linux under ASan and UBSan.
+  So does `tests/gw2/native/mouse_replay.c`, which plays whole looks with a model of the server, the main
+  thread and the game: steady turns, releases, chords, quick second looks and 500 random plays. It runs the
+  driver's own steps from `swtor_mouse.h`, but only repeats their order in the Cocoa code. `tests/gw2/window.c` checks the cursor's
   position before, during and after it is hidden, with the option unset and on, and
   `tests/gw2/winemac.zsh` reads in the driver's trace that relative mode began and ended. No test
   moves a real mouse, so how the camera turns, and the Space change, are checks on a Mac.
