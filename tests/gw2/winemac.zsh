@@ -299,6 +299,9 @@ overlay() {
 # has to be out of the Space with it both times: in front, the log has to have two "enter", two
 # "entered", two "fight", two "exit reason=fight" and two "exited" lines. That the game stays in the
 # Space of a Mac with a housing is a check on such a Mac.
+# docs/gw2/adr/0026: a fourth prefix, with the same rule, has a game at a mode of its own lose the focus
+# to Finder and get it back (givenback). fullscreen.exe checks its rect, its WM_SIZE and what the driver
+# said in between. In front, the log has to have one way in and one out, for windowed.
 
 # background_reason <log>: why activate couldn't bring fullscreen.exe to the front, or nothing
 background_reason() {
@@ -416,11 +419,21 @@ fullscreen() {
   fullscreen_run housing "$work/fullscreen-housing" || return 1
   spaces "$work/fullscreen-housing.log" "its way out of the Space (#548)" '2 NATIVEFS: enter screen=' \
     '2 NATIVEFS: entered content=' '2 NATIVEFS: fight' '2 NATIVEFS: exit reason=fight' '2 NATIVEFS: exited frame=' || bad=1
+
+  # the user's display mode, given back while the application is inactive
+  fullscreen_run givenback "$work/fullscreen-givenback" || return 1
+  if grep -F 'gw2 test fullscreen: no smaller mode here' "$work/fullscreen-givenback.log" >/dev/null; then
+    print "::warning::fullscreen-givenback: no smaller mode here, so a mode given back is a check on my Mac" | summary
+  else
+    spaces "$work/fullscreen-givenback.log" "a mode given back" '1 NATIVEFS: enter screen=' \
+      '1 NATIVEFS: entered content=' '1 NATIVEFS: exit reason=' '1 NATIVEFS: exit reason=windowed' \
+      '1 NATIVEFS: exited frame=' || bad=1
+  fi
   return $bad
 }
 
 step frames frames
-# jdrly/gw2-on-mac#422: the native fullscreen decision, dlls/winemac.drv/nativefs.h, and five broken
+# jdrly/gw2-on-mac#422: the native fullscreen decision, dlls/winemac.drv/nativefs.h, and six broken
 # stubs of it that have to fail
 step nativefs "$native/nativefs.zsh" "$work/nativefs"
 # jdrly/gw2-on-mac#559: set_app_icon() cut out of window.c, and the Cocoa side

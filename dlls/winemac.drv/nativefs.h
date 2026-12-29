@@ -64,6 +64,10 @@ extern NSRect macdrv_screen_frame(NSScreen* screen);
 extern void macdrv_nativefs_start(void);
 extern void macdrv_nativefs_reconcile_all(void);
 extern void macdrv_nativefs_displays_changed(void);
+/* The display has the user's mode while the application is inactive, and then whether the program's
+   could be set again.  Main thread. */
+extern void macdrv_nativefs_mode_given_back(unsigned int display);
+extern void macdrv_nativefs_mode_set(unsigned int display, bool set);
 
 #define NFS_ENTER_STABLE    0.300   /* qualifying this long before entering */
 #define NFS_EXIT_STABLE     0.150   /* not qualifying (or another screen) this long before leaving */
@@ -134,6 +138,79 @@ static inline int nfs_parse_housing(const char *str)
     return value;
 }
 
+/* The displays whose program mode the driver gave back when the application was deactivated.  A Space
+   there has the size of the user's mode, which the program never asked for.  The hold ends NFS_SETTLE
+   after the program's mode is set again, the last display change and the last change of Space. */
+#define NFS_HOLDS 32
+struct nfs_holds
+{
+    int count;
+    struct { unsigned int display; double until; } held[NFS_HOLDS]; /* until 0: not set again yet */
+};
+
+static inline int nfs_hold_index(const struct nfs_holds *h, unsigned int display)
+{
+    int i;
+
+    for (i = 0; i < h->count; i++) if (h->held[i].display == display) return i;
+    return -1;
+}
+
+static inline void nfs_hold(struct nfs_holds *h, unsigned int display)
+{
+    int i = nfs_hold_index(h, display);
+
+    if (i < 0)
+    {
+        if (h->count == NFS_HOLDS) return;
+        i = h->count++;
+        h->held[i].display = display;
+    }
+    h->held[i].until = 0;
+}
+
+static inline void nfs_unhold(struct nfs_holds *h, unsigned int display)
+{
+    int i = nfs_hold_index(h, display);
+
+    if (i >= 0) h->held[i] = h->held[--h->count];
+}
+
+/* The program's mode is set again, or can't be: then nothing is left to wait for. */
+static inline void nfs_hold_mode_set(struct nfs_holds *h, unsigned int display, int set, double now)
+{
+    int i = nfs_hold_index(h, display);
+
+    if (i < 0) return;
+    if (set) h->held[i].until = now + NFS_SETTLE;
+    else nfs_unhold(h, display);
+}
+
+/* Something moved: the holds that are ending start their wait again.  Returns whether any is. */
+static inline int nfs_holds_settle(struct nfs_holds *h, double now)
+{
+    int i, ending = 0;
+
+    for (i = 0; i < h->count; i++)
+    {
+        if (!h->held[i].until) continue;
+        h->held[i].until = now + NFS_SETTLE;
+        ending = 1;
+    }
+    return ending;
+}
+
+/* Ends a display's hold when its time has come, and returns 1 then.  AppKit may give a Space its new
+   size only once it is the active one, so a window in a Space that isn't keeps the hold. */
+static inline int nfs_hold_over(struct nfs_holds *h, unsigned int display, int space_inactive, double now)
+{
+    int i = nfs_hold_index(h, display);
+
+    if (i < 0 || !h->held[i].until || now < h->held[i].until || space_inactive) return 0;
+    nfs_unhold(h, display);
+    return 1;
+}
+
 /* What the window knows when it asks (no times in here: a change of any of these restarts the
    stability clock). */
 struct nfs_facts
@@ -160,6 +237,7 @@ struct nfs_facts
     int in_space;           /* in the driver's Space */
     int in_other_space;     /* in a Space the player entered by hand, not the driver's */
     unsigned int space_screen; /* in the driver's Space: its screen */
+    int mode_given_back;    /* in the driver's Space: its screen is held (struct nfs_holds) */
 };
 
 /* What the decision keeps between calls. */
@@ -261,7 +339,8 @@ static inline int nfs_facts_equal(const struct nfs_facts *a, const struct nfs_fa
            a->separate_spaces == b->separate_spaces && a->screens == b->screens &&
            a->app_active == b->app_active && a->on_active_space == b->on_active_space &&
            a->in_transition == b->in_transition && a->in_space == b->in_space &&
-           a->in_other_space == b->in_other_space && a->space_screen == b->space_screen;
+           a->in_other_space == b->in_other_space && a->space_screen == b->space_screen &&
+           a->mode_given_back == b->mode_given_back;
 }
 
 static inline struct nfs_decision nfs_wait_until(double at)
@@ -310,6 +389,8 @@ static inline struct nfs_decision nfs_step(struct nfs_state *s, const struct nfs
         int qualifies = nfs_qualifies(f, s);
         int other_screen = qualifies && f->screen && f->screen != f->space_screen;
 
+        /* the screen's size isn't the program's, so nothing but a hidden window leaves */
+        if (f->mode_given_back && f->ordered_in && !f->minimized) return none;
         if (!s->fight_pending && qualifies && !other_screen)
         {
             s->exit_failures = 0; /* nothing to leave for (any more) */
@@ -399,6 +480,17 @@ static inline int nfs_correction(struct nfs_state *s, double now)
     if (n <= NFS_FIGHT_COUNT) return 0;
     nfs_refuse(s);
     return 1;
+}
+
+enum nfs_tell { NFS_TELL_NOTHING, NFS_TELL_FRAME, NFS_TELL_REFUSED };
+
+/* Settled in the Space, whether Wine hears the window's real frame.  told: it was told for this
+   request already.  came: the request came (again) since the last look. */
+static inline enum nfs_tell nfs_tell_wine(const struct nfs_facts *f, int told, int came)
+{
+    if (f->mode_given_back || f->request_is_content) return NFS_TELL_NOTHING;
+    if (!told) return NFS_TELL_FRAME;
+    return came ? NFS_TELL_REFUSED : NFS_TELL_NOTHING;
 }
 
 /* A real display change (not EDR noise): start nothing for NFS_SETTLE. */

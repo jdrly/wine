@@ -4,7 +4,8 @@ Decided 2026-11-30. Status: accepted.
 
 Changed on 2026-12-23 by ADR 0029: a window that asks again for the rect the driver has just
 corrected leaves the Space, and `MonitorBelowHousing` is a second registry option.
-Changed on 2026-12-29: in the Space the pointer looks through macOS's own invisible windows.
+Changed on 2026-12-29: in the Space the pointer looks through macOS's own invisible windows, and a window
+stays there while its display has the user's mode.
 
 SWTOR on Mac's Mac driver can move the game's borderless window that covers one screen into a
 fullscreen Space of its own, so Cmd-Tab, Mission Control and Space swipes treat it as a Mac game
@@ -83,6 +84,28 @@ It only decides which window the cursor belongs to. A click still goes to the wi
 
 When the application asks to become active and isn't a second later, `warn+nativefs` says which one is in
 front, since an inactive game doesn't enter its Space.
+
+## A display mode given back while the application is inactive
+
+A game can run at a mode that isn't the desktop's. When it loses the focus, the driver gives the user's
+mode back and sets the game's again at the next activation. The Space takes the desktop's size in between.
+The driver took that for a real change: the window left its Space, or Wine was told the temporary size. A
+Direct3D 9 game then has a client rect that isn't its back buffer's and resets its device again and again,
+and the repeated requests can count as a fight.
+
+Now the driver holds such a display (`struct nfs_holds` in `nativefs.h`). A window in its Space there
+doesn't leave, unless it is hidden, minimized or closed, and Wine hears no frame and counts no correction.
+The hold ends a second after the last of three: the game's mode set again, a display change, a change of
+Space. While the game's Space isn't the active one it stays, since AppKit may size a Space only when it
+shows it. When the mode can't be set again, or the game asks for the desktop's mode meanwhile, it ends at
+once and the usual decision runs. A game that goes windowed while it is inactive leaves its Space only once
+the hold ends.
+
+With Retina mode on, both mode changes also switch the driver's Retina scale, which rescaled the frame of
+the window in its Space. That frame is AppKit's, so it is left alone now, in a hold or not.
+
+`tests/gw2/native/nativefs.c` has the decision and the hold. `fullscreen.exe`'s `givenback` run has the
+AppKit side.
 
 ## GW2's two fullscreen modes against the decision
 

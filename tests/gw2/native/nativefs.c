@@ -2,11 +2,14 @@
  * (dlls/winemac.drv/nativefs.h), built natively and run without AppKit or Wine. SWTOR on Mac's
  * scripts/nativefs-decide-test.c, with the same cases, and since jdrly/gw2-on-mac#548 the strip a
  * Space leaves out for a camera housing. tests/gw2/native/nativefs.zsh builds it, runs it, and
- * builds it again against five broken stubs, which have to fail it: -DSTUB_NEVER_ENTER, a decision
+ * builds it again against six broken stubs, which have to fail it: -DSTUB_NEVER_ENTER, a decision
  * that never enters, -DSTUB_IGNORE_DECLINED, one that forgets the player's exit,
  * -DSTUB_NO_MAXIMIZED, #422's, which never takes a maximized window (jdrly/gw2-on-mac#435),
- * -DSTUB_FORGET_REFUSAL, one that enters again while the game resizes its borderless window, and
- * -DSTUB_SAFE_AREA_ALONE, a strip a point short of where the Space starts (both #548).
+ * -DSTUB_FORGET_REFUSAL, one that enters again while the game resizes its borderless window,
+ * -DSTUB_SAFE_AREA_ALONE, a strip a point short of where the Space starts (both #548), and
+ * -DSTUB_IGNORE_GIVEN_BACK, one that takes the user's display mode, given back while the application
+ * is inactive, for the program's. That one names nothing the hold added to nativefs.h, so it also
+ * builds against a nativefs.h from before.
  *
  * Prints one line per failed check, then "<n> checks, <m> failed", and exits 1 if any failed. */
 #include <stdio.h>
@@ -47,6 +50,23 @@ static struct nfs_decision step(struct nfs_state *s, const struct nfs_facts *f, 
 #define housing_strip(safe_top, visible_top) ((void)(visible_top), (int)(safe_top))
 #else
 #define housing_strip nfs_housing_strip
+#endif
+
+/* the display's mode given back, and whether Wine hears the Space's frame */
+#if defined(STUB_IGNORE_GIVEN_BACK)
+enum { TELL_NOTHING, TELL_FRAME, TELL_REFUSED };
+static void give_back(struct nfs_facts *f, int given_back) { (void)f; (void)given_back; }
+static int tell_wine(const struct nfs_facts *f, int told, int came)
+{
+    /* nfsTellWineRealFrame's rule before the hold */
+    if (f->request_is_content) return TELL_NOTHING;
+    if (!told) return TELL_FRAME;
+    return came ? TELL_REFUSED : TELL_NOTHING;
+}
+#else
+enum { TELL_NOTHING = NFS_TELL_NOTHING, TELL_FRAME = NFS_TELL_FRAME, TELL_REFUSED = NFS_TELL_REFUSED };
+static void give_back(struct nfs_facts *f, int given_back) { f->mode_given_back = given_back; }
+static int tell_wine(const struct nfs_facts *f, int told, int came) { return nfs_tell_wine(f, told, came); }
 #endif
 
 static int failures, checks;
@@ -135,6 +155,170 @@ static void settle_in_space(struct nfs_state *s, struct nfs_facts f)
     act(s, in_space(f), 1.0);
 }
 
+/* The window's side as nfsReconcile and nfsTellWineRealFrame have it, for one request that stays */
+struct window
+{
+    struct nfs_state s;
+    int told, tells, exits;
+    enum nfs_reason reason;
+};
+
+static void reconcile(struct window *w, struct nfs_facts f, int came, double now)
+{
+    struct nfs_decision d = step(&w->s, &f, now);
+
+    if (d.action == NFS_EXIT)
+    {
+        w->exits++;
+        w->reason = d.reason;
+    }
+    if (d.action != NFS_NOTHING || !f.in_space) return;
+    switch (tell_wine(&f, w->told, came))
+    {
+    case TELL_FRAME:
+        w->told = 1;
+        w->tells++;
+        if (nfs_correction(&w->s, now)) reconcile(w, f, 0, now);
+        break;
+    case TELL_REFUSED:
+        nfs_refuse(&w->s);
+        reconcile(w, f, 0, now);
+        break;
+    }
+}
+
+static int corrections(const struct nfs_state *s)
+{
+    int i, n = 0;
+
+    for (i = 0; i <= NFS_FIGHT_COUNT; i++) n += s->corrections[i] > 0;
+    return n;
+}
+
+static void displays_changed(struct window *w, double now)
+{
+    nfs_displays_changed(&w->s, now);
+    w->told = 0;
+}
+
+/* The game set 1920x1200 on a 1728x1117 desktop and is in its Space. The application is deactivated at
+   10: the display is 1728x1117 again and the Space with it, and the game keeps asking for 1920x1200. */
+static struct nfs_facts deactivate(struct window *w, int request_covers_screen)
+{
+    struct nfs_facts f = in_space(game());
+    double now;
+
+    memset(w, 0, sizeof(*w));
+    settle_in_space(&w->s, game());
+    f.app_active = f.on_active_space = f.request_is_content = 0;
+    f.screen = request_covers_screen;
+    give_back(&f, 1);
+    displays_changed(w, 10);
+    for (now = 10; now < 20; now += 0.25) reconcile(w, f, 1, now);
+    return f;
+}
+
+static void test_mode_given_back(void)
+{
+    struct window w;
+    struct nfs_facts f, g;
+    int covers;
+
+    /* the request covers no screen now, or (the screen before its Space) still does */
+    for (covers = 0; covers < 2; covers++)
+    {
+        f = deactivate(&w, covers);
+        CHECK(!w.exits, "mode given back: stays in the Space");
+        CHECK(!w.tells && !corrections(&w.s), "mode given back: Wine hears no resize, no correction counted");
+
+        /* active again, the game's mode set: first the Space is still small, then it fits */
+        f.app_active = 1;
+        displays_changed(&w, 20);
+        reconcile(&w, f, 1, 20);
+        reconcile(&w, f, 1, 21);
+        f.on_active_space = f.screen = f.request_is_content = 1;
+        reconcile(&w, f, 0, 21.5);
+        give_back(&f, 0);
+        reconcile(&w, f, 0, 22.5);
+        reconcile(&w, f, 0, 30);
+        CHECK(!w.exits && !w.tells && !corrections(&w.s), "mode set again: in the Space, no resize, no correction");
+    }
+
+    /* the mode can't be set again: the hold is over and the size still differs */
+    f = deactivate(&w, 1);
+    f.app_active = f.on_active_space = 1;
+    give_back(&f, 0);
+    reconcile(&w, f, 0, 20);
+    reconcile(&w, f, 0, 20.5);
+    reconcile(&w, f, 0, 25);
+    CHECK(!w.exits && w.tells == 1 && corrections(&w.s) == 1, "mode not set again: one correction");
+    f = deactivate(&w, 0);
+    give_back(&f, 0);
+    reconcile(&w, f, 0, 20);
+    reconcile(&w, f, 0, 20.2);
+    CHECK(w.exits == 1 && w.reason == NFS_REASON_WINDOWED, "mode not set again, no screen covered: exit, windowed");
+
+    /* hidden or minimized, the window leaves all the same */
+    f = deactivate(&w, 0);
+    w.exits = 0;
+    g = f; g.ordered_in = 0;
+    reconcile(&w, g, 0, 20);
+    reconcile(&w, g, 0, 20.2);
+    CHECK(w.exits == 1 && w.reason == NFS_REASON_HIDDEN, "mode given back, hidden: exit, reason hidden");
+    f = deactivate(&w, 0);
+    w.exits = 0;
+    g = f; g.minimized = 1;
+    reconcile(&w, g, 0, 20);
+    reconcile(&w, g, 0, 20.2);
+    CHECK(w.exits == 1 && w.reason == NFS_REASON_HIDDEN, "mode given back, minimized: exit, reason hidden");
+
+    /* without it as before: a display change or a notch is told once, the same request again is a fight */
+    memset(&w, 0, sizeof(w));
+    settle_in_space(&w.s, game());
+    f = in_space(game()); f.request_is_content = 0;
+    displays_changed(&w, 10);
+    reconcile(&w, f, 0, 10.5);
+    CHECK(!w.tells, "a real display change: silent until it settles");
+    reconcile(&w, f, 0, 11);
+    reconcile(&w, f, 0, 12);
+    CHECK(w.tells == 1 && !w.exits, "a real display change or a notch: told once");
+    reconcile(&w, f, 1, 13);
+    CHECK(w.exits == 1 && w.reason == NFS_REASON_FIGHT, "the same request again: exit, reason fight");
+}
+
+#ifndef STUB_IGNORE_GIVEN_BACK
+/* When a display's hold ends */
+static void test_holds(void)
+{
+    struct nfs_holds h;
+    unsigned int i;
+
+    memset(&h, 0, sizeof(h));
+    nfs_hold_mode_set(&h, 1, 1, 5);
+    CHECK(!h.count, "a mode set on a display that isn't held: nothing");
+    nfs_hold(&h, 1);
+    nfs_hold(&h, 2);
+    nfs_hold(&h, 1);
+    CHECK(h.count == 2 && nfs_hold_index(&h, 1) >= 0 && nfs_hold_index(&h, 3) < 0, "two displays held, a third not");
+    CHECK(!nfs_holds_settle(&h, 10) && !nfs_hold_over(&h, 1, 0, 1000), "inactive: no end, however long");
+    nfs_hold_mode_set(&h, 2, 0, 20);
+    CHECK(h.count == 1 && nfs_hold_index(&h, 2) < 0, "the mode can't be set: over at once");
+    nfs_hold_mode_set(&h, 1, 1, 20);
+    CHECK(!nfs_hold_over(&h, 1, 0, 20.9), "the mode set again: not before it settles");
+    CHECK(nfs_holds_settle(&h, 20.5) && !nfs_hold_over(&h, 1, 0, 21.4), "a display change on the way: waits again");
+    CHECK(!nfs_hold_over(&h, 1, 1, 30), "the game's Space not the active one: held");
+    CHECK(nfs_holds_settle(&h, 31) && !nfs_hold_over(&h, 1, 0, 31.9) && nfs_hold_over(&h, 1, 0, 32),
+          "its Space active: over once that settles");
+    CHECK(!h.count && !nfs_hold_over(&h, 1, 0, 33), "over once");
+    nfs_hold(&h, 1);
+    nfs_hold_mode_set(&h, 1, 1, 40);
+    nfs_hold(&h, 1);
+    CHECK(!nfs_hold_over(&h, 1, 0, 50), "deactivated again before it settles: held");
+    for (i = 0; i < 2 * NFS_HOLDS; i++) nfs_hold(&h, 10 + i);
+    CHECK(h.count == NFS_HOLDS && nfs_hold_index(&h, 1) >= 0, "a full table: the held ones stay");
+}
+#endif
+
 int main(void)
 {
     struct nfs_state s;
@@ -142,6 +326,10 @@ int main(void)
     struct nfs_decision d;
 
     test_housing();
+    test_mode_given_back();
+#ifndef STUB_IGNORE_GIVEN_BACK
+    test_holds();
+#endif
 
     /* the option off: nothing, whatever the window is */
     memset(&s, 0, sizeof(s));
