@@ -93,7 +93,7 @@ cleanup or docs deltas need no benchmark passes).
 
 My code lives in files of my own: `dlls/ntdll/unix/heat*.{c,h}`,
 `dlls/winemac.drv/gcmouse_scale.h`, `surface_frame.h`, `nativefs*.h`,
-`app_icon*.h`, `app_identity.h`, `overlay_window.h`, `physical_keyboard.h`, `cursor_scale*.h`, `steam_overlay.[ch]`, `swtor_mouse*.h`, `dlls/mmdevapi/sessionnotify.h`, `dlls/d3dx9_36/swtor_d3dx9.h`, `dlls/gw2steamclient/`, `tests/gw2/`, `.github/gw2/`, `docs/gw2/` and the workflow.
+`app_icon*.h`, `app_identity.h`, `overlay_window.h`, `physical_keyboard.h`, `cursor_scale*.h`, `steam_overlay.[ch]`, `swtor_mouse*.h`, `dlls/mmdevapi/sessionnotify.h`, `dlls/d3dx9_36/swtor_d3dx9.h`, `dlls/d3dx9_36/swtor_eval.h`, `dlls/gw2steamclient/`, `tests/gw2/`, `.github/gw2/`, `docs/gw2/` and the workflow.
 An upstream file gets a narrow hook, a call into a function of mine, with a comment that names the
 issue.
 Every line of mine in an upstream file is a possible conflict at the next rebase.
