@@ -202,6 +202,7 @@ struct d3dx_effect
     char *skip_constants_string;
 
     struct d3dx_scene scene; /* gw2, docs/gw2/adr/0036 */
+    BOOL manager_x64; /* gw2, swtor_manager.h */
 };
 
 #define INITIAL_SHARED_DATA_SIZE 4
@@ -1675,6 +1676,8 @@ static HRESULT d3dx_set_shader_constants(struct d3dx_effect *effect, struct d3dx
     return ret;
 }
 
+#include "swtor_manager.h" /* gw2, docs/gw2/adr/0036 */
+
 static HRESULT d3dx9_apply_state(struct d3dx_effect *effect, struct d3dx_pass *pass,
         struct d3dx_state *state, unsigned int parent_index, BOOL update_all)
 {
@@ -1755,6 +1758,10 @@ static HRESULT d3dx9_apply_state(struct d3dx_effect *effect, struct d3dx_pass *p
         }
         case SC_VERTEXSHADER:
             TRACE("%s, shader %p.\n", state_table[state->operation].name, *(IDirect3DVertexShader9 **)param_value);
+            /* gw2 (docs/gw2/adr/0036) */
+            if ((update_all || param_dirty)
+                    && set_shader_batched(effect, pass, param, *(void **)param_value, TRUE, &hr))
+                return hr;
             if ((update_all || param_dirty)
                     && FAILED(hr = SET_D3D_STATE(effect, SetVertexShader,
                     *(IDirect3DVertexShader9 **)param_value)))
@@ -1764,6 +1771,10 @@ static HRESULT d3dx9_apply_state(struct d3dx_effect *effect, struct d3dx_pass *p
             return hr;
         case SC_PIXELSHADER:
             TRACE("%s, shader %p.\n", state_table[state->operation].name, *(IDirect3DPixelShader9 **)param_value);
+            /* gw2 (docs/gw2/adr/0036) */
+            if ((update_all || param_dirty)
+                    && set_shader_batched(effect, pass, param, *(void **)param_value, FALSE, &hr))
+                return hr;
             if ((update_all || param_dirty)
                     && FAILED(hr = SET_D3D_STATE(effect, SetPixelShader,
                     *(IDirect3DPixelShader9 **)param_value)))
@@ -4293,6 +4304,7 @@ static HRESULT WINAPI d3dx_effect_SetStateManager(ID3DXEffect *iface, ID3DXEffec
     if (This->manager) IUnknown_Release(This->manager);
 
     This->manager = manager;
+    state_manager_changed(This); /* gw2, docs/gw2/adr/0036 */
 
     return D3D_OK;
 }

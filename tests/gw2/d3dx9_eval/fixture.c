@@ -1,16 +1,19 @@
 /* gw2 (docs/gw2/adr/0036): d3dx9's prepared evaluation of shader constants (dlls/d3dx9_36/swtor_eval.h)
- * against the code it stands in for. run.sh builds effect.c, preshader.c and shader.c with gcc for Linux.
+ * and its batches of state manager calls (swtor_manager.h) against the code they stand in for. run.sh
+ * builds effect.c, preshader.c, shader.c and swtor_batch_x64.c with gcc for Linux.
  *
  *   fixture <first seed> <seeds> <operations>
  *
  * Each seed makes eight effects from random parameters, shaders, preshaders and samplers, some of them
  * in a pool, and makes the same random calls on two sets of them. The evaluators of the first set get no
- * plan and look at their samplers in every commit, as before the change. After each call both sets have to
+ * plan and look at their samplers in every commit, as before the change, and without a plan there is no
+ * batch. An effect has a state manager that RtlIsEcCode() calls x64 code, one it calls ARM64EC code, or
+ * none. After each call both sets have to
  * have returned the same and made the same calls on the device and the state manager, in the same order
- * and with the same bytes. A quarter of the seeds each has calls that fail, callbacks that set parameters
- * or create an effect in the pool, both, or neither.
+ * and with the same bytes. A quarter of the seeds each has calls that fail, callbacks that set parameters,
+ * replace the state manager, begin or commit a pass or create an effect in the pool, both, or neither.
  *
- * At the end every kind of plan, operation and fallback has to have come up, or the seeds prove too little.
+ * At the end every kind of plan, operation, fallback and end of a batch has to have come up, or the seeds prove too little.
  * Prints "gw2 test d3dx9_eval: passed" and exits 0, or names the first difference and exits 1. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +33,7 @@ static void sort(void *base, size_t count, size_t size, int WINAPI (*compare)(co
 #define qsort sort
 #include PRESHADER /* preshader.c, from run.sh */
 #undef qsort
+#include "swtor_batch.h"
 
 #define FAIL(...) do { \
         printf("gw2 test d3dx9_eval: failed: "); \
@@ -291,8 +295,9 @@ static void put_operand(struct buffer *b, UINT n, UINT literals, UINT inputs, UI
     put(b, rnd(4) ? 4 * rnd(size) + rnd(5 - n) : rnd(4 * size - n + 1));
 }
 
-/* The preshader writes float registers from first on, and one register of booleans and of integers. */
-static void put_preshader(struct buffer *b, UINT first, UINT outputs)
+/* The preshader writes float registers from first on, and one register of booleans and of integers. Its inputs
+ * are all floats when matching. */
+static void put_preshader(struct buffer *b, UINT first, UINT outputs, BOOL matching)
 {
     static const struct {UINT code, inputs;} ops[] = {{0x100, 1}, {0x101, 1}, {0x103, 1}, {0x104, 1}, {0x105, 1},
             {0x106, 1}, {0x107, 1}, {0x108, 1}, {0x109, 1}, {0x10a, 1}, {0x10b, 1}, {0x10c, 1}, {0x200, 2}, {0x201, 2},
@@ -310,7 +315,8 @@ static void put_preshader(struct buffer *b, UINT first, UINT outputs)
         {
             p = rnd(NUMERIC);
             for (j = 0; j < i && inputs[j].shape != &shapes[p]; ++j) ;
-        } while (j < i || (simple && (shapes[p].elements || shapes[p].members)));
+        } while (j < i || (simple && (shapes[p].elements || shapes[p].members))
+                || (matching && shapes[p].type != D3DXPT_FLOAT));
         inputs[i] = (struct constant){&shapes[p], D3DXRS_FLOAT4, registers, 0, !rnd(3)};
         registers += inputs[i].count = register_count(&shapes[p], D3DXRS_FLOAT4, inputs[i].other_class);
     }
@@ -370,7 +376,7 @@ static void put_shader(struct buffer *b, BOOL vs, UINT samplers)
     /* the preshader has the registers from 0, or some in the middle */
     UINT i, p, count = 0, outputs = rnd(4) ? 1 + rnd(4) : 0, first = rnd(2) * 6, next[3] = {4, 4, 0};
     UINT want = rnd(10) ? 1 + rnd(10) : NUMERIC, start = rnd(NUMERIC);
-    BOOL overlap = !rnd(6);
+    BOOL overlap = !rnd(6), matching = rnd(2);
     DWORD version = vs ? D3DVS_VERSION(3, 0) : D3DPS_VERSION(3, 0);
 
     if (outputs && !first)
@@ -381,7 +387,11 @@ static void put_shader(struct buffer *b, BOOL vs, UINT samplers)
 
         p = (start + i * 7) % NUMERIC;
         c->shape = &shapes[p];
-        c->set = sets[rnd(ARRAY_SIZE(sets))];
+        if (matching && c->shape->members)
+            continue;
+        /* half of the shaders have a parameter in registers of its type. Any other matrix rules out a batch */
+        c->set = !matching ? sets[rnd(ARRAY_SIZE(sets))] : c->shape->type == D3DXPT_INT ? D3DXRS_INT4
+                : c->shape->type == D3DXPT_BOOL ? D3DXRS_BOOL : D3DXRS_FLOAT4;
         c->other_class = !rnd(3);
         c->count = register_count(c->shape, c->set, c->other_class);
         /* fewer registers than the parameter fills. Not for a vector of booleans: Wine writes past the table */
@@ -391,7 +401,10 @@ static void put_shader(struct buffer *b, BOOL vs, UINT samplers)
         c->index = next[c->set];
         if (c->set == D3DXRS_FLOAT4 && outputs && !overlap && c->index < first + outputs && c->index + c->count > first)
             c->index = first + outputs;
-        next[c->set] = c->index + c->count + (rnd(3) ? 0 : 1);
+        /* two in the same registers, where converting a matrix also changes what the other one left */
+        if (!matching && c->set != D3DXRS_BOOL && count && c[-1].set == c->set && !rnd(3))
+            c->index = c[-1].index;
+        next[c->set] = max(next[c->set], c->index + c->count + (rnd(3) ? 0 : 1));
         ++count;
     }
     for (i = 0; i < samplers; ++i)
@@ -401,7 +414,7 @@ static void put_shader(struct buffer *b, BOOL vs, UINT samplers)
     if (outputs)
     {
         preshader.count = 0;
-        put_preshader(&preshader, first, outputs);
+        put_preshader(&preshader, first, outputs, matching);
         put_comment(b, MAKEFOURCC('P', 'R', 'E', 'S'), &preshader);
     }
     put_constant_table(b, version, constants, count);
@@ -446,21 +459,24 @@ enum {VERTEX_SHADER = 0x92, PIXEL_SHADER = 0x93, TEXTURE = 0xa4, ADDRESS_U = 0xa
 #define PASSES 3
 #define SAMPLERS 2
 
-/* shared ones only this effect has, so that a pool in use has to grow */
-#define OWN 3
-/* All parameters, two samplers, and a technique of three passes with a vertex and a pixel shader each. */
+/* Shared ones only this effect has, so that a pool in use has to grow: the first effect has 32 shared
+ * parameters, and that many fit before a pool grows again. */
+#define OWN 2
+/* All parameters, two samplers, and a technique of three passes with a vertex and a pixel shader each. The
+ * last pass has them from two shared parameters, which another effect in the pool makes dirty. */
 static void make_effect(struct buffer *b, UINT index)
 {
     static const struct shape texture = {D3DXPC_OBJECT, D3DXPT_TEXTURE}, integer = {D3DXPC_SCALAR, D3DXPT_INT, 1, 1},
             vertex = {D3DXPC_OBJECT, D3DXPT_VERTEXSHADER}, pixel = {D3DXPC_OBJECT, D3DXPT_PIXELSHADER},
             sampler = {D3DXPC_OBJECT, D3DXPT_SAMPLER2D}, string = {D3DXPC_OBJECT, D3DXPT_STRING};
-    static struct buffer body, resources, shader;
+    static const char *const shader_names[2] = {"vs", "ps"};
+    static struct buffer body, resources, strings, shader;
     UINT i, j, types[PARAMS], values[PARAMS], sampler_type[SAMPLERS], sampler_value[SAMPLERS];
     UINT texture_type, integer_type, string_type, shader_type[2], value[PASSES][2], object = 1, resource_count = 0;
-    struct shape named = sampler, own = integer;
-    UINT own_type[OWN];
+    struct shape named = sampler, own = integer, shader_shapes[2] = {vertex, pixel};
+    UINT own_type[OWN], shader_param[2], shader_value[2];
 
-    body.count = resources.count = 0;
+    body.count = resources.count = strings.count = 0;
     put(&body, 0);
     for (i = 0; i < PARAMS; ++i)
     {
@@ -528,13 +544,34 @@ static void make_effect(struct buffer *b, UINT index)
         snprintf(own.name, sizeof(own.name), "o%u_%u", index, i);
         own_type[i] = put_typedef(&body, &own);
     }
+    for (i = 0; i < 2; ++i)
+    {
+        strcpy(shader_shapes[i].name, shader_names[i]);
+        shader_param[i] = put_typedef(&body, &shader_shapes[i]);
+        shader_value[i] = put(&body, object++);
+    }
     for (i = 0; i < PASSES; ++i)
     {
         for (j = 0; j < 2; ++j)
         {
             value[i][j] = put(&body, object++);
             shader.count = 0;
-            put_shader(&shader, !j, j ? 1 + rnd(SAMPLERS) : 0);
+            put_shader(&shader, !j, j ? 1 + rnd(SAMPLERS) : rnd(SAMPLERS + 1));
+            if (i == PASSES - 1)
+            {
+                put(&strings, body.data[shader_value[j] / sizeof(DWORD)]);
+                put(&strings, shader.count * sizeof(DWORD));
+                put_bytes(&strings, shader.data, shader.count * sizeof(DWORD));
+                put(&resources, 0);
+                put(&resources, i);
+                put(&resources, ~0u);
+                put(&resources, j);
+                put(&resources, 1);
+                put(&resources, strlen(shader_names[j]) + 1);
+                put_string(&resources, shader_names[j]);
+                ++resource_count;
+                continue;
+            }
             put(&resources, 0);
             put(&resources, i);
             put(&resources, ~0u);
@@ -550,7 +587,7 @@ static void make_effect(struct buffer *b, UINT index)
     put(b, 0xfeff0901);
     put(b, body.count * sizeof(DWORD));
     put_bytes(b, body.data, body.count * sizeof(DWORD));
-    put(b, PARAMS + SAMPLERS + OWN);
+    put(b, PARAMS + SAMPLERS + OWN + 2);
     put(b, 1);
     put(b, 2 * PASSES);
     put(b, object);
@@ -565,6 +602,13 @@ static void make_effect(struct buffer *b, UINT index)
     {
         put(b, own_type[i]);
         put(b, 0);
+        put(b, 1);
+        put(b, 0);
+    }
+    for (i = 0; i < 2; ++i)
+    {
+        put(b, shader_param[i]);
+        put(b, shader_value[i]);
         put(b, 1);
         put(b, 0);
     }
@@ -584,8 +628,9 @@ static void make_effect(struct buffer *b, UINT index)
             put(b, value[i][j]);
         }
     }
-    put(b, 0);
+    put(b, 2);
     put(b, resource_count);
+    put_bytes(b, strings.data, strings.count * sizeof(DWORD));
     put_bytes(b, resources.data, resources.count * sizeof(DWORD));
 }
 
@@ -611,12 +656,14 @@ struct object
 
 struct set
 {
-    struct object device, manager, textures[4];
+    struct object device, manager, native_manager, textures[4];
     ID3DXEffectPool *pool;
     ID3DXEffect *effect[EFFECTS];
     D3DXHANDLE block[EFFECTS];
     struct call calls[CALLS];
     UINT call_count, total, depth;
+    UINT current, pass; /* the effect of the operation, and its pass */
+    BOOL committing, beginning; /* it is CommitChanges(), or BeginPass() */
     const struct d3dx_versions *pool_versions;
 };
 
@@ -625,24 +672,37 @@ static BOOL original;
 static unsigned int seed, fail_every, callback_every;
 static struct buffer blobs[EFFECTS];
 static struct {unsigned int calls, failures, callbacks, created, moved;} seen;
+/* the calls BeginPass() makes of the state manager that is x64 code, and how often d3dx9 entered x64 code for
+ * them, on the set with plans */
+static unsigned int x64_calls, x64_entries;
+static BOOL in_batch;
 static struct set *creating; /* the set that is adding an effect to its pool */
 static BOOL early, committing; /* a commit with many calls, where the pool grows at first */
 static char moved_in; /* the method whose callback moved the pool's data in this commit */
 
 static void add_effect(struct set *set, UINT i, BOOL pool, UINT manager);
 static void set_parameter(ID3DXEffect *effect, struct set *set, D3DXHANDLE handle, UINT p, UINT how, UINT part);
+static void set_manager(ID3DXEffect *effect, struct set *set, UINT which);
 static DWORD values[1280]; /* the longest parameter is five structs of three times five matrices */
+
+/* More of the calls that set a shader fail or use the effects, since the constants come after them. */
+static BOOL often(char method)
+{
+    return method == 'V' || method == 'P';
+}
 
 /* a state manager's callback that uses the effects, the same one in both sets */
 static void callback(struct set *set, char method)
 {
     unsigned int r = mix(set->total, seed), i, p;
-    BOOL grow = early && committing;
+    BOOL grow = early && committing, outer;
 
-    if (!callback_every || set->depth || r % (grow ? 3 : callback_every))
+    if (!callback_every || set->depth || r % (grow ? 3 : often(method) ? 6 : callback_every))
         return;
     ++set->depth;
     ++seen.callbacks;
+    outer = in_batch;
+    in_batch = FALSE;
     r = mix(r, 1);
     i = r % EFFECTS;
     for (p = 0; p < EFFECTS && set->effect[i] && (grow || r & 0x100000); ++p)
@@ -658,6 +718,21 @@ static void callback(struct set *set, char method)
     }
     for (p = r >> 16 & 3; set->effect[i] && p < PARAMS; p += 4)
         set_parameter(set->effect[i], set, shapes[p].name, p, mix(r, p) % 3, mix(r, p + 1));
+    r = mix(r, 2);
+    if (r & 3)
+        i = set->current;
+    if (set->effect[i])
+        switch (r >> 2 & 7)
+        {
+            case 0: set_manager(set->effect[i], set, r >> 8); break;
+            case 1: set->effect[i]->lpVtbl->BeginPass(set->effect[i], (r >> 8) % PASSES); break;
+            /* the shaders whose registers the state manager may be getting */
+            case 3:
+            case 4: set->effect[i]->lpVtbl->BeginPass(set->effect[i], set->pass); break;
+            case 2: set->effect[i]->lpVtbl->CommitChanges(set->effect[i]); break;
+            default: break;
+        }
+    in_batch = outer;
     --set->depth;
 }
 
@@ -673,12 +748,17 @@ static HRESULT record(void *iface, char method, UINT start, UINT count, const vo
         FAIL("seed %u: an operation made more than %u calls", seed, CALLS);
     ++set->call_count;
     ++seen.calls;
+    if (object == &sets[1].manager && set->beginning && !set->depth)
+    {
+        ++x64_calls;
+        x64_entries += !in_batch;
+    }
     if (moved_in == method && !set->depth)
     {
         ++seen.moved;
         moved_in = 0;
     }
-    call->who = object == &set->manager ? 'm' : 'd';
+    call->who = object == &set->manager ? 'm' : object == &set->native_manager ? 'n' : 'd';
     call->method = method;
     call->start = start;
     call->count = count;
@@ -686,13 +766,13 @@ static HRESULT record(void *iface, char method, UINT start, UINT count, const vo
     for (i = 0; i < size; ++i)
         call->hash = (call->hash ^ bytes[i]) * 0x100000001b3ull;
     call->hr = D3D_OK;
-    if (fail_every && !(r % fail_every))
+    if (fail_every && !(r % (often(method) ? set->depth ? 2 : 6 : fail_every)))
     {
         ++seen.failures;
         call->hr = r & 0x10000 ? E_FAIL : D3DERR_INVALIDCALL;
     }
     i = call->hr;
-    if (call->who == 'm')
+    if (call->who != 'd')
         callback(set, method);
     return i;
 }
@@ -721,9 +801,19 @@ static HRESULT WINAPI SetTexture(void *iface, DWORD unit, void *texture)
 {
     return record(iface, 'T', unit, object_id(texture), NULL, 0);
 }
+static HRESULT WINAPI NativeSetTexture(void *iface, DWORD unit, void *texture)
+{
+    return SetTexture(iface, unit, texture);
+}
 static HRESULT WINAPI SetSamplerState(void *iface, DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD value)
 {
     return record(iface, 'S', sampler << 8 | type, value, NULL, 0);
+}
+
+/* what tells d3dx9 a state manager's kind */
+BOOLEAN WINAPI RtlIsEcCode(ULONG_PTR address)
+{
+    return address == (ULONG_PTR)NativeSetTexture;
 }
 
 static void *object_vtbl[8] = {unexpected, ok, ok, ok, ok, ok, ok, ok};
@@ -759,6 +849,7 @@ static void init_set(struct set *set)
 {
     static void *device[sizeof(IDirect3DDevice9Vtbl) / sizeof(void *)];
     static void *manager[sizeof(ID3DXEffectStateManagerVtbl) / sizeof(void *)];
+    static void *native_manager[ARRAY_SIZE(manager)];
     UINT i;
 
     for (i = 0; i < ARRAY_SIZE(device); ++i)
@@ -767,6 +858,8 @@ static void init_set(struct set *set)
         manager[i] = unexpected;
     COMMON(device, IDirect3DDevice9Vtbl);
     COMMON(manager, ID3DXEffectStateManagerVtbl);
+    memcpy(native_manager, manager, sizeof(manager));
+    native_manager[offsetof(ID3DXEffectStateManagerVtbl, SetTexture) / sizeof(void *)] = NativeSetTexture;
     device[offsetof(IDirect3DDevice9Vtbl, CreateVertexShader) / sizeof(void *)] = CreateShader;
     device[offsetof(IDirect3DDevice9Vtbl, CreatePixelShader) / sizeof(void *)] = CreateShader;
     device[offsetof(IDirect3DDevice9Vtbl, BeginStateBlock) / sizeof(void *)] = BeginStateBlock;
@@ -775,6 +868,7 @@ static void init_set(struct set *set)
     memset(set, 0, sizeof(*set));
     set->device = (struct object){device, set};
     set->manager = (struct object){manager, set};
+    set->native_manager = (struct object){native_manager, set};
     for (i = 0; i < ARRAY_SIZE(set->textures); ++i)
         set->textures[i] = (struct object){object_vtbl, set, i + 1};
     if (D3DXCreateEffectPool(&set->pool) != D3D_OK)
@@ -785,6 +879,11 @@ static void init_set(struct set *set)
 
 static unsigned int kinds[PLAN_PRESHADER + 1], op_kinds[PLAN_OP_CALL + 1], ops_seen[ARRAY_SIZE(pres_op_info)];
 static struct {unsigned int plans, pure, impure, overlap, interpreted, no_plan, simple, other;} coverage;
+
+/* how the batches ended: with all calls made, or at the shader, a constant or a sampler, which failed or
+ * changed something, and how many calls of each method they had */
+enum batch_part {AT_SHADER, AT_CONSTANT, AT_SAMPLER, BATCH_PARTS};
+static struct {unsigned int complete, failed[BATCH_PARTS], changed[BATCH_PARTS], nested, commit, longest, too_long;} batches;
 
 HRESULT __real_d3dx_create_param_eval(struct d3dx_parameters_store *parameters, void *byte_code, unsigned int size,
         D3DXPARAMETER_TYPE type, struct d3dx_param_eval **out, struct d3dx_versions *versions,
@@ -818,6 +917,7 @@ void __wrap_d3dx_free_param_eval(struct d3dx_param_eval *peval)
         if ((plan = peval->plan))
         {
             ++coverage.plans;
+            batches.too_long += plan->repeatable && 1 + plan->run_count + peval->sampler_call_count > BATCH_MAX_CALLS;
             for (i = 0; i < plan->set_count; ++i)
                 ++kinds[plan->sets[i].kind];
             for (i = 0; i < plan->op_count; ++i)
@@ -844,8 +944,80 @@ void __wrap_d3dx_free_param_eval(struct d3dx_param_eval *peval)
     __real_d3dx_free_param_eval(peval);
 }
 
+static unsigned int batch_methods[sizeof(ID3DXEffectStateManagerVtbl) / sizeof(void *)];
+
+static unsigned long long hash_registers(const struct d3dx_regstore *rs)
+{
+    unsigned long long hash = 0xcbf29ce484222325ull;
+    unsigned int table, i;
+
+    for (table = PRES_REGTAB_OCONST; table <= PRES_REGTAB_OICONST; ++table)
+        for (i = 0; i < get_offset_reg(table, rs->table_sizes[table]); ++i)
+            hash = (hash ^ ((const DWORD *)rs->tables[table])[i]) * 0x100000001b3ull;
+    return hash;
+}
+
+/* What d3dx9 does when the shader's own call stops a batch. The seeds seldom have that with a shader where
+ * it would matter, so I do it before each batch. */
+static void evaluate_again(const struct manager_batch *batch)
+{
+    struct d3dx_param_eval *peval = CONTAINING_RECORD(batch->evaluated[1], struct d3dx_param_eval, shader_inputs.update_version);
+    unsigned long long hash = hash_registers(&peval->pres.regs);
+    struct eval_plan *plan = peval->plan;
+    UINT64 dirty;
+
+    if ((dirty = plan_dirty(plan->pres_versions, plan->pres_count, peval->pres.inputs.update_version)))
+        plan_preshader(plan, &peval->pres, dirty);
+    plan_stage_dirty(plan, peval, plan_dirty(plan->versions, plan->set_count, peval->shader_inputs.update_version));
+    if (hash_registers(&peval->pres.regs) != hash)
+        FAIL("seed %u: a shader in a batch has other constants when they are evaluated again", seed);
+}
+
+unsigned int CDECL __real_d3dx_run_manager_batch(ID3DXEffectStateManager *manager, const struct manager_batch *batch,
+        HRESULT *hr);
+unsigned int CDECL __wrap_d3dx_run_manager_batch(ID3DXEffectStateManager *manager, const struct manager_batch *batch,
+        HRESULT *hr)
+{
+    struct set *set = ((struct object *)manager)->set;
+    unsigned int i, done;
+    enum batch_part part;
+    SIZE_T method;
+
+    if (set != &sets[1] || manager != (void *)&set->manager)
+        FAIL("a batch for a state manager that isn't x64 code");
+    for (i = 0; i < batch->count; ++i)
+        ++batch_methods[batch->calls[i].method / sizeof(void *)];
+    batches.nested += !!set->depth;
+    batches.commit += set->committing && !set->depth;
+    batches.longest = max(batches.longest, batch->count);
+    evaluate_again(batch);
+    x64_entries += set->beginning && !set->depth;
+    in_batch = TRUE;
+    done = __real_d3dx_run_manager_batch(manager, batch, hr);
+    in_batch = FALSE;
+    if (done == batch->count)
+    {
+        ++batches.complete;
+        return done;
+    }
+    method = batch->calls[done].method;
+    part = !done ? AT_SHADER : method == offsetof(ID3DXEffectStateManagerVtbl, SetTexture)
+            || method == offsetof(ID3DXEffectStateManagerVtbl, SetSamplerState) ? AT_SAMPLER : AT_CONSTANT;
+    ++(FAILED(*hr) ? batches.failed : batches.changed)[part];
+    return done;
+}
+
 /* ---- the calls */
 
+/* half the time the one that is x64 code */
+static void set_manager(ID3DXEffect *effect, struct set *set, UINT which)
+{
+    struct object *const managers[] = {&set->manager, &set->manager, &set->native_manager, NULL};
+
+    effect->lpVtbl->SetStateManager(effect, (ID3DXEffectStateManager *)managers[which % ARRAY_SIZE(managers)]);
+}
+
+/* manager: 0 is none, 1 or 2 the one that is x64 code, 3 the other */
 static void add_effect(struct set *set, UINT i, BOOL pool, UINT manager)
 {
     HRESULT hr;
@@ -859,7 +1031,7 @@ static void add_effect(struct set *set, UINT i, BOOL pool, UINT manager)
         FAIL("seed %u: creating effect %u returned %#x", seed, i, (unsigned int)hr);
     set->block[i] = NULL;
     if (manager)
-        set->effect[i]->lpVtbl->SetStateManager(set->effect[i], (ID3DXEffectStateManager *)&set->manager);
+        set_manager(set->effect[i], set, manager - 1);
 }
 
 static HRESULT set_result;
@@ -940,6 +1112,9 @@ static HRESULT run_step(struct set *set, const struct step *step)
     UINT p;
 
     original = set == &sets[0];
+    set->current = step->effect;
+    set->committing = step->op == COMMIT;
+    set->beginning = step->op == BEGIN_PASS;
     early = step->early;
     if (!effect)
     {
@@ -963,7 +1138,7 @@ static HRESULT run_step(struct set *set, const struct step *step)
             return set_result;
         }
         case BEGIN: return effect->lpVtbl->Begin(effect, NULL, step->r % 5 ? D3DXFX_DONOTSAVESTATE : 0);
-        case BEGIN_PASS: return effect->lpVtbl->BeginPass(effect, step->r % PASSES);
+        case BEGIN_PASS: return effect->lpVtbl->BeginPass(effect, set->pass = step->r % PASSES);
         case COMMIT:
             /* only between two calls does a plan look whether the pool moved */
             if ((committing = step->early && callback_every && !(step->r & 7)))
@@ -987,7 +1162,8 @@ static HRESULT run_step(struct set *set, const struct step *step)
             block = set->block[step->effect];
             return block ? effect->lpVtbl->ApplyParameterBlock(effect, block) : D3D_OK;
         case MANAGER:
-            return effect->lpVtbl->SetStateManager(effect, step->r % 3 ? (ID3DXEffectStateManager *)&set->manager : NULL);
+            set_manager(effect, set, step->r);
+            return D3D_OK;
         case CLONE:
             if (FAILED(hr = effect->lpVtbl->CloneEffect(effect, (IDirect3DDevice9 *)&set->device, &clone)))
                 return hr;
@@ -1033,7 +1209,7 @@ static void run_seed(unsigned int operations)
         UINT r = rnd(1000);
         struct step step = {SET, rnd(4) ? last : rnd(EFFECTS), rnd(PARAMS), rnd(24), rnd(256), rnd(1 << 16), i < operations / 2};
 
-        step.op = r < 520 ? SET : r < 860 ? COMMIT : r < 900 ? BEGIN : r < 930 ? END_PASS : r < 940 ? END
+        step.op = r < 460 ? SET : r < 800 ? COMMIT : r < 840 ? BEGIN : r < 930 ? END_PASS : r < 940 ? END
                 : r < 950 ? RECORD : r < 965 ? RECORD_END : r < 980 ? APPLY : r < 988 ? MANAGER : r < 994 ? CLONE : RELEASE;
         if (step.op == COMMIT && sets[0].effect[step.effect])
         {
@@ -1080,6 +1256,10 @@ static void run_seed(unsigned int operations)
 
 int main(int argc, char **argv)
 {
+#define METHOD(name) offsetof(ID3DXEffectStateManagerVtbl, name)
+    static const SIZE_T methods[] = {METHOD(SetVertexShader), METHOD(SetVertexShaderConstantF), METHOD(SetVertexShaderConstantI),
+            METHOD(SetVertexShaderConstantB), METHOD(SetPixelShader), METHOD(SetPixelShaderConstantF),
+            METHOD(SetPixelShaderConstantI), METHOD(SetPixelShaderConstantB), METHOD(SetTexture), METHOD(SetSamplerState)};
     unsigned int first, count, operations, i;
 
     if (argc != 4)
@@ -1097,6 +1277,19 @@ int main(int argc, char **argv)
     printf("gw2 test d3dx9_eval: %u plans, preshaders: %u pure, %u not, %u overlapped, %u interpreted; %u without a plan;"
             " samplers: %u simple, %u not\n", coverage.plans, coverage.pure, coverage.impure, coverage.overlap,
             coverage.interpreted, coverage.no_plan, coverage.simple, coverage.other);
+    printf("gw2 test d3dx9_eval: BeginPass entered x64 code %u times for %u calls of its state manager\n",
+            x64_entries, x64_calls);
+    printf("gw2 test d3dx9_eval: %u batches made all their calls, the longest %u; %u were made in a callback and %u in a"
+            " commit, and %u shaders had too many calls; at the"
+            " shader, a constant and a sampler %u, %u and %u failed, and %u, %u and %u changed something\n",
+            batches.complete, batches.longest, batches.nested, batches.commit, batches.too_long, batches.failed[AT_SHADER], batches.failed[AT_CONSTANT],
+            batches.failed[AT_SAMPLER], batches.changed[AT_SHADER], batches.changed[AT_CONSTANT], batches.changed[AT_SAMPLER]);
+    for (i = 0; i < ARRAY_SIZE(methods); ++i)
+        if (!batch_methods[methods[i] / sizeof(void *)])
+            FAIL("no batch called the method at %#x", (unsigned int)methods[i]);
+    for (i = 0; i < BATCH_PARTS; ++i)
+        if (!batches.failed[i] || !batches.changed[i])
+            FAIL("no batch failed or changed something in part %u", i);
     for (i = 0; i < ARRAY_SIZE(kinds); ++i)
         if (!kinds[i])
             FAIL("no constant of kind %u came up", i);
@@ -1107,7 +1300,8 @@ int main(int argc, char **argv)
         if (!ops_seen[i])
             FAIL("no instruction %s came up", pres_op_info[i].mnem);
     if (!coverage.pure || !coverage.impure || !coverage.overlap || !coverage.interpreted || !coverage.no_plan
-            || !coverage.simple || !coverage.other || !seen.failures || !seen.callbacks || !seen.created || !seen.moved)
+            || !coverage.simple || !coverage.other || !seen.failures || !seen.callbacks || !seen.created || !seen.moved
+            || !batches.complete || !batches.nested || !batches.commit || !batches.too_long)
         FAIL("something above came up zero times");
     printf("gw2 test d3dx9_eval: passed\n");
     return 0;

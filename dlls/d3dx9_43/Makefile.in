@@ -24,6 +24,7 @@ SOURCES = \
 	skin.c \
 	sprite.c \
 	surface.c \
+	swtor_batch_x64.c \
 	texture.c \
 	util.c \
 	volume.c \
