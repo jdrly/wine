@@ -192,14 +192,25 @@ static void pump( DWORD ms )
     }
 }
 
-/* runs the Mac program <arg> and waits for it */
-static DWORD WINAPI helper_thread( void *arg )
+/* runs the Mac program with the arguments <argv> and waits for it */
+static DWORD WINAPI helper_thread( void *argv )
 {
     LONG (WINAPI *spawnvp)( char * const argv[], int wait ) =
         (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "__wine_unix_spawnvp" );
-    char *argv[] = { arg, NULL };
 
     if (spawnvp) spawnvp( argv, 1 );
+    return 0;
+}
+
+/* the same, while this thread goes on reading its messages, and for <ms> after it */
+static int run_helper( char *argv[], DWORD ms )
+{
+    HANDLE thread = CreateThread( NULL, 0, helper_thread, argv, 0, NULL );
+
+    if (!thread) return fail( "CreateThread" );
+    while (WaitForSingleObject( thread, 0 ) == WAIT_TIMEOUT) pump( 20 );
+    CloseHandle( thread );
+    pump( ms );
     return 0;
 }
 
@@ -218,8 +229,7 @@ static int check_cursor( const char *when, int x, int y )
 /* puts the cursor on the window and makes this the active application. Returns the number of failures. */
 static int come_forward( HWND hwnd, POINT *mid )
 {
-    char *activate = getenv( "GW2_TEST_ACTIVATE" );
-    HANDLE thread;
+    char *activate[] = { getenv( "GW2_TEST_ACTIVATE" ), NULL };
     int bad;
 
     mid->x = 100;
@@ -233,13 +243,7 @@ static int come_forward( HWND hwnd, POINT *mid )
     mid->y &= ~1;
     if (!SetCursorPos( mid->x, mid->y )) return fail( "SetCursorPos" );
     bad = check_cursor( "before it is hidden", mid->x, mid->y );
-    if (activate)
-    {
-        if (!(thread = CreateThread( NULL, 0, helper_thread, activate, 0, NULL ))) return fail( "CreateThread" );
-        while (WaitForSingleObject( thread, 0 ) == WAIT_TIMEOUT) pump( 20 );
-        CloseHandle( thread );
-        pump( 500 );
-    }
+    if (activate[0]) bad += run_helper( activate, 500 );
     return bad;
 }
 
@@ -282,7 +286,8 @@ static BOOL read_moves( const POINT *mid, LONG *camera )
 
 static int check_look( HWND hwnd )
 {
-    char *moves = getenv( "GW2_TEST_MOVES" );
+    char *moves[] = { getenv( "GW2_TEST_MOVES" ), NULL };
+    char *settle[] = { moves[0], (char *)"settle", NULL };
     LARGE_INTEGER freq, start, now;
     int frame, rest = 0, bad;
     LONG camera = 0;
@@ -290,9 +295,12 @@ static int check_look( HWND hwnd )
     HANDLE thread;
     POINT mid;
 
-    if (!moves) return fail( "GW2_TEST_MOVES" );
+    if (!moves[0]) return fail( "GW2_TEST_MOVES" );
     QueryPerformanceFrequency( &freq );
     bad = come_forward( hwnd, &mid );
+    /* The driver takes the distance of come_forward's warp off the next move, as macOS adds it to a mouse's.
+       Posted moves come without it, so one that goes nowhere uses it up before the look. */
+    bad += run_helper( settle, 200 );
     ShowCursor( FALSE );
     pump( 200 );
     if (!(thread = CreateThread( NULL, 0, helper_thread, moves, 0, NULL ))) return fail( "CreateThread" );
