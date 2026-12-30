@@ -141,11 +141,14 @@ mouse_scale() {
 }
 
 # docs/gw2/adr/0035 and 0026: whole mouse-looks and the pointer above the game's Space, under ASan with
-# UBSan. The replay can't see cocoa_app.m, so I also check there that the warp comes before the cursor shows.
+# UBSan and, for its threads, under TSan. The replay can't see cocoa_app.m, so I also check there that the warp comes before the cursor shows.
 mouse_replay() {
   gcc -std=gnu2x -g -Wall -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
     -o "$tmp/mouse_replay" tests/gw2/native/mouse_replay.c -lm
   "$tmp/mouse_replay"
+  gcc -std=gnu2x -g -O1 -Wall -Werror -fsanitize=thread -o "$tmp/mouse_replay_tsan" tests/gw2/native/mouse_replay.c -lm
+  # TSan can't map its memory under some kernels' address randomization
+  TSAN_OPTIONS=halt_on_error=1 setarch -R "$tmp/mouse_replay_tsan"
   sed -n '/^    - (void) unhideCursor$/,/^    }$/p' dlls/winemac.drv/cocoa_app.m | tr '\n' ' ' |
     grep -q 'swtorMouseUpdate\].*updateCursor:FALSE\]' ||
     { echo "unhideCursor shows the cursor before relative mode has ended"; return 1; }

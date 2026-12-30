@@ -21,7 +21,12 @@
  * driver's RawMouseWhenCursorHidden option on, written as above, or unset (docs/gw2/adr/0035). The
  * positions are the same either way. Relative mode begins only in the active application, so it first
  * runs GW2_TEST_ACTIVATE, tests/gw2/native/activate, as fullscreen.c does. Whether the mode began and
- * ended is in the driver's trace, which winemac.zsh reads. */
+ * ended is in the driver's trace, which winemac.zsh reads.
+ *
+ * With GW2_TEST_MOUSE=look it has the option on and turns a camera as SWTOR does, while GW2_TEST_MOVES,
+ * tests/gw2/native/mouse_moves, posts movement to macOS. It prints how far the camera turned, and
+ * winemac.zsh compares that with what the driver sent. The time between SetCursorPos and the next read
+ * changes from frame to frame, since a move could get lost there at some of them. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -187,7 +192,8 @@ static void pump( DWORD ms )
     }
 }
 
-static DWORD WINAPI activate_thread( void *arg )
+/* runs the Mac program <arg> and waits for it */
+static DWORD WINAPI helper_thread( void *arg )
 {
     LONG (WINAPI *spawnvp)( char * const argv[], int wait ) =
         (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "__wine_unix_spawnvp" );
@@ -209,29 +215,38 @@ static int check_cursor( const char *when, int x, int y )
     return 1;
 }
 
-static int check_mouse( HWND hwnd )
+/* puts the cursor on the window and makes this the active application. Returns the number of failures. */
+static int come_forward( HWND hwnd, POINT *mid )
 {
     char *activate = getenv( "GW2_TEST_ACTIVATE" );
-    POINT mid = { 100, 80 };
-    int i, bad = 0;
     HANDLE thread;
+    int bad;
 
+    mid->x = 100;
+    mid->y = 80;
     /* on top, so that the pointer is over this window when the application becomes active, and at even
        positions, which are whole points in Retina mode too */
     SetCursor( LoadCursorW( NULL, (const WCHAR *)IDC_ARROW ) ); /* without a cursor it counts as hidden */
     SetWindowPos( hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE );
-    ClientToScreen( hwnd, &mid );
-    mid.x &= ~1;
-    mid.y &= ~1;
-    if (!SetCursorPos( mid.x, mid.y )) return fail( "SetCursorPos" );
-    bad += check_cursor( "before it is hidden", mid.x, mid.y );
+    ClientToScreen( hwnd, mid );
+    mid->x &= ~1;
+    mid->y &= ~1;
+    if (!SetCursorPos( mid->x, mid->y )) return fail( "SetCursorPos" );
+    bad = check_cursor( "before it is hidden", mid->x, mid->y );
     if (activate)
     {
-        if (!(thread = CreateThread( NULL, 0, activate_thread, activate, 0, NULL ))) return fail( "CreateThread" );
+        if (!(thread = CreateThread( NULL, 0, helper_thread, activate, 0, NULL ))) return fail( "CreateThread" );
         while (WaitForSingleObject( thread, 0 ) == WAIT_TIMEOUT) pump( 20 );
         CloseHandle( thread );
         pump( 500 );
     }
+    return bad;
+}
+
+static int check_mouse( HWND hwnd )
+{
+    POINT mid;
+    int i, bad = come_forward( hwnd, &mid );
 
     ShowCursor( FALSE );
     pump( 200 );
@@ -244,6 +259,58 @@ static int check_mouse( HWND hwnd )
     bad += check_cursor( "shown again", mid.x + 20, mid.y + 10 );
     SetCursorPos( mid.x, mid.y );
     bad += check_cursor( "after it was shown", mid.x, mid.y );
+    return bad;
+}
+
+/* adds each move's distance from <mid> to <camera>. Returns whether there was one. */
+static BOOL read_moves( const POINT *mid, LONG *camera )
+{
+    BOOL moved = FALSE;
+    MSG msg;
+
+    while (PeekMessageW( &msg, NULL, 0, 0, PM_REMOVE ))
+    {
+        if (msg.message == WM_MOUSEMOVE)
+        {
+            *camera += msg.pt.x - mid->x;
+            moved = TRUE;
+        }
+        DispatchMessageW( &msg );
+    }
+    return moved;
+}
+
+static int check_look( HWND hwnd )
+{
+    char *moves = getenv( "GW2_TEST_MOVES" );
+    LARGE_INTEGER freq, start, now;
+    int frame, rest = 0, bad;
+    LONG camera = 0;
+    BOOL moved = FALSE;
+    HANDLE thread;
+    POINT mid;
+
+    if (!moves) return fail( "GW2_TEST_MOVES" );
+    QueryPerformanceFrequency( &freq );
+    bad = come_forward( hwnd, &mid );
+    ShowCursor( FALSE );
+    pump( 200 );
+    if (!(thread = CreateThread( NULL, 0, helper_thread, moves, 0, NULL ))) return fail( "CreateThread" );
+    /* and some frames after the last move, for what the driver still holds */
+    for (frame = 0; rest < 50; frame++)
+    {
+        if (!WaitForSingleObject( thread, 0 )) rest++;
+        if (moved) SetCursorPos( mid.x, mid.y );
+        QueryPerformanceCounter( &start );
+        do QueryPerformanceCounter( &now );
+        while ((now.QuadPart - start.QuadPart) * 1000000 < frame % 8 * 5 * freq.QuadPart);
+        moved = read_moves( &mid, &camera );
+        Sleep( 4 );
+    }
+    CloseHandle( thread );
+    ShowCursor( TRUE );
+    pump( 200 );
+    printf( "gw2 test window: the camera turned %ld in %d frames\n", camera, frame );
     return bad;
 }
 
@@ -268,7 +335,7 @@ int main( void )
         }
         if (on && set_option( L"PhysicalKeyboard" )) return 1;
     }
-    if (mouse && !strcmp( mouse, "on" ) && set_option( L"RawMouseWhenCursorHidden" )) return 1;
+    if (mouse && strcmp( mouse, "off" ) && set_option( L"RawMouseWhenCursorHidden" )) return 1;
 
     cls.hInstance = GetModuleHandleW( NULL );
     if (!RegisterClassW( &cls )) return fail( "RegisterClass" );
@@ -295,7 +362,7 @@ int main( void )
     pump( 250 );
     if (mouse)
     {
-        int bad = check_mouse( hwnd );
+        int bad = strcmp( mouse, "look" ) ? check_mouse( hwnd ) : check_look( hwnd );
 
         printf( "gw2 test window: mouse %s: %d wrong\n", mouse, bad );
         if (bad) return 1;

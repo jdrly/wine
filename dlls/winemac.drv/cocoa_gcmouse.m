@@ -29,6 +29,7 @@
 
 
 static NSMutableSet<GCMouse *> *configured_mice;
+static unsigned int configured_count;  /* the same for other threads (docs/gw2/adr/0035) */
 
 
 static void configure_mouse(GCMouse *mouse)
@@ -42,16 +43,17 @@ static void configure_mouse(GCMouse *mouse)
 
     [input setMouseMovedHandler:^(GCMouseInput *input, float delta_x, float delta_y) {
         struct raw_mouse raw;
+        int x, y;
 
-        gcmouse_add_movement(&remainder_x, &remainder_y, delta_x, delta_y, gcmouse_scale);
-        raw.data[0].x = gcmouse_take_counts(&remainder_x);
-        raw.data[0].y = gcmouse_take_counts(&remainder_y);
-
+        if (!gcmouse_take_report(&remainder_x, &remainder_y, delta_x, delta_y, gcmouse_scale, &x, &y)) return;
+        raw.data[0].x = x;
+        raw.data[0].y = y;
         raw.count = 1;
         macdrv_send_mouse_input(NULL, 0, 0, 0, 0, NtGetTickCount(), &raw);
     }];
 
     [configured_mice addObject:mouse];
+    __atomic_store_n(&configured_count, [configured_mice count], __ATOMIC_SEQ_CST);
 }
 
 
@@ -61,6 +63,7 @@ static void remove_mouse(GCMouse *mouse)
 
     [[mouse mouseInput] setMouseMovedHandler:nil];
     [configured_mice removeObject:mouse];
+    __atomic_store_n(&configured_count, [configured_mice count], __ATOMIC_SEQ_CST);
 }
 
 
@@ -105,7 +108,7 @@ void macdrv_start_gcmouse_input(void)
 bool macdrv_gcmouse_input_active(void)
 {
 #ifdef MAC_OS_VERSION_11_0
-    return [configured_mice count] != 0;
+    return __atomic_load_n(&configured_count, __ATOMIC_SEQ_CST) != 0;
 #else
     return false;
 #endif

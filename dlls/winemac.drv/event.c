@@ -26,6 +26,7 @@
 
 #include "config.h"
 #include "macdrv.h"
+#include "swtor_mouse.h"  /* GW2 on Mac (docs/gw2/adr/0035) */
 
 #include <poll.h>
 
@@ -398,5 +399,7 @@ BOOL macdrv_ProcessEvents(DWORD mask)
     }
 
     if (count) TRACE("processed %d events\n", count);
+    if (raw_mouse_when_cursor_hidden && mask == QS_ALLINPUT) /* GW2 on Mac (docs/gw2/adr/0035) */
+        macdrv_swtor_mouse_send(data->queue);
     return mask == QS_ALLINPUT && !check_fd_events(macdrv_get_event_queue_fd(data->queue), POLLIN);
 }
