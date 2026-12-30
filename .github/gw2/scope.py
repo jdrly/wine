@@ -50,7 +50,7 @@ TABLE = [(pattern, kind) for kind, patterns in (
     (WINEMAC, ("dlls/winemac.drv/*", "tests/gw2/winemac.zsh", "tests/gw2/fullscreen.c",
                "tests/gw2/layered.c", "tests/gw2/window.c", "tests/gw2/native/activate.m",
                "tests/gw2/native/app_*", "tests/gw2/native/cursor_scale*", "tests/gw2/native/frames*",
-               "tests/gw2/native/mouse_scale*", "tests/gw2/native/mouse_replay*",
+               "tests/gw2/native/mouse_*",
                "tests/gw2/native/nativefs*")),
     (MMDEVAPI, ("dlls/mmdevapi/*", "tests/gw2/mmdevapi*", "tests/gw2/sessions.c")),
     (D3DX9, ("dlls/d3dx9_36/*", "dlls/d3dx9_43/*", "tests/gw2/d3dx9*")),
@@ -234,7 +234,7 @@ def self_test():
                "dlls/winemac.drv/steam_overlay.c",
                "tests/gw2/fullscreen.c", "tests/gw2/window.c", "tests/gw2/layered.c", "tests/gw2/native/app_icon.m",
                "tests/gw2/native/app_identity.zsh", "tests/gw2/native/nativefs.c", "tests/gw2/native/frames.c",
-               "tests/gw2/native/mouse_scale.c", "tests/gw2/native/mouse_replay.c",
+               "tests/gw2/native/mouse_scale.c", "tests/gw2/native/mouse_replay.c", "tests/gw2/native/mouse_moves.c",
                "tests/gw2/native/cursor_scale.c", "tests/gw2/native/activate.m"]
     mmdevapi = ["dlls/mmdevapi/sessionnotify.h", "tests/gw2/mmdevapi.zsh", "tests/gw2/sessions.c"]
     d3dx9 = ["dlls/d3dx9_36/effect.c", "dlls/d3dx9_36/swtor_d3dx9.h", "dlls/d3dx9_43/Makefile.in",

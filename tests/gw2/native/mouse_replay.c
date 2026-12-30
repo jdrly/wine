@@ -3,9 +3,16 @@
  * A game that turns its camera by WM_MOUSEMOVE hides the cursor while a button is down, adds the cursor's
  * distance from the centre to its camera at each move, and puts the cursor back with SetCursorPos once a
  * frame. mouse_scale.c checks the arithmetic of one move. This plays the whole of it: the mouse, the main
- * thread and its queue, the server's cursor, the messages and the game, a millisecond at a time. What to
- * send, hold and drop is the driver's own code from swtor_mouse.h. The functions named after the methods
- * in swtor_mouse_methods.h only repeat the order of their steps, so a change there has to come here too.
+ * thread and its queue, the server's cursor and its messages, the thread that reads them and the game, a
+ * millisecond at a time. What to send, hold and drop, and whom to wake, is the driver's own code from
+ * swtor_mouse.h. The functions named after the methods in swtor_mouse_methods.h only repeat the order of
+ * their steps, so a change there has to come here too.
+ *
+ * The server is as server/queue.c has it: a SetCursorPos queues a move of its own, a move merges into the last
+ * message when that is a move too, and a message stays queued while the reading thread takes its copy. A move
+ * merged into it in that time is lost. The reading thread asks the driver only after a wake.
+ *
+ * At the end the same steps run on real threads. Lint builds this for TSan too.
  *
  * It also sweeps the pointer over the windows macOS keeps above the game's fullscreen Space
  * (nativefs_pointer.h, docs/gw2/adr/0026).
@@ -15,8 +22,10 @@
  *
  * Prints "gw2 test mouse_replay: passed" and exits 0, or names each case that failed and exits 1. */
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "../../../dlls/winemac.drv/swtor_mouse.h"
 #include "../../../dlls/winemac.drv/nativefs_pointer.h"
@@ -37,61 +46,85 @@ struct message
 {
     enum { MOVE, DOWN, UP } kind;
     int x, y;       /* the server's cursor, or the button in x */
-    int dx, dy;     /* MOVE: what the driver sent */
+    int dx, dy;     /* MOVE: what the driver sent of it */
     bool counts;    /* MOVE: sent under the hold, so the game has to count it once */
+};
+
+struct messages
+{
+    struct message list[1024];
+    int count;
 };
 
 struct block        /* on the main thread's queue */
 {
-    enum { HIDE, SHOW, POSITION } kind;
-    int x, y;
-    unsigned int generation;
+    enum { HIDE, SHOW } kind;
 };
 
 struct replay
 {
     /* the test's choices */
     int frame, latency;     /* milliseconds a frame takes, and between the main thread's turns */
+    int reading;            /* milliseconds between two reads */
     int ignore;             /* the moves the game ignores at the start of a look */
+    bool main_sends;        /* the control: the main thread sends, also while a message is being read */
     bool release_sends;     /* the control: a release sends what is held, whatever waits */
-    bool no_generations;    /* the control: a late SetCursorPos counts for the current look */
+    bool press_resets;      /* the control: a second button ends the hold too */
 
     int ms;
     /* the server */
     int x, y;
-    struct message messages[1024];
-    int message_count;
+    struct messages queue;
+    long lost;              /* movement merged into a message on its way out, or replaced by a SetCursorPos before
+                               a read, both axes, without a sign */
     /* the driver */
     struct block blocks[256];
     int block_count;
     struct swtor_mouse mouse;
-    int queued;
-    bool hidden, relative, visible;
-    int position_x, position_y;
+    bool woken;             /* the reading thread has to ask the driver */
+    bool main_due;          /* main_sends: the main thread has to send */
+    int wakes;
+    double timer_at;        /* 0 without one */
+    bool hidden, visible;
     double mac_x, mac_y;
     int down;
-    struct { unsigned int generation; double at; } timers[64];
-    int timer_count;
     int sends;              /* relative moves, over all looks */
     struct swtor_mouse_log last;  /* the log of the last look that ended */
     int early_reveals;      /* the cursor showed before it was in place */
     /* the game */
+    struct messages read;   /* what its window's thread has read since the last frame */
     bool look, moved;
     int buttons, ignored, saved_x, saved_y;
     long camera_x, camera_y;
     long over;              /* what the camera counted more than once, both axes, without a sign */
-    unsigned int late_generation;  /* when its other thread began its SetCursorPos at the last unlock */
 };
+
+static struct replay *playing;  /* for the two calls out of swtor_mouse.h */
+static int thread;              /* its address stands for the game's queue */
 
 static double now( const struct replay *r )
 {
     return r->ms / 1000.0;
 }
 
-static void post( struct replay *r, struct message message )
+static void wake( void *queue )
 {
-    if (r->message_count == sizeof(r->messages) / sizeof(r->messages[0])) check( false, "too many messages" );
-    else r->messages[r->message_count++] = message;
+    check( queue == &thread, "the wake goes to another thread's queue" );
+    playing->wakes++;
+    if (playing->main_sends) playing->main_due = true;
+    else playing->woken = true;
+}
+
+static void later( double seconds )
+{
+    check( !playing->timer_at, "a second timer is on its way" );
+    playing->timer_at = now( playing ) + seconds;
+}
+
+static void add( struct messages *messages, struct message message )
+{
+    if (messages->count == sizeof(messages->list) / sizeof(messages->list[0])) check( false, "too many messages" );
+    else messages->list[messages->count++] = message;
 }
 
 static void queue( struct replay *r, struct block block )
@@ -100,67 +133,62 @@ static void queue( struct replay *r, struct block block )
     else r->blocks[r->block_count++] = block;
 }
 
-/* the driver's main thread */
+/* the server gets a move: to a position, or by <dx>, <dy> from the driver. <reading> says that the first
+   message is on its way out. */
+static void server_move( struct replay *r, int x, int y, int dx, int dy, bool counts, bool reading )
+{
+    struct message *last = r->queue.count ? &r->queue.list[r->queue.count - 1] : NULL;
 
-static void mouse_send( struct replay *r )
+    r->x = x, r->y = y;
+    if (!last || last->kind != MOVE)
+    {
+        add( &r->queue, (struct message){ MOVE, x, y, dx, dy, counts } );
+        return;
+    }
+    if (!dx && !dy)  /* a SetCursorPos, and what nobody has read of the moves before is gone */
+    {
+        r->lost += labs( last->dx ) + labs( last->dy );
+        last->dx = last->dy = 0;
+    }
+    last->x = x, last->y = y;
+    last->dx += dx, last->dy += dy;
+    last->counts = counts;
+    if (reading && r->queue.count == 1) r->lost += labs( dx ) + labs( dy );
+}
+
+/* the driver */
+
+/* what macdrv_swtor_mouse_send does, <on_main> for the control */
+static void mouse_send( struct replay *r, bool on_main )
 {
     struct swtor_mouse_look *look = &r->mouse.look;
     bool counts = look->recentring && !(look->waiting && swtor_mouse_hold_left( look, now( r ) ) <= 0);
+    struct swtor_mouse_target target;
     int x, y;
 
-    if (!r->relative || !swtor_mouse_take_move( look, now( r ), &x, &y )) return;
+    if (!swtor_mouse_take( &r->mouse, &thread, now( r ), &target, &x, &y )) return;
     r->sends++;
-    r->position_x += x, r->position_y += y;
-    r->x += x, r->y += y;
-    post( r, (struct message){ MOVE, r->x, r->y, x, y, counts } );
+    server_move( r, r->x + x, r->y + y, x, y, counts, on_main );
 }
 
-static void mouse_send_due( struct replay *r )
+static void main_turn( struct replay *r )
 {
-    double wait;
-
-    if (!r->relative) return;
-    if (swtor_mouse_send_now( &r->mouse, r->queued, now( r ), &wait )) mouse_send( r );
-    else if (wait)
-    {
-        if (r->timer_count == sizeof(r->timers) / sizeof(r->timers[0])) { check( false, "too many timers" ); return; }
-        r->timers[r->timer_count].generation = r->mouse.generation;
-        r->timers[r->timer_count++].at = now( r ) + wait;
-    }
-}
-
-static void mouse_begin( struct replay *r )
-{
-    r->position_x = floor( r->mac_x ), r->position_y = floor( r->mac_y );
-    swtor_mouse_begin( &r->mouse );
-    r->relative = true;
+    if (r->main_due) mouse_send( r, true );
+    r->main_due = false;
 }
 
 static void mouse_end( struct replay *r )
 {
-    if (!r->relative) return;
-    mouse_send( r );
-    r->mac_x = r->position_x, r->mac_y = r->position_y;
-    swtor_mouse_next_generation( &r->mouse );
-    r->relative = false;
-    r->last = r->mouse.look.log;
-    check( fabs( r->last.got_x - r->last.sent_x - r->last.dropped_x - r->mouse.look.sum_x ) < 0.01 &&
-           fabs( r->last.got_y - r->last.sent_y - r->last.dropped_y - r->mouse.look.sum_y ) < 0.01,
-           "a look's log doesn't add up" );
-}
+    const struct swtor_mouse_log *log = &r->mouse.look.log;
 
-static bool mouse_takes_position( struct replay *r, int x, int y, unsigned int generation )
-{
-    if (!r->relative) return false;
-    r->position_x = x, r->position_y = y;
-    if (swtor_mouse_position_taken( &r->mouse, r->no_generations ? r->mouse.generation : generation, r->queued, now( r ) ))
-        mouse_send( r );
-    return true;
-}
-
-static void set_cursor_position( struct replay *r, int x, int y, unsigned int generation )
-{
-    if (!mouse_takes_position( r, x, y, generation )) r->mac_x = x, r->mac_y = y;
+    if (!swtor_mouse_is_on( &r->mouse )) return;
+    pthread_mutex_lock( &r->mouse.lock );
+    r->mac_x = r->mouse.x, r->mac_y = r->mouse.y;
+    swtor_mouse_end( &r->mouse );
+    pthread_mutex_unlock( &r->mouse.lock );
+    r->last = *log;
+    check( fabs( log->got_x - log->sent_x - log->dropped_x ) < 0.01 &&
+           fabs( log->got_y - log->sent_y - log->dropped_y ) < 0.01, "a look's log doesn't add up" );
 }
 
 static void run_blocks( struct replay *r )
@@ -169,103 +197,103 @@ static void run_blocks( struct replay *r )
 
     for (i = 0; i < r->block_count; i++)
     {
-        const struct block *block = &r->blocks[i];
-
-        switch (block->kind)
+        switch (r->blocks[i].kind)
         {
         case HIDE:
             r->hidden = true;
             r->visible = false;
-            if (!r->relative) mouse_begin( r );
+            if (!swtor_mouse_is_on( &r->mouse )) swtor_mouse_begin( &r->mouse, floor( r->mac_x ), floor( r->mac_y ) );
             break;
         case SHOW:
             r->hidden = false;
             mouse_end( r );
-            if (r->mac_x != r->position_x || r->mac_y != r->position_y) r->early_reveals++;
+            if (r->mac_x != r->mouse.x || r->mac_y != r->mouse.y) r->early_reveals++;
             r->visible = true;
-            break;
-        case POSITION:
-            set_cursor_position( r, block->x, block->y, block->generation );
-            r->queued--;
-            if (block->generation != r->mouse.generation) mouse_send_due( r );
             break;
         }
     }
     r->block_count = 0;
 }
 
-static void run_timers( struct replay *r )
+static void run_timer( struct replay *r )
 {
-    int i, count = r->timer_count;
-
-    for (i = 0; i < count; i++)
-    {
-        unsigned int generation = r->timers[i].generation;
-
-        if (r->timers[i].at > now( r )) continue;
-        r->timers[i--] = r->timers[--count];
-        r->timers[count] = r->timers[--r->timer_count];
-        if (swtor_mouse_timer_fired( &r->mouse, generation )) mouse_send_due( r );
-    }
+    if (!r->timer_at || r->timer_at > now( r )) return;
+    r->timer_at = 0;
+    swtor_mouse_timer_fired( &r->mouse, now( r ) );
 }
 
 static void mouse_moves( struct replay *r, double dx, double dy )
 {
-    if (r->relative)
+    static const struct swtor_mouse_target target = { .queue = &thread, .pixels = 1, .left = -1e6, .top = -1e6,
+                                                      .right = 1e6, .bottom = 1e6 };
+
+    if (swtor_mouse_is_on( &r->mouse ))
     {
-        swtor_mouse_add_move( &r->mouse.look, dx, dy, 1, 1 );
-        mouse_send_due( r );
+        swtor_mouse_moved( &r->mouse, &target, dx, dy, 1, now( r ) );
         return;
     }
     r->mac_x += dx, r->mac_y += dy;
-    r->x = floor( r->mac_x ), r->y = floor( r->mac_y );
-    post( r, (struct message){ MOVE, r->x, r->y } );
+    server_move( r, floor( r->mac_x ), floor( r->mac_y ), 0, 0, false, false );
 }
 
 static void press( struct replay *r, int button )
 {
     r->down |= button;
-    swtor_mouse_press( &r->mouse.look );
-    post( r, (struct message){ DOWN, button } );
+    swtor_mouse_button_down( &r->mouse, r->press_resets ? button : r->down, button );
+    add( &r->queue, (struct message){ DOWN, button } );
 }
 
 static void release( struct replay *r, int button )
 {
     r->down &= ~button;
-    if (r->relative)
+    if (r->release_sends)
     {
-        if (r->release_sends || swtor_mouse_release_sends( &r->mouse, r->queued )) mouse_send( r );
-        if (!r->down && !r->release_sends) swtor_mouse_released( &r->mouse );
+        r->mouse.look.waiting = false;
+        mouse_send( r, false );
     }
-    post( r, (struct message){ UP, button } );
+    else swtor_mouse_button_up( &r->mouse, r->down );
+    add( &r->queue, (struct message){ UP, button } );
+}
+
+/* the thread that reads the game's messages: macdrv_ProcessEvents ahead of each read, as PeekMessage has it */
+static void pump( struct replay *r )
+{
+    for (;;)
+    {
+        struct message message;
+
+        if (r->woken)
+        {
+            r->woken = false;
+            mouse_send( r, false );
+        }
+        if (!r->queue.count) return;
+        message = r->queue.list[0];
+        main_turn( r );  /* it can come between the copy and the removal */
+        memmove( r->queue.list, r->queue.list + 1, --r->queue.count * sizeof(message) );
+        add( &r->read, message );
+    }
 }
 
 /* the game's calls */
 
 static void SetCursorPos( struct replay *r, int x, int y )
 {
-    unsigned int generation = r->mouse.generation;
-
     if (r->x == x && r->y == y) return;  /* the driver isn't asked when nothing changes */
-    r->x = x, r->y = y;
-    if (r->relative)
-    {
-        r->queued++;
-        queue( r, (struct block){ POSITION, x, y, generation } );
-        return;
-    }
+    server_move( r, x, y, 0, 0, false, false );
+    if (swtor_mouse_set_position( &r->mouse, x, y, now( r ) )) return;
     /* this one waits for the main thread, after what is queued */
     run_blocks( r );
-    set_cursor_position( r, x, y, r->mouse.generation );
+    if (!swtor_mouse_set_position( &r->mouse, x, y, now( r ) )) r->mac_x = r->mouse.x = x, r->mac_y = r->mouse.y = y;
 }
 
 static void game_frame( struct replay *r )
 {
     int i;
 
-    for (i = 0; i < r->message_count; i++)
+    for (i = 0; i < r->read.count; i++)
     {
-        const struct message *m = &r->messages[i];
+        const struct message *m = &r->read.list[i];
         int x = m->x - CENTRE_X, y = m->y - CENTRE_Y;
 
         switch (m->kind)
@@ -286,38 +314,36 @@ static void game_frame( struct replay *r )
             r->look = false;
             SetCursorPos( r, CENTRE_X, CENTRE_Y );
             SetCursorPos( r, r->saved_x, r->saved_y );
-            r->late_generation = r->mouse.generation;
             queue( r, (struct block){ SHOW } );
             break;
         case MOVE:
-            if (!r->look || r->ignored++ < r->ignore) break;
+            if (!r->look) break;
+            if ((m->dx || m->dy) && r->ignored++ < r->ignore) break;
             r->camera_x += x, r->camera_y += y;
             if (m->counts) r->over += labs( (long)x - m->dx ) + labs( (long)y - m->dy );
             r->moved = true;
             break;
         }
     }
-    r->message_count = 0;
-    if (r->look && r->moved) SetCursorPos( r, CENTRE_X, CENTRE_Y );
+    r->read.count = 0;
+    if (r->look && r->moved)
+    {
+        SetCursorPos( r, CENTRE_X, CENTRE_Y );
+        pump( r );  /* its other thread reads on right away */
+    }
     r->moved = false;
-}
-
-/* The game restores the cursor from two threads. The second one began its call at the unlock, and it gets
-   to the main thread only now. In a new look the server already has the centre again. */
-static void late_restore( struct replay *r )
-{
-    if (!r->look) r->x = r->saved_x, r->y = r->saved_y;
-    r->queued++;
-    queue( r, (struct block){ POSITION, r->saved_x, r->saved_y, r->late_generation } );
 }
 
 /* one millisecond, in which the mouse moves by <dx>, <dy> */
 static void tick( struct replay *r, double dx, double dy )
 {
+    playing = r;
     r->ms++;
     if (dx || dy) mouse_moves( r, dx, dy );
-    run_timers( r );
+    run_timer( r );
+    main_turn( r );
     if (r->ms % r->latency == 0) run_blocks( r );
+    if (r->ms % r->reading == 0) pump( r );
     if (r->ms % r->frame == 0) game_frame( r );
 }
 
@@ -329,7 +355,9 @@ static void ticks( struct replay *r, int count, double dx, double dy )
 /* 60 frames a second, and the cursor somewhere that isn't the centre */
 static struct replay start( void )
 {
-    return (struct replay){ .frame = 16, .latency = 1, .x = 300, .y = 200, .mac_x = 300, .mac_y = 200, .visible = true };
+    return (struct replay){ .frame = 16, .latency = 1, .reading = 1, .x = 300, .y = 200, .mac_x = 300, .mac_y = 200,
+                            .visible = true,
+                            .mouse = { .lock = PTHREAD_MUTEX_INITIALIZER, .wake = wake, .later = later, .x = 300, .y = 200 } };
 }
 
 /* everything is over: the cursor shows where the game left it, and nothing is on its way */
@@ -337,10 +365,10 @@ static void check_over( const struct replay *r, const char *what )
 {
     char text[200];
 
-    if (!r->relative && !r->hidden && r->visible && !r->queued && !r->block_count && !r->early_reveals &&
-        floor( r->mac_x ) == r->x && floor( r->mac_y ) == r->y) return;
-    snprintf( text, sizeof(text), "%s: at the end relative %d, hidden %d, %d SetCursorPos queued, %d early "
-              "reveals, the cursor at %g,%g and the server's at %d,%d", what, r->relative, r->hidden, r->queued,
+    if (!swtor_mouse_is_on( &r->mouse ) && !r->hidden && r->visible && !r->block_count && !r->early_reveals &&
+        !r->queue.count && floor( r->mac_x ) == r->x && floor( r->mac_y ) == r->y) return;
+    snprintf( text, sizeof(text), "%s: at the end relative %d, hidden %d, %d messages, %d early reveals, the cursor "
+              "at %g,%g and the server's at %d,%d", what, swtor_mouse_is_on( &r->mouse ), r->hidden, r->queue.count,
               r->early_reveals, r->mac_x, r->mac_y, r->x, r->y );
     check( false, text );
 }
@@ -357,26 +385,27 @@ static struct replay waiting_look( void )
     while (r.ms % r.frame) tick( &r, 0, 0 );
     ticks( &r, 2, 0, 0 );
     tick( &r, 10, 0 );
-    check( r.mouse.look.waiting && !r.queued, "no move waits for its SetCursorPos" );
+    check( r.mouse.look.waiting && !r.queue.count, "no move waits for its SetCursorPos" );
     return r;
 }
 
 /* (1) a button goes down, the game ignores the first move, and then it turns with a steady mouse */
-static void check_steady( int frame, int ignore )
+static void check_steady( int frame, int ignore, int reading )
 {
     struct replay r = start();
     long camera_x, camera_y, sent_x, sent_y;
-    char what[200];
+    char what[240];
     int recentres;
 
     r.frame = frame;
     r.ignore = ignore;
+    r.reading = reading;
     press( &r, RIGHT );
     ticks( &r, 2 * frame, 0, 0 );
-    check( r.relative && !r.visible, "the look doesn't begin" );
+    check( swtor_mouse_is_on( &r.mouse ) && !r.visible, "the look doesn't begin" );
     while (!r.mouse.look.recentring && r.ms < 1000) tick( &r, 2, -1 );
     check( r.ms < 1000, "the game never re-centres" );
-    while (r.message_count || r.block_count) tick( &r, 0, 0 );
+    ticks( &r, 4 * frame, 0, 0 );
     camera_x = r.camera_x, camera_y = r.camera_y;
     sent_x = r.mouse.look.log.sent_x, sent_y = r.mouse.look.log.sent_y;
     recentres = r.mouse.look.log.recentres;
@@ -384,14 +413,14 @@ static void check_steady( int frame, int ignore )
     ticks( &r, 200, -3, 0.25 );
     ticks( &r, 100, 0, 0 );
 
-    if (r.over || r.camera_x - camera_x != r.mouse.look.log.sent_x - sent_x ||
-        r.camera_y - camera_y != r.mouse.look.log.sent_y - sent_y ||
-        fabs( r.mouse.look.sum_x ) >= 1 || fabs( r.mouse.look.sum_y ) >= 1 ||
+    if (r.over || r.lost || r.camera_x - camera_x != 400 || r.camera_y - camera_y != -450 ||
+        r.mouse.look.log.sent_x - sent_x != 400 || r.mouse.look.log.sent_y - sent_y != -450 ||
         r.mouse.look.log.recentres - recentres < 700 / frame - 2)
     {
-        snprintf( what, sizeof(what), "a steady turn at %d ms a frame, %d moves ignored: %ld counted twice, the "
-                  "camera turned %ld,%ld and the driver sent %ld,%ld", frame, ignore, r.over, r.camera_x - camera_x,
-                  r.camera_y - camera_y, r.mouse.look.log.sent_x - sent_x, r.mouse.look.log.sent_y - sent_y );
+        snprintf( what, sizeof(what), "a steady turn at %d ms a frame, %d moves ignored, a read each %d ms: %ld "
+                  "counted twice, %ld lost, the camera turned %ld,%ld and the driver sent %ld,%ld", frame, ignore,
+                  reading, r.over, r.lost, r.camera_x - camera_x, r.camera_y - camera_y,
+                  r.mouse.look.log.sent_x - sent_x, r.mouse.look.log.sent_y - sent_y );
         check( false, what );
     }
     release( &r, RIGHT );
@@ -400,57 +429,48 @@ static void check_steady( int frame, int ignore )
     check_over( &r, "a steady turn" );
 }
 
+/* the control: the main thread sends the move that SetCursorPos lets go, while the reading thread has a copy
+   of the one that call queued. It is lost, the game sees a move of nothing and re-centres, and so on. */
+static void check_main_sends( void )
+{
+    struct replay r = start();
+    long camera;
+
+    r.main_sends = true;
+    press( &r, RIGHT );
+    ticks( &r, 40, 0, 0 );
+    while (!r.mouse.look.recentring) tick( &r, 2, 0 );
+    camera = r.camera_x;
+    ticks( &r, 1000, 2, 0 );
+    check( r.lost > 1800 && r.camera_x - camera < 200, "the control, moves from the main thread, loses nothing" );
+}
+
 /* (2) the button goes up while a move waits for its SetCursorPos and the mouse still moves */
 static void check_moving_release( void )
 {
     struct replay r = waiting_look(), old;
     long camera = r.camera_x;
-    int sends;
+    int sends, wakes = r.wakes;
 
     tick( &r, 6.5, 0 );
-    check( r.mouse.look.sum_x == 6.5 && r.timer_count, "movement isn't held, or has no timer" );
+    check( r.mouse.look.sum_x == 6.5 && r.timer_at, "movement isn't held, or has no timer" );
+    check( r.wakes == wakes, "held movement wakes the reading thread" );
     old = r;
 
     sends = r.sends;
     release( &r, RIGHT );
-    check( r.sends == sends, "a release sends a second move before SetCursorPos" );
     check( r.mouse.look.log.dropped_x == 6.5 && !r.mouse.look.sum_x, "a release keeps or doesn't count the rest" );
     ticks( &r, 200, 0, 0 );
-    check( r.sends == sends, "the timer, a restore or the look's end sends what a release dropped" );
+    check( r.sends == sends, "the release, the timer, a restore or the look's end sends what was held" );
     check( r.camera_x - camera == 10 && !r.over, "the camera turned by more than the last move" );
     check_over( &r, "a moving release" );
 
-    /* the control: the driver before sent it, and the game counted the 10 pixels again */
+    /* the control: an earlier driver sent it, and the game counted the 10 pixels again */
     old.release_sends = true;
+    playing = &old;
     release( &old, RIGHT );
     ticks( &old, 200, 0, 0 );
     check( old.camera_x - camera == 26 && old.over == 10, "the control, a release that sends, counts nothing twice" );
-
-    /* a game that stalls for longer than the hold makes no difference to the release itself */
-    r = waiting_look();
-    swtor_mouse_add_move( &r.mouse.look, 6, 0, 1, 1 );
-    r.ms += 100;
-    sends = r.sends;
-    release( &r, RIGHT );
-    check( r.sends == sends && r.mouse.look.log.dropped_x == 6, "a release after 50 ms sends a second move" );
-
-    /* with a SetCursorPos on its way the move would count from the wrong place */
-    r = waiting_look();
-    r.latency = 1000;
-    while (!r.queued) tick( &r, 0, 0 );
-    r.mouse.look.waiting = false;
-    swtor_mouse_add_move( &r.mouse.look, 6, 0, 1, 1 );
-    sends = r.sends;
-    release( &r, RIGHT );
-    check( r.sends == sends && r.mouse.look.log.dropped_x == 6, "a release sends ahead of a queued SetCursorPos" );
-
-    /* and what nothing waits for goes out, without its fraction */
-    r = waiting_look();
-    ticks( &r, 40, 0, 0 );
-    swtor_mouse_add_move( &r.mouse.look, 6.25, 0, 1, 1 );
-    sends = r.sends;
-    release( &r, RIGHT );
-    check( r.sends == sends + 1 && r.mouse.look.log.dropped_x == 0.25, "a release drops a move that is due" );
 
     /* the mouse goes on after the release: the pointer's movement, which the camera doesn't get */
     r = waiting_look();
@@ -502,7 +522,8 @@ static void check_chord( int first )
     check( r.sends == sends && r.mouse.look.sum_x == 6 && !r.mouse.look.log.dropped_x,
            "one button of two sends or drops what is held" );
     ticks( &r, 40, 0, 0 );
-    check( r.relative && r.camera_x - camera == 16 && !r.over, "one button of two loses movement or counts it twice" );
+    check( swtor_mouse_is_on( &r.mouse ) && r.camera_x - camera == 16 && !r.over,
+           "one button of two loses movement or counts it twice" );
 
     while (r.ms % r.frame != 2) tick( &r, 0, 0 );
     tick( &r, 4, 0 );
@@ -514,25 +535,48 @@ static void check_chord( int first )
     check_over( &r, "a chord" );
 }
 
-/* (5) the unlock with its restores from two threads, and the next look right after it */
-static void check_relock( bool no_generations )
+/* a click with the left button during a look: the hold goes on, so the move that waits counts once */
+static void check_second_button( bool press_resets )
 {
     struct replay r = waiting_look();
-    unsigned int recentres;
+    long camera = r.camera_x;
+
+    r.press_resets = press_resets;
+    tick( &r, 6, 0 );
+    press( &r, LEFT );
+    check( r.mouse.look.waiting == !press_resets, "a second button ends the hold, or in the control doesn't" );
+    ticks( &r, 3, 1, 0 );
+    ticks( &r, 40, 0, 0 );
+    if (press_resets) check( r.camera_x - camera > 19, "the control, a second button that ends the hold, counts nothing twice" );
+    else check( r.camera_x - camera == 19 && !r.over, "a click during a look loses movement or counts it twice" );
+
+    /* and the first button of a new look does end it */
+    r = waiting_look();
+    release( &r, RIGHT );
+    press( &r, RIGHT );
+    check( !r.mouse.look.waiting && !r.mouse.look.recentring, "the first button doesn't end the hold" );
+}
+
+/* (5) the unlock with a restore from another thread, and the next look right after it */
+static void check_relock( void )
+{
+    struct replay r = waiting_look();
     long camera;
 
-    r.no_generations = no_generations;
     tick( &r, 6, 0 );
     release( &r, RIGHT );
     while (r.look) tick( &r, 0, 0 );
-    check( r.queued == 2 && r.blocks[r.block_count - 1].kind == SHOW, "the unlock isn't two restores and a show" );
+    check( r.block_count == 1 && r.mouse.x == 300 && r.mouse.y == 200, "the restore waits for the main thread" );
+    /* the other thread's call, still ahead of the show */
+    SetCursorPos( &r, 310, 210 );
     tick( &r, 0, 0 );
-    check( r.visible && !r.relative && r.mac_x == 300 && r.mac_y == 200 && !r.queued && !r.early_reveals,
+    check( r.visible && !swtor_mouse_is_on( &r.mouse ) && r.mac_x == 310 && r.mac_y == 210 && !r.early_reveals,
            "the cursor isn't back in place when it shows" );
 
-    /* the next look, up to a move that waits */
+    /* the next look, while the timer of the first is on its way */
     press( &r, RIGHT );
-    while (!r.relative) tick( &r, 0, 0 );
+    while (!swtor_mouse_is_on( &r.mouse )) tick( &r, 0, 0 );
+    ticks( &r, 2, 0, 0 );
     tick( &r, 3, 0 );
     while (!r.mouse.look.recentring) tick( &r, 0, 0 );
     ticks( &r, 2, 0, 0 );
@@ -540,63 +584,70 @@ static void check_relock( bool no_generations )
     tick( &r, 10, 0 );
     tick( &r, 6, 0 );
     check( r.mouse.look.waiting && r.mouse.look.sum_x == 6, "the second look holds nothing" );
-
-    recentres = r.mouse.look.log.recentres;
-    late_restore( &r );
-    run_blocks( &r );
-    if (no_generations)
-    {
-        ticks( &r, 40, 0, 0 );
-        check( r.over > 0, "the control, a late restore that counts, counts nothing twice" );
-        return;
-    }
-    check( r.mouse.look.waiting && r.mouse.look.sum_x == 6 && r.mouse.look.log.recentres == recentres,
-           "a restore of the look before answers a move of this one" );
-    check( !r.queued, "a restore of the look before stays queued" );
     ticks( &r, 40, 0, 0 );
-    check( r.camera_x - camera == 16 && !r.over, "a late restore loses movement or counts it twice" );
+    check( r.camera_x - camera == 16 && !r.over, "the second look loses movement or counts it twice" );
     release( &r, RIGHT );
     ticks( &r, 200, 0, 0 );
-    check( r.x == 300 && r.y == 200, "the cursor isn't back after the second look" );
+    check( r.x == 310 && r.y == 210, "the cursor isn't back after the second look" );
     check_over( &r, "a rapid second look" );
 
-    /* late, but with no look on: it still puts the cursor back */
-    r.mac_x = r.x = 310;
-    late_restore( &r );
+    /* with no look on, a restore still moves the cursor */
+    SetCursorPos( &r, 300, 200 );
     ticks( &r, 2, 0, 0 );
-    check( r.mac_x == 300, "a late restore doesn't move a cursor that shows" );
+    check( r.mac_x == 300, "a restore doesn't move a cursor that shows" );
     check_over( &r, "a late restore" );
 }
 
-/* a move that only waits for a late restore to leave the queue goes out when it has */
-static void check_late_queue( void )
+/* a game that stops re-centring gets what is held after 50 ms, and a timer from before keeps nobody waiting */
+static void check_stall( void )
 {
-    struct replay r = start();
+    struct replay r = waiting_look();
+    double sent = r.mouse.look.sent;
+    int sends = r.sends, wakes = r.wakes, ms;
 
-    press( &r, RIGHT );
-    ticks( &r, 40, 0, 0 );
-    r.latency = 1000;
-    r.late_generation = r.mouse.generation - 1;
-    late_restore( &r );
-    tick( &r, 5, 0 );
-    check( !r.sends, "a move goes out ahead of a queued SetCursorPos" );
-    run_blocks( &r );
-    check( r.sends == 1 && !r.queued && !r.mouse.look.sum_x, "a move is stuck behind a late SetCursorPos" );
+    r.frame = 100000;
+    tick( &r, 6, 0 );
+    for (ms = 0; ms < 200 && r.sends == sends; ms++) tick( &r, 0, 0 );
+    check( r.sends == sends + 1 && r.mouse.look.sent - sent >= SWTOR_MOUSE_HOLD_MAX &&
+           r.mouse.look.sent - sent < SWTOR_MOUSE_HOLD_MAX + 0.003, "held movement doesn't go out after 50 ms" );
+    check( r.wakes == wakes + 1, "a hold wakes the reading thread more than once" );
+    ticks( &r, 200, 0, 0 );
+    check( r.wakes == wakes + 1 && !r.timer_at, "a rest wakes the reading thread" );
 
-    /* a timer of the look before does nothing here, and doesn't keep this look from its own */
+    /* a release and a new hold, with the first one's timer still on its way */
     r = waiting_look();
+    r.frame = 100000;
     tick( &r, 6, 0 );
     release( &r, RIGHT );
-    r.latency = r.frame = 1000;
+    ticks( &r, 20, 0, 0 );
     tick( &r, 3, 0 );
-    check( r.timer_count == 2, "a hold has no timer of its own" );
-    check( !swtor_mouse_timer_fired( &r.mouse, r.timers[0].generation ), "the timer of the look before counts" );
     ticks( &r, 60, 0, 0 );
-    check( r.mouse.look.log.sent_x == 3 + 10 + 3 && !r.timer_count, "movement after a release is stuck" );
+    check( r.mouse.look.log.sent_x == 3 + 10 + 3 && !r.timer_at, "movement after a release is stuck" );
 }
 
-/* any mouse, buttons, frame rate and main thread: nothing counts twice under the hold, nothing is stuck,
-   and the cursor comes back */
+/* the driver's thread without the look's window gets nothing, and one move goes to one place */
+static void check_take( void )
+{
+    struct swtor_mouse_target target = { .queue = &thread, .window = &failed, .time = 7, .pixels = 2, .left = 0,
+                                         .top = 0, .right = 100, .bottom = 100 }, got;
+    struct replay r = start();
+    int x, y, other;
+
+    playing = &r;
+    check( !swtor_mouse_take( &r.mouse, &thread, 1, &got, &x, &y ) && !swtor_mouse_set_position( &r.mouse, 1, 1, 1 ),
+           "there is a move or a position without a look" );
+    swtor_mouse_begin( &r.mouse, 50, 50 );
+    swtor_mouse_moved( &r.mouse, &target, 3, -30, 1, 1 );
+    check( !swtor_mouse_take( &r.mouse, &other, 1, &got, &x, &y ), "another thread sends the look's move" );
+    check( swtor_mouse_take( &r.mouse, &thread, 1, &got, &x, &y ) && x == 6 && y == -60 && got.window == &failed &&
+           got.time == 7 && r.mouse.x == 53 && r.mouse.y == 20, "the move or where it leaves the cursor is wrong" );
+    check( !swtor_mouse_take( &r.mouse, &thread, 1, &got, &x, &y ), "a move is sent twice" );
+    swtor_mouse_moved( &r.mouse, &target, 0, -300, 1, 1 );
+    check( swtor_mouse_take( &r.mouse, &thread, 1, &got, &x, &y ) && r.mouse.y == 0, "the cursor leaves the screen" );
+}
+
+/* any mouse, buttons, frame rate and main thread: nothing is lost, nothing counts twice under the hold, nothing
+   is stuck, and the cursor comes back */
 static unsigned int seed;
 
 static int pick( int count )
@@ -605,22 +656,27 @@ static int pick( int count )
     return (seed >> 16) % count;
 }
 
-static bool play_random( unsigned int number, bool release_sends )
+enum control { NONE, RELEASE_SENDS, MAIN_SENDS, PRESS_RESETS };
+
+/* returns whether it went as it should */
+static bool play_random( unsigned int number, enum control control )
 {
     static const int frames[] = { 7, 8, 11, 16, 33 };
     struct replay r = start();
-    int before = failed, i, late = 0;
+    int before = failed, i;
     char what[120];
 
     seed = number;
     r.frame = frames[pick( 5 )];
     r.latency = 1 + pick( 8 );
+    r.reading = 1 + pick( 4 );
     r.ignore = pick( 3 );
-    r.release_sends = release_sends;
+    r.release_sends = control == RELEASE_SENDS;
+    r.main_sends = control == MAIN_SENDS;
+    r.press_resets = control == PRESS_RESETS;
     snprintf( what, sizeof(what), "random play %u", number );
     for (i = 0; i < 3000; i++)
     {
-        bool look = r.look;
         int button = 1 + pick( 2 );
 
         if (!pick( 60 ))
@@ -629,28 +685,35 @@ static bool play_random( unsigned int number, bool release_sends )
             else press( &r, button );
         }
         tick( &r, pick( 3 ) ? pick( 41 ) / 4.0 - 5 : 0, pick( 3 ) ? pick( 41 ) / 4.0 - 5 : 0 );
-        if (look && !r.look) late = 1 + pick( 60 );
-        if (late && !--late) late_restore( &r );
         if (pick( 500 )) continue;
         ticks( &r, 120, 0, 0 );
-        if (fabs( r.mouse.look.sum_x ) >= 1 || fabs( r.mouse.look.sum_y ) >= 1) check( false, what );
+        if (swtor_mouse_held( &r.mouse.look )) check( false, what );
     }
     if (r.down & LEFT) release( &r, LEFT );
     if (r.down & RIGHT) release( &r, RIGHT );
     ticks( &r, 200, 0, 0 );
-    if (release_sends) return r.over != 0;
-    if (r.over) printf( "gw2 test mouse_replay: %s: %ld pixels counted twice\n", what, r.over ), failed++;
+    if (control != NONE) return !r.over && !r.lost;
+    if (r.over || r.lost)
+    {
+        printf( "gw2 test mouse_replay: %s: %ld pixels counted twice, %ld lost\n", what, r.over, r.lost );
+        failed++;
+    }
     check_over( &r, what );
     return failed == before;
 }
 
 static void check_random( void )
 {
-    int i, over = 0;
+    int i, release = 0, main = 0;
 
-    for (i = 1; i <= 500; i++) if (!play_random( i, false )) return;
-    for (i = 1; i <= 500; i++) over += play_random( i, true );
-    check( over > 400, "the control, releases that send, counts nothing twice in random play" );
+    for (i = 1; i <= 500; i++) if (!play_random( i, NONE )) return;
+    for (i = 1; i <= 100; i++)
+    {
+        release += !play_random( i, RELEASE_SENDS );
+        main += !play_random( i, MAIN_SENDS );
+    }
+    check( release > 80, "the control, releases that send, counts nothing twice in random play" );
+    check( main > 80, "the control, moves from the main thread, loses nothing in random play" );
 }
 
 /* (6) the pointer over the windows above the game */
@@ -744,22 +807,156 @@ static void check_strip( void )
     sweep( many, NFS_POINTER_MAX_SKIPS + 2, space, 0, 8, "one window more" );
 }
 
+/* (7) the same steps on real threads: the main thread moves the mouse and begins and ends looks, a second one
+   has the timers, and the third reads, sleeps until it is woken, and mostly re-centres */
+static struct
+{
+    struct swtor_mouse mouse;
+    pthread_mutex_t lock;   /* for what follows. Taken with the mouse's lock held, and never the other way round */
+    pthread_cond_t cond;
+    bool woken, over;
+    double timer_at;
+    long x, sent;           /* the server's cursor, and all moves together. The reading thread's alone */
+} live = { .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER };
+
+static double clock_now( void )
+{
+    struct timespec ts;
+
+    clock_gettime( CLOCK_REALTIME, &ts );  /* pthread_cond_timedwait's */
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+static void live_wake( void *queue )
+{
+    pthread_mutex_lock( &live.lock );
+    live.woken = true;
+    pthread_cond_broadcast( &live.cond );
+    pthread_mutex_unlock( &live.lock );
+}
+
+static void live_later( double seconds )
+{
+    pthread_mutex_lock( &live.lock );
+    live.timer_at = clock_now() + seconds;
+    pthread_cond_broadcast( &live.cond );
+    pthread_mutex_unlock( &live.lock );
+}
+
+static void *live_timers( void *arg )
+{
+    pthread_mutex_lock( &live.lock );
+    while (!live.over)
+    {
+        double at = live.timer_at;
+        struct timespec ts = { at, (at - (time_t)at) * 1e9 };
+
+        if (!at) pthread_cond_wait( &live.cond, &live.lock );
+        else if (clock_now() < at) pthread_cond_timedwait( &live.cond, &live.lock, &ts );
+        else
+        {
+            live.timer_at = 0;
+            pthread_mutex_unlock( &live.lock );
+            swtor_mouse_timer_fired( &live.mouse, clock_now() );
+            pthread_mutex_lock( &live.lock );
+        }
+    }
+    pthread_mutex_unlock( &live.lock );
+    return NULL;
+}
+
+static void *live_reader( void *arg )
+{
+    struct swtor_mouse_target target;
+    int x, y, moves = 0;
+
+    for (;;)
+    {
+        pthread_mutex_lock( &live.lock );
+        while (!live.woken && !live.over) pthread_cond_wait( &live.cond, &live.lock );
+        if (!live.woken) break;
+        live.woken = false;
+        pthread_mutex_unlock( &live.lock );
+
+        if (!swtor_mouse_take( &live.mouse, &thread, clock_now(), &target, &x, &y )) continue;
+        live.x += x;
+        live.sent += x;
+        if (!(++moves % 100)) continue;  /* a stall: what is held has to go out by the timer */
+        live.x = 0;
+        swtor_mouse_set_position( &live.mouse, 0, 0, clock_now() );
+    }
+    pthread_mutex_unlock( &live.lock );
+    return NULL;
+}
+
+static void check_threads( void )
+{
+    static const struct swtor_mouse_target target = { .queue = &thread, .pixels = 1, .left = -1e6, .top = -1e6,
+                                                      .right = 1e6, .bottom = 1e6 };
+    enum { LOOKS = 20, MOVES = 2000 };
+    pthread_t threads[2];
+    long moved = 0, dropped = 0;
+    int i, j, wait;
+
+    live.mouse = (struct swtor_mouse){ .lock = PTHREAD_MUTEX_INITIALIZER, .wake = live_wake, .later = live_later };
+    pthread_create( &threads[0], NULL, live_reader, NULL );
+    pthread_create( &threads[1], NULL, live_timers, NULL );
+    for (i = 0; i < LOOKS; i++)
+    {
+        swtor_mouse_begin( &live.mouse, 0, 0 );
+        for (j = 0; j < MOVES; j++)
+        {
+            swtor_mouse_moved( &live.mouse, &target, 1, 0, 1, clock_now() );
+            moved++;
+            if (!(j % 50)) nanosleep( &(struct timespec){ 0, 100000 }, NULL );
+        }
+        /* every other look ends at rest, when all of it has to be out, and the rest in the middle of a move */
+        for (wait = 0; i % 2 && wait < 2000; wait++)
+        {
+            bool held;
+
+            pthread_mutex_lock( &live.mouse.lock );
+            held = swtor_mouse_held( &live.mouse.look );
+            pthread_mutex_unlock( &live.mouse.lock );
+            if (!held) break;
+            nanosleep( &(struct timespec){ 0, 1000000 }, NULL );
+        }
+        check( wait < 2000, "on real threads movement is stuck" );
+        pthread_mutex_lock( &live.mouse.lock );
+        swtor_mouse_end( &live.mouse );
+        dropped += live.mouse.look.log.dropped_x;
+        pthread_mutex_unlock( &live.mouse.lock );
+        if (failed) break;
+    }
+    pthread_mutex_lock( &live.lock );
+    live.over = true;
+    pthread_cond_broadcast( &live.cond );
+    pthread_mutex_unlock( &live.lock );
+    for (i = 0; i < 2; i++) pthread_join( threads[i], NULL );
+    check( live.sent && live.sent + dropped == moved, "on real threads movement is lost or sent twice" );
+}
+
 int main( void )
 {
     static const int frames[] = { 7, 8, 16, 33 };
-    int i, ignore;
+    int i, ignore, reading;
 
     for (i = 0; i < 4; i++)
-        for (ignore = 0; ignore <= 2; ignore++) check_steady( frames[i], ignore );
+        for (ignore = 0; ignore <= 2; ignore++)
+            for (reading = 1; reading <= 5; reading += 4) check_steady( frames[i], ignore, reading );
+    check_main_sends();
     check_moving_release();
     check_still_release();
     check_chord( LEFT );
     check_chord( RIGHT );
-    check_relock( false );
-    check_relock( true );
-    check_late_queue();
+    check_second_button( false );
+    check_second_button( true );
+    check_relock();
+    check_stall();
+    check_take();
     check_random();
     check_strip();
+    check_threads();
 
     if (failed) return 1;
     printf( "gw2 test mouse_replay: passed\n" );

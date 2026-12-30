@@ -40,7 +40,7 @@ The fourth is `RawMouseWhenCursorHidden`, with the same keys and values as `Nati
 unless set and read at the same place. With it on, a program that hides the cursor over its window gets
 the mouse's own movement while the Mac's cursor stands still, `SetCursorPos` doesn't wait for the main
 thread then, and `GetCursorPos` never does. One move goes out for each `SetCursorPos`, or after 50 ms
-without one (`swtor_mouse.h`, ADR 0035). `warn+rawmouse` logs one line a look. `WINE_MACDRV_MOUSE_SCALE` is a
+without one, from the thread that reads the window's messages (`swtor_mouse.h`, ADR 0035). `warn+rawmouse` logs one line a look. `WINE_MACDRV_MOUSE_SCALE` is a
 factor on that movement too. SWTOR on Mac writes it for `swtor.exe`. GW2 on Mac doesn't write it.
 
 The fifth and the sixth are `CursorScale` and `CursorScaleFilter`, under the same keys as

@@ -92,6 +92,25 @@ static void check_one( void )
     }
 }
 
+/* GCMouse reports that have no whole count yet send nothing, and their fractions go out later */
+static void check_report( void )
+{
+    double sum_x = 0, sum_y = 0;
+    long total_x = 0, total_y = 0;
+    int i, x, y, sent = 0;
+
+    if (gcmouse_take_report( &sum_x, &sum_y, 0, 0, 1, &x, &y )) fail( "an empty report is sent" );
+    for (i = 0; i < 100; i++)
+    {
+        if (!gcmouse_take_report( &sum_x, &sum_y, 1, -1, 0.25, &x, &y )) continue;
+        sent++;
+        total_x += x;
+        total_y += y;
+    }
+    if (sent != 25 || total_x != 25 || total_y != 25) fail( "100 reports of a quarter count aren't 25 of one" );
+    if (!gcmouse_take_report( &sum_x, &sum_y, 0, 3, 1, &x, &y ) || x || y != -3) fail( "a report on one axis isn't sent" );
+}
+
 static void check_parse( const char *str, bool ok, double want )
 {
     double scale = 1;
@@ -197,7 +216,7 @@ static long turn( enum rule rule, int ignore, int fps, long *raw, double *second
 
         *raw += dx;
         swtor_mouse_add_move( &game.look, dx, 0, 1, 1 );
-        if (rule == SEND_ALL || swtor_mouse_due( &game.look, 0, now )) game_send( &game, now );
+        if (rule == SEND_ALL || swtor_mouse_due( &game.look, now )) game_send( &game, now );
         if (ms * fps / 1000 == frame) continue;
         frame = ms * fps / 1000;
         if (!game.moved) continue;
@@ -271,7 +290,7 @@ static bool goes_out( struct swtor_mouse_look *look, int dx, double now )
     int x, y;
 
     swtor_mouse_add_move( look, dx, 0, 1, 1 );
-    return swtor_mouse_due( look, 0, now ) && swtor_mouse_take_move( look, now, &x, &y );
+    return swtor_mouse_due( look, now ) && swtor_mouse_take_move( look, now, &x, &y );
 }
 
 static void check_hold( void )
@@ -279,10 +298,9 @@ static void check_hold( void )
     struct swtor_mouse_look look = {0};
     int x, y;
 
-    /* the first move goes out at once, but not ahead of a queued SetCursorPos */
+    /* the first move goes out at once */
     swtor_mouse_add_move( &look, 3, -2, 1, 1 );
-    check( swtor_mouse_due( &look, 0, 1 ), "the first move of a mouse-look is held" );
-    check( !swtor_mouse_due( &look, 1, 1 ), "a move goes out ahead of a queued SetCursorPos" );
+    check( swtor_mouse_due( &look, 1 ), "the first move of a mouse-look is held" );
     check( swtor_mouse_take_move( &look, 1, &x, &y ) && x == 3 && y == -2, "the first move isn't whole" );
 
     /* once a SetCursorPos has followed it, each move waits for the next one */
@@ -290,11 +308,11 @@ static void check_hold( void )
     check( goes_out( &look, 1, 1.001 ), "the first move after SetCursorPos is held" );
     swtor_mouse_add_move( &look, 4, 1, 1, 1 );
     swtor_mouse_add_move( &look, 5, 1, 1, 1 );
-    check( !swtor_mouse_due( &look, 0, 1.002 ), "a second move goes out before SetCursorPos" );
+    check( !swtor_mouse_due( &look, 1.002 ), "a second move goes out before SetCursorPos" );
 
     /* and at most 50 ms from the last move, when none comes; then nothing waits until the next one */
-    check( !swtor_mouse_due( &look, 0, 1.05 ), "held movement goes out before 50 ms" );
-    check( swtor_mouse_due( &look, 0, 1.052 ), "held movement is stuck after 50 ms" );
+    check( !swtor_mouse_due( &look, 1.05 ), "held movement goes out before 50 ms" );
+    check( swtor_mouse_due( &look, 1.052 ), "held movement is stuck after 50 ms" );
     check( swtor_mouse_take_move( &look, 1.052, &x, &y ) && x == 9 && y == 2, "the held movement isn't whole" );
     check( goes_out( &look, 1, 1.053 ) && goes_out( &look, 1, 1.054 ),
            "a move is held after 50 ms without SetCursorPos" );
@@ -302,15 +320,15 @@ static void check_hold( void )
     check( goes_out( &look, 1, 1.055 ) && !goes_out( &look, 1, 1.056 ),
            "SetCursorPos doesn't start the hold again after 50 ms without one" );
 
-    /* the end takes what is held, once, whatever the wait */
-    check( swtor_mouse_take_move( &look, 1.06, &x, &y ) && x == 1 && y == 0, "the end drops held movement" );
+    /* a move takes all there is, once */
+    check( swtor_mouse_take_move( &look, 1.06, &x, &y ) && x == 1 && y == 0, "a move leaves some movement" );
     check( !swtor_mouse_take_move( &look, 1.06, &x, &y ) && !x && !y && !look.sum_x && !look.sum_y,
            "movement is left for the next mouse-look" );
 
     /* a button's release sent that move, which waits; the next press ends the wait and keeps the movement */
     check( !goes_out( &look, 2, 1.061 ), "a move goes out before SetCursorPos after a release" );
     swtor_mouse_press( &look );
-    check( swtor_mouse_due( &look, 0, 1.062 ) && swtor_mouse_take_move( &look, 1.062, &x, &y ) && x == 2,
+    check( swtor_mouse_due( &look, 1.062 ) && swtor_mouse_take_move( &look, 1.062, &x, &y ) && x == 2,
            "the first move after a press is held or isn't whole" );
     check( goes_out( &look, 1, 1.063 ), "a move is held after a press when the first one was ignored" );
 
@@ -357,6 +375,7 @@ int main( void )
 
     for (i = 0; i < sizeof(every) / sizeof(every[0]); i++) check_sum( every[i] );
     check_one();
+    check_report();
 
     check_parse( "1.5", true, 1.5 );
     check_parse( "1", true, 1 );

@@ -175,6 +175,30 @@ mouse() {
   return $bad
 }
 
+# docs/gw2/adr/0035: a whole mouse-look through the driver. window.exe turns a camera while
+# native/mouse_moves.c posts movement, and at the end the driver says what it sent. The camera has to have
+# turned by that, but for the first moves, which count twice until the program re-centres. A move that
+# the server merges into a message on its way out is missing from the camera.
+look() {
+  local prefix=$work/look log=$work/look.log
+  integer camera sent
+  build_activate
+  clang -O2 -Wall -Werror -o "$work/mouse_moves" "$native/mouse_moves.c" -framework ApplicationServices
+  GW2_TEST_MOUSE=look GW2_TEST_MOVES=$work/mouse_moves GW2_TEST_ACTIVATE=$work/activate \
+    GW2_TEST_WINEDEBUG=-all,warn+rawmouse "$run" "$wine" "$prefix" "$exes/window.exe" >"$work/look.txt" 2>&1 ||
+    { error "window.exe failed in a mouse-look"; cat "$work/look.txt"; return 1 }
+  tr -d '\r' <"$prefix/window.log" >"$log"
+  grep -E 'gw2 test window:|look ends:|no relative mode:' "$log" | summary || true
+  camera=$(sed -n 's/^gw2 test window: the camera turned \(-\{0,1\}[0-9]*\) .*/\1/p' "$log")
+  sent=$(sed -n 's/.*look ends: .* sent \(-\{0,1\}[0-9]*\),.*/\1/p' "$log" | tail -n 1)
+  if (( sent < 1000 )); then
+    print "::warning::posted movement doesn't reach the driver's mouse-look here, so it is a check on my Mac" | summary
+    return 0
+  fi
+  (( camera * 100 >= sent * 97 && camera * 100 <= sent * 103 )) ||
+    { error "a mouse-look: the driver sent $sent pixels and the camera turned $camera"; return 1 }
+}
+
 # test 12 of jdrly/gw2-on-mac#57: layered.exe's 600 frames, every third new, with the macsurface
 # channel on. The driver's line at the 600th flush has to say 400 skipped with
 # WINE_MACDRV_SURFACE=copy,skip, and 0 with copy and unset.
@@ -473,9 +497,10 @@ side steam_overlay steam_overlay
 side physical_keyboard physical_keyboard
 side layered layered
 collect || true
-# alone, all three: the overlay needs its place on the screen, and the other two have to be the active application
+# alone, all four: the overlay needs its place on the screen, and the others have to be the active application
 step overlay overlay
 step mouse mouse
+step look look
 step fullscreen fullscreen
 
 (( failed == 0 ))
