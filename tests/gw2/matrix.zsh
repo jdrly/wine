@@ -26,10 +26,10 @@
 #    too: they test what my switches do, and the run with none of them set shows that both pass.
 #    None runs fullscreen.exe, which does nothing without winemac.zsh's variables, leftover.exe,
 #    which fails its run on purpose (ntdll.zsh runs it, jdrly/gw2-on-mac#128), rundll.exe, which needs a compatdb rule to
-#    pass (ntdll.zsh runs it, jdrly/gw2-on-mac#155), or sessions.exe, d3dx9_effect.exe, dwrite_fonts.exe
-#    and gw2steam.exe, which need my mmdevapi.dll, d3dx9_43.dll, dwrite.dll and gw2steamclient to pass
-#    (mmdevapi.zsh, jdrly/gw2-on-mac#387, d3dx9.zsh, ADR 0036, dwrite.zsh, ADR 0043, and
-#    steamclient.zsh, ADR 0037, run them).
+#    pass (ntdll.zsh runs it, jdrly/gw2-on-mac#155), or sessions.exe, d3dx9_effect.exe, dwrite_fonts.exe,
+#    toolhelp.exe and gw2steam.exe, which need my mmdevapi.dll, d3dx9_43.dll, dwrite.dll, kernel32.dll
+#    and gw2steamclient to pass (mmdevapi.zsh, jdrly/gw2-on-mac#387, d3dx9.zsh, ADR 0036, dwrite.zsh,
+#    ADR 0043, kernel32.zsh, ADR 0045, and steamclient.zsh, ADR 0037, run them).
 #    I check avx.exe with NO_AVX unset, 0 in the other-exe run and 1 in its own prefix (#509).
 #    I run startup.exe once under mine with a 60 s limit for the whole burst (#513).
 # 3. (jdrly/gw2-on-mac#104) unreg three runs under the engine's ntdll.so and three under mine with counting. No run sets
@@ -145,7 +145,7 @@ engine_bugs=(dlsuspend)
 quiet() {
   local name=$1 wine=$2 log=$3 left
   local -a programs=("$exes"/*.exe)
-  programs=(${programs:#*/(d3dx9_effect|dwrite_fonts|fullscreen|gw2steam|leftover|rundll|sessions|startup).exe})
+  programs=(${programs:#*/(d3dx9_effect|dwrite_fonts|fullscreen|gw2steam|leftover|rundll|sessions|startup|toolhelp).exe})
   (( full )) || programs=(${programs:#*/(dlsuspend|layered|window).exe})
   shift 3
   [[ $wine == "$engine" ]] && programs=(${programs:#*/(${(~j:|:)engine_bugs}|putback|spin).exe})

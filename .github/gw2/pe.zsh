@@ -1,6 +1,6 @@
 #!/bin/zsh
-# gw2 (jdrly/gw2-on-mac#387): my PE files, mmdevapi.dll, d3dx9_43.dll (docs/gw2/adr/0036) and
-# dwrite.dll (docs/gw2/adr/0043), staged as Mach9 stages the engine's and checked against them.
+# gw2 (jdrly/gw2-on-mac#387): my PE files, mmdevapi.dll, d3dx9_43.dll (docs/gw2/adr/0036),
+# dwrite.dll (docs/gw2/adr/0043) and kernel32.dll (docs/gw2/adr/0045), staged as Mach9 stages the engine's and checked against them.
 # compare.py reads Mach-O files only.
 #
 #   pe.zsh stage <built> <out>               strip <built> into <out> as Mach9 strips every PE file

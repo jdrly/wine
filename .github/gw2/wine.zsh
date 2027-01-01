@@ -1,8 +1,9 @@
 #!/bin/zsh
 # gw2 (jdrly/gw2-on-mac#40, #57, #61, #387, #501, #715): build dlls/ntdll/ntdll.so, dlls/winemac.drv/winemac.so,
 # dlls/win32u/win32u.so and the ARM64X dlls/mmdevapi/aarch64-windows/mmdevapi.dll,
-# dlls/d3dx9_43/aarch64-windows/d3dx9_43.dll (docs/gw2/adr/0036) and
-# dlls/dwrite/aarch64-windows/dwrite.dll (docs/gw2/adr/0043) the way Mach9 0.9.0's CI built the
+# dlls/d3dx9_43/aarch64-windows/d3dx9_43.dll (docs/gw2/adr/0036),
+# dlls/dwrite/aarch64-windows/dwrite.dll (docs/gw2/adr/0043) and
+# dlls/kernel32/aarch64-windows/kernel32.dll (docs/gw2/adr/0045) the way Mach9 0.9.0's CI built the
 # engine's (athei/mach9 at v0.9.0: bin/build-wine.sh, bin/lib/profile.sh, .github/workflows/release.yml),
 # and, when it is named, my own gw2steamclient.dll and .so (docs/gw2/adr/0037), which the engine lacks.
 #
@@ -10,8 +11,8 @@
 #   wine.zsh checkout <commit>   move $SRC to another commit
 #   wine.zsh configure           configure a tree in $BUILD for $SRC
 #   wine.zsh build [<file>...]   build ntdll, winemac (with the win32u.so it links against), mmdevapi,
-#                                d3dx9 and dwrite in $BUILD, or only those named (jdrly/gw2-on-mac#569), and
-#                                check ntdll.so's version string. steamclient only when named, since
+#                                d3dx9, dwrite and kernel32 in $BUILD, or only those named
+#                                (jdrly/gw2-on-mac#569), and check ntdll.so's version string. steamclient only when named, since
 #                                the engine's commit has no such module. Uses ccache via PATH wrapper
 #                                symlinks when ccache is on PATH unless WINE_NO_CCACHE=1.
 #                                CCACHE_BASEDIR rewrites source paths relative to $BUILD
@@ -147,7 +148,7 @@ setup_ccache() {
 build() {
   local file=$BUILD/dlls/ntdll/ntdll.so commit=$(git -C "$SRC" rev-parse HEAD) version found hash lib
   local -a targets
-  (( $# )) || set -- ntdll winemac mmdevapi d3dx9 dwrite
+  (( $# )) || set -- ntdll winemac mmdevapi d3dx9 dwrite kernel32
   for lib in "$@"; do
     case $lib in
       ntdll) targets+=(dlls/ntdll/ntdll.so) ;;
@@ -156,6 +157,7 @@ build() {
       d3dx9) targets+=(dlls/d3dx9_43/aarch64-windows/d3dx9_43.dll) ;;
       # the PE file alone: the engine's dwrite.so stays
       dwrite) targets+=(dlls/dwrite/aarch64-windows/dwrite.dll) ;;
+      kernel32) targets+=(dlls/kernel32/aarch64-windows/kernel32.dll) ;;
       steamclient) targets+=(dlls/gw2steamclient/aarch64-windows/gw2steamclient.dll dlls/gw2steamclient/gw2steamclient.so) ;;
       *) print -u2 "wine.zsh: I don't build $lib"; exit 2 ;;
     esac
@@ -188,5 +190,5 @@ build() {
 
 case ${1:-}:$# in
   prepare:2 | checkout:2 | configure:1 | build:<1->) "$@" ;;
-  *) print -u2 "usage: wine.zsh prepare <commit> | checkout <commit> | configure | build [ntdll] [winemac] [mmdevapi] [d3dx9] [dwrite] [steamclient]"; exit 2 ;;
+  *) print -u2 "usage: wine.zsh prepare <commit> | checkout <commit> | configure | build [ntdll] [winemac] [mmdevapi] [d3dx9] [dwrite] [kernel32] [steamclient]"; exit 2 ;;
 esac

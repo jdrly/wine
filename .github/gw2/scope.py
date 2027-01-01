@@ -10,8 +10,8 @@
 #   scope.py files <path>...     the plan of SCOPE=auto for these paths, to try the table by hand
 #   scope.py --self-test         the offline checks, which Lint runs
 #
-# scope: full, or one of my files: winemac, mmdevapi, d3dx9, dwrite, steamclient or ntdll, or the pair
-# winemac+steamclient. auto asks GitHub with gh for the files a branch changes against gw2-on-mac and
+# scope: full, or one of my files: winemac, mmdevapi, d3dx9, dwrite, kernel32, steamclient or ntdll, or the
+# pair winemac+steamclient. auto asks GitHub with gh for the files a branch changes against gw2-on-mac and
 # takes the table's word: docs when nothing has to be built, one file or the pair when the branch reaches
 # no more, and full when it reaches more, touches a file no row names, or I can't get the list. On
 # gw2-on-mac's tip there is nothing to compare, so auto is full there.
@@ -25,18 +25,21 @@ import sys
 DOCS, WINEMAC, MMDEVAPI, D3DX9, NTDLL, FULL = "docs", "winemac", "mmdevapi", "d3dx9", "ntdll", "full"
 # the PE file alone, beside the engine's own dwrite.so (docs/gw2/adr/0043)
 DWRITE = "dwrite"
+# a PE file without a unix side (docs/gw2/adr/0045)
+KERNEL32 = "kernel32"
 # gw2steamclient (docs/gw2/adr/0037) isn't one of LIBS: the engine has none of it to compare with
 STEAMCLIENT = "steamclient"
 # the Mac driver has some of gw2steamclient's sources in it (docs/gw2/adr/0038)
 PAIR = "winemac+steamclient"
-LIBS = [NTDLL, WINEMAC, MMDEVAPI, D3DX9, DWRITE]
+LIBS = [NTDLL, WINEMAC, MMDEVAPI, D3DX9, DWRITE, KERNEL32]
 # the archives of each scope on arm64-builds, by the names Publish gives them
 KINDS = {DOCS: [], WINEMAC: ["macdrv"], MMDEVAPI: ["mmdevapi"], D3DX9: ["d3dx9"], NTDLL: ["ntdll"],
-         DWRITE: ["dwrite"], STEAMCLIENT: ["gw2steamclient"], PAIR: ["macdrv", "gw2steamclient"],
-         FULL: ["ntdll", "macdrv", "mmdevapi", "d3dx9", "dwrite", "gw2steamclient"]}
+         DWRITE: ["dwrite"], KERNEL32: ["kernel32"], STEAMCLIENT: ["gw2steamclient"],
+         PAIR: ["macdrv", "gw2steamclient"],
+         FULL: ["ntdll", "macdrv", "mmdevapi", "d3dx9", "dwrite", "kernel32", "gw2steamclient"]}
 # What Publish takes. The scope ntdll runs its tests short, and my winemac.so alone leaves out the
 # adapter that shares its sources.
-PUBLISHABLE = (FULL, D3DX9, MMDEVAPI, DWRITE, STEAMCLIENT, PAIR)
+PUBLISHABLE = (FULL, D3DX9, MMDEVAPI, DWRITE, KERNEL32, STEAMCLIENT, PAIR)
 BRANCH = "gw2-on-mac"
 
 # The first row that matches a path decides, and * matches a / as well. A path without a row is
@@ -55,6 +58,8 @@ TABLE = [(pattern, kind) for kind, patterns in (
     (MMDEVAPI, ("dlls/mmdevapi/*", "tests/gw2/mmdevapi*", "tests/gw2/sessions.c")),
     (D3DX9, ("dlls/d3dx9_36/*", "dlls/d3dx9_43/*", "tests/gw2/d3dx9*")),
     (DWRITE, ("dlls/dwrite/*", "tests/gw2/dwrite*")),
+    (KERNEL32, ("dlls/kernel32/*", "tests/gw2/kernel32*", "tests/gw2/toolhelp.c",
+                "tests/gw2/native/toolhelp_ownpid.c")),
     (STEAMCLIENT, ("dlls/gw2steamclient/*", "tests/gw2/steamclient*", "tests/gw2/gw2steam.c")),
     (NTDLL, ("dlls/ntdll/*", "tests/gw2/ntdll*", "tests/gw2/matrix.zsh", "tests/gw2/addon/*",
              "tests/gw2/arm64/*", "tests/gw2/cases.h", "tests/gw2/heatlog.h") +
@@ -240,6 +245,8 @@ def self_test():
     d3dx9 = ["dlls/d3dx9_36/effect.c", "dlls/d3dx9_36/swtor_d3dx9.h", "dlls/d3dx9_43/Makefile.in",
              "tests/gw2/d3dx9.zsh", "tests/gw2/d3dx9_effect.c"]
     dwrite = ["dlls/dwrite/font.c", "dlls/dwrite/shapers/arabic.c", "tests/gw2/dwrite.zsh", "tests/gw2/dwrite_fonts.c"]
+    kernel32 = ["dlls/kernel32/toolhelp.c", "tests/gw2/kernel32.zsh", "tests/gw2/toolhelp.c",
+                "tests/gw2/native/toolhelp_ownpid.c"]
     steam = ["dlls/gw2steamclient/session.c", "dlls/gw2steamclient/Makefile.in", "tests/gw2/steamclient.zsh",
              "tests/gw2/steamclient/fixture.c", "tests/gw2/gw2steam.c"]
     core = ["tests/gw2/putback.c", "tests/gw2/rundll.c", "tests/gw2/addon/d3d11.c", "tests/gw2/avx.c"]
@@ -262,12 +269,13 @@ def self_test():
         out, why = plan("auto", names, more.pop("new_engine", False))
         check((scope, lanes), (out["scope"], json.loads(out["lanes"])), names)
         check(int(scope in (STEAMCLIENT, PAIR, FULL)), out["steamclient"], names)
-        check({DOCS: "", STEAMCLIENT: "", PAIR: "winemac", FULL: "ntdll winemac mmdevapi d3dx9 dwrite"}.get(scope, scope),
+        check({DOCS: "", STEAMCLIENT: "", PAIR: "winemac", FULL: "ntdll winemac mmdevapi d3dx9 dwrite kernel32"}.get(scope, scope),
               out["libs"], names)
         for name, want in more.items():
             check(want, out[name], f"{name} of {names}")
 
     for files, scope, lanes in ((winemac, WINEMAC, []), (mmdevapi, MMDEVAPI, []), (d3dx9, D3DX9, []), (dwrite, DWRITE, []),
+                                (kernel32, KERNEL32, []),
                                 (steam, STEAMCLIENT, []), (pair, PAIR, []), (core, NTDLL, two[:1]),
                                 (heat, NTDLL, two), (docs, DOCS, []), (shared, FULL, all_lanes),
                                 (unknown, FULL, all_lanes)):
@@ -275,7 +283,7 @@ def self_test():
             pr([name], scope, lanes)
             pr([name] + docs, scope, lanes)
         pr(files, scope, lanes)
-    for a, b in ((winemac, mmdevapi), (winemac, core), (mmdevapi, heat), (d3dx9, mmdevapi), (dwrite, d3dx9), (steam, core), (pair, d3dx9), (core, unknown), (docs, shared)):
+    for a, b in ((winemac, mmdevapi), (winemac, core), (mmdevapi, heat), (d3dx9, mmdevapi), (dwrite, d3dx9), (kernel32, heat), (steam, core), (pair, d3dx9), (core, unknown), (docs, shared)):
         pr([a[0], b[0]], FULL, all_lanes)
     for names in (winemac + steam, winemac + pair, steam + pair, winemac + steam + pair + docs):
         pr(names, PAIR, [])
@@ -292,14 +300,15 @@ def self_test():
         pr(winemac + [name], FULL, all_lanes, selftest=1)
     for name in shared:
         check(True, harness(name), f"harness {name}")
-    for name in docs + winemac + mmdevapi + d3dx9 + dwrite + steam + pair + core + heat + unknown:
+    for name in docs + winemac + mmdevapi + d3dx9 + dwrite + kernel32 + steam + pair + core + heat + unknown:
         check(False, harness(name), f"harness {name}")
 
     for scope, want in (
-            (FULL, ("ntdll winemac mmdevapi d3dx9 dwrite", 1, all_lanes,
-                    "ntdll macdrv mmdevapi d3dx9 dwrite gw2steamclient")),
+            (FULL, ("ntdll winemac mmdevapi d3dx9 dwrite kernel32", 1, all_lanes,
+                    "ntdll macdrv mmdevapi d3dx9 dwrite kernel32 gw2steamclient")),
             (WINEMAC, ("winemac", 0, [], "macdrv")), (MMDEVAPI, ("mmdevapi", 0, [], "mmdevapi")),
             (D3DX9, ("d3dx9", 0, [], "d3dx9")), (DWRITE, ("dwrite", 0, [], "dwrite")),
+            (KERNEL32, ("kernel32", 0, [], "kernel32")),
             (STEAMCLIENT, ("", 1, [], "gw2steamclient")),
             (PAIR, ("winemac", 1, [], "macdrv gw2steamclient")), (NTDLL, ("ntdll", 0, two, "ntdll"))):
         out, _ = plan(scope)

@@ -133,6 +133,15 @@ cursor_scale() {
   "$tmp/cursor_scale"
 }
 
+# docs/gw2/adr/0045: kernel32's module snapshots, their handles and allocations, under ASan with UBSan
+toolhelp_ownpid() {
+  gcc -std=gnu2x -O2 -g -Wall -Wextra -Werror -fshort-wchar -fno-strict-aliasing \
+    -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -D__WINESRC__ -DWINE_NO_TRACE_MSGS -DWINE_NO_DEBUG_MSGS -Iinclude -Idlls/kernel32 \
+    -o "$tmp/toolhelp_ownpid" tests/gw2/native/toolhelp_ownpid.c
+  "$tmp/toolhelp_ownpid"
+}
+
 # docs/gw2/adr/0035: the mouse's speed factor and mouse-look's moves, under ASan with UBSan
 mouse_scale() {
   gcc -std=gnu2x -g -Wall -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -174,7 +183,7 @@ compare() {
   python3 -I .github/gw2/compare.py selftest "$tmp/engine/lib/wine/aarch64-unix"
 }
 
-all=(actionlint workflows_agree no_paid_trigger scripts switches heatreq series touched prefix_guard steamclient d3dx9_eval cursor_scale mouse_scale mouse_replay heat_raw compare)
+all=(actionlint workflows_agree no_paid_trigger scripts switches heatreq series touched prefix_guard steamclient d3dx9_eval toolhelp_ownpid cursor_scale mouse_scale mouse_replay heat_raw compare)
 (( $# )) || set -- "${all[@]}"
 for check in "$@"; do
   [[ " ${all[*]} " == *" $check "* ]] || { echo "lint.sh: the checks are ${all[*]}, not $check" >&2; exit 2; }
