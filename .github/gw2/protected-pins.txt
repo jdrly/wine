@@ -6,3 +6,4 @@ bb2191817887995d497cb4eb7841dfb5246cc94c # GW2 on Mac 0.2.4, the macOS 26 rollba
 6535dac62a54db5c95a349952a44ba37a8a4316c # my FEX fork's CI, WINE_APFLG_COMMIT (ntdll)
 50dc5aec5caef5ccf26cd7d9abb0f1d172080e2f # GW2 on Mac 0.3, prebuilt.lock on its arm64 branch
 973ac7160542973b8cdda951fbc2bb6fa4fd892b # SWTOR on Mac 0.3, prebuilt.lock
+2ac12aac35cb70587ffec434bc01dcc81d8b0970 # SWTOR on Mac, prebuilt.lock, and my FEX fork's CI, WINE_APFLG_COMMIT (ntdll)

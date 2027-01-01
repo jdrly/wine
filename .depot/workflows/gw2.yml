@@ -1,7 +1,7 @@
 # gw2 (jdrly/gw2-on-mac#40, #57, #61, #124, #374, #387, #501, #715): my ntdll.so, winemac.so,
-# mmdevapi.dll, d3dx9_43.dll and dwrite.dll for Mach9 $MACH9_VERSION's engine, built on Depot's runner
-# the way Mach9's CI built the engine's, and checked against the engine's files. Nothing here runs on my
-# Mac.
+# mmdevapi.dll, d3dx9_43.dll, dwrite.dll and kernel32.dll for Mach9 $MACH9_VERSION's engine, built on
+# Depot's runner the way Mach9's CI built the engine's, and checked against the engine's files. Nothing
+# here runs on my Mac.
 #
 # It starts by hand only, for a public release or an archive one of my apps pins, since each run costs
 # money (jdrly/gw2-on-mac#688, docs/gw2/adr/0041). No push, pull request or schedule starts it:
@@ -11,12 +11,12 @@
 #     [--input scope=<scope>] [--input publish=true]
 #
 #   scope    full (the default) builds and tests everything. winemac, mmdevapi, d3dx9, dwrite,
-#            steamclient, ntdll and winemac+steamclient do that for one of my files, or for the two that
-#            share sources. auto picks from the files the branch changes against gw2-on-mac, and is full
-#            on gw2-on-mac itself (.github/gw2/scope.py)
+#            kernel32, steamclient, ntdll and winemac+steamclient do that for one of my files, or for the
+#            two that share sources. auto picks from the files the branch changes against gw2-on-mac, and
+#            is full on gw2-on-mac itself (.github/gw2/scope.py)
 #   publish  true, on gw2-on-mac only, adds the archives to arm64-builds once everything passed. It takes
-#            the scopes full, d3dx9, mmdevapi, dwrite, steamclient and winemac+steamclient, and a run
-#            with another one stops before a Mac starts
+#            the scopes full, d3dx9, mmdevapi, dwrite, kernel32, steamclient and winemac+steamclient, and a
+#            run with another one stops before a Mac starts
 #
 # Depot runs this file, and it is this repository's CI since docs/gw2/adr/0040. The copy in
 # .github/workflows/gw2.yml is for GitHub's runners. From name: on the two are the same but for the
@@ -34,8 +34,8 @@
 # Mach9's release run (-O0 was the CrossOver engine's).
 #
 # What a new test needs is in tests/gw2, not here: winemac.zsh, ntdll.zsh, mmdevapi.zsh, d3dx9.zsh,
-# dwrite.zsh and steamclient.zsh hold each file's tests, and .github/gw2/scope.py's table says which of
-# them a path belongs to (jdrly/gw2-on-mac#569, docs/gw2/adr/0032).
+# dwrite.zsh, kernel32.zsh and steamclient.zsh hold each file's tests, and .github/gw2/scope.py's table
+# says which of them a path belongs to (jdrly/gw2-on-mac#569, docs/gw2/adr/0032).
 name: GW2
 
 on:
@@ -44,7 +44,7 @@ on:
       scope:
         description: What to build and test
         type: choice
-        options: [auto, full, winemac, mmdevapi, d3dx9, dwrite, steamclient, winemac+steamclient, ntdll]
+        options: [auto, full, winemac, mmdevapi, d3dx9, dwrite, kernel32, steamclient, winemac+steamclient, ntdll]
         default: full
       publish:
         description: Add the archives to arm64-builds, from gw2-on-mac only
@@ -153,7 +153,7 @@ jobs:
           echo "$result" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
 
   build:
-    name: Build ntdll.so, winemac.so, mmdevapi.dll, d3dx9_43.dll, dwrite.dll and gw2steamclient
+    name: Build ntdll.so, winemac.so, mmdevapi.dll, d3dx9_43.dll, dwrite.dll, kernel32.dll and gw2steamclient
     needs: [changes, tested]
     if: needs.changes.outputs.scope != 'docs'
     runs-on: *runner
@@ -167,8 +167,8 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "27.0"
       SCOPE: ${{ needs.changes.outputs.scope }}
       PUBLISH: ${{ needs.changes.outputs.publish }}
-      # some of ntdll, winemac, mmdevapi, d3dx9 and dwrite. Not LIBS: configure links its tests with
-      # what that names
+      # some of ntdll, winemac, mmdevapi, d3dx9, dwrite and kernel32. Not LIBS: configure links its
+      # tests with what that names
       GW2_LIBS: ${{ needs.changes.outputs.libs }}
       # 1 to build gw2steamclient.dll and .so too (docs/gw2/adr/0037). They are in no loop over
       # GW2_LIBS, since the engine and its commit have nothing to compare them with
@@ -368,8 +368,8 @@ jobs:
           FROM: ${{ steps.basecache.outputs.cache-matched-key }}
         run: |
           b=$RUNNER_TEMP/baseline hit=1
-          for f in ntdll.so winemac.so mmdevapi.dll d3dx9_43.dll dwrite.dll build.log Makefile headers.txt \
-            objects/ntdll objects/winemac objects/{mmdevapi,d3dx9,dwrite}/{aarch64,arm64ec}-windows; do
+          for f in ntdll.so winemac.so mmdevapi.dll d3dx9_43.dll dwrite.dll kernel32.dll build.log Makefile headers.txt \
+            objects/ntdll objects/winemac objects/{mmdevapi,d3dx9,dwrite,kernel32}/{aarch64,arm64ec}-windows; do
             [[ -s $b/$f ]] || hit=0
           done
           [[ -n $FROM ]] || hit=0
@@ -468,7 +468,7 @@ jobs:
                 cp -p "$BUILD/dlls/winemac.drv/winemac.so" "$b/"
                 mkdir "$b/objects/winemac"
                 cp -p "$BUILD"/dlls/winemac.drv/*.o "$b/objects/winemac/" ;;
-              mmdevapi | d3dx9 | dwrite)
+              mmdevapi | d3dx9 | dwrite | kernel32)
                 # the PE file as the engine ships it, stripped (jdrly/gw2-on-mac#387), and the build's
                 # directory for each half of the ARM64X file, whose PE objects and compiled resources
                 # pe.zsh compares, those in a subdirectory (dwrite's shapers/) too
@@ -501,7 +501,7 @@ jobs:
             case $lib in
               # jdrly/gw2-on-mac#387: the same machine, sections, exports and imports as the
               # engine's, and its bytes a report
-              mmdevapi | d3dx9 | dwrite)
+              mmdevapi | d3dx9 | dwrite | kernel32)
                 if [[ $lib == d3dx9 ]]; then dll=d3dx9_43.dll; else dll=$lib.dll; fi
                 "$GW2/pe.zsh" compare "$RUNNER_TEMP/baseline/$dll" "$ENGINE/aarch64-windows/$dll" \
                   >"$RUNNER_TEMP/baseline-$lib.md" || status=1 ;;
@@ -540,6 +540,7 @@ jobs:
             ${{ runner.temp }}/baseline/mmdevapi.dll
             ${{ runner.temp }}/baseline/d3dx9_43.dll
             ${{ runner.temp }}/baseline/dwrite.dll
+            ${{ runner.temp }}/baseline/kernel32.dll
           retention-days: 7
 
       # One line of NtYieldExecution changed: a second swtch call, which also moves every
@@ -591,7 +592,7 @@ jobs:
           "$GW2/wine.zsh" checkout "$COMMIT"
           # every object made again, so none compared is one the base build left behind
           date +%s >"$RUNNER_TEMP/checkout-time"
-          rm -f "$BUILD"/dlls/ntdll/unix/*.o "$BUILD"/dlls/winemac.drv/*.o "$BUILD"/dlls/{mmdevapi,d3dx9_43,dwrite}/{aarch64,arm64ec}-windows/{,shapers/}*.{o,res}
+          rm -f "$BUILD"/dlls/ntdll/unix/*.o "$BUILD"/dlls/winemac.drv/*.o "$BUILD"/dlls/{mmdevapi,d3dx9_43,dwrite,kernel32}/{aarch64,arm64ec}-windows/{,shapers/}*.{o,res}
           # unset and not 0, which ccache refuses
           if [[ $PUBLISH == 1 ]]; then export CCACHE_RECACHE=1; fi
           steam=
@@ -599,7 +600,7 @@ jobs:
           # shellcheck disable=SC2086 # GW2_LIBS is a list of names, and steam is one or nothing
           "$GW2/wine.zsh" build $GW2_LIBS $steam | tee "$RUNNER_TEMP/head-build.log"
           [[ -n $GW2_LIBS ]] || exit 0
-          # one file's build makes fewer generated headers than all five's, so I look for one that
+          # one file's build makes fewer generated headers than all six's, so I look for one that
           # the base build doesn't have or has otherwise
           (cd "$BUILD" && find include -type f -print0 | sort -z | xargs -0 shasum -a 256) >"$RUNNER_TEMP/head-headers.txt"
           [[ -s $RUNNER_TEMP/head-headers.txt ]] || { echo "::error::the build has no generated headers"; exit 1; }
@@ -628,7 +629,7 @@ jobs:
             case $lib in
               ntdll) file=$BUILD/dlls/ntdll/ntdll.so ;;
               winemac) file=$BUILD/dlls/winemac.drv/winemac.so ;;
-              mmdevapi | d3dx9 | dwrite)
+              mmdevapi | d3dx9 | dwrite | kernel32)
                 # jdrly/gw2-on-mac#387: stripped as the engine's: the baseline's machine, sections,
                 # exports and imports, and of its PE objects and compiled resources only those
                 # touched.sh names for the files this commit changes against the engine's may differ
@@ -664,6 +665,7 @@ jobs:
             ${{ runner.temp }}/mmdevapi.dll
             ${{ runner.temp }}/d3dx9_43.dll
             ${{ runner.temp }}/dwrite.dll
+            ${{ runner.temp }}/kernel32.dll
           retention-days: 7
       # from a full run alone: a restore takes the newest, which a narrower scope's would then be
       - name: Save the compiler cache
@@ -688,10 +690,10 @@ jobs:
           [[ $(git -C "$SRC" rev-parse HEAD) == "$COMMIT" ]] || { echo "::error::$SRC isn't at $COMMIT"; exit 1; }
           "$GW2/programs.zsh" "$SRC" "$RUNNER_TEMP/tests"
 
-      # dist/ntdll, dist/macdrv, dist/mmdevapi, dist/d3dx9 and dist/dwrite: each file the run built with
-      # its VERSION and the licences. mmdevapi.dll (jdrly/gw2-on-mac#387), d3dx9_43.dll
-      # (docs/gw2/adr/0036) and dwrite.dll (docs/gw2/adr/0043) are ARM64X files for
-      # lib/wine/aarch64-windows, stripped as the engine's, and read no switch.
+      # dist/ntdll, dist/macdrv, dist/mmdevapi, dist/d3dx9, dist/dwrite and dist/kernel32: each file the
+      # run built with its VERSION and the licences. mmdevapi.dll (jdrly/gw2-on-mac#387), d3dx9_43.dll
+      # (docs/gw2/adr/0036), dwrite.dll (docs/gw2/adr/0043) and kernel32.dll (docs/gw2/adr/0045) are
+      # ARM64X files for lib/wine/aarch64-windows, stripped as the engine's, and read no switch.
       - name: Stage
         run: |
           version=$(git -C "$SRC" describe HEAD)
@@ -706,6 +708,7 @@ jobs:
               mmdevapi) kind=mmdevapi name=mmdevapi.dll file=$RUNNER_TEMP/mmdevapi.dll ;;
               d3dx9) kind=d3dx9 name=d3dx9_43.dll file=$RUNNER_TEMP/d3dx9_43.dll ;;
               dwrite) kind=dwrite name=dwrite.dll file=$RUNNER_TEMP/dwrite.dll ;;
+              kernel32) kind=kernel32 name=kernel32.dll file=$RUNNER_TEMP/kernel32.dll ;;
             esac
             dir=dist/$kind
             mkdir -p "$dir"
@@ -807,6 +810,13 @@ jobs:
           path: dist/dwrite
           retention-days: 7
           if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: contains(env.GW2_LIBS, 'kernel32')
+        with:
+          name: kernel32-arm64-${{ env.COMMIT }}
+          path: dist/kernel32
+          retention-days: 7
+          if-no-files-found: error
 
       # jdrly/gw2-on-mac#569: a scope of one file is tested here with its script alone, and
       # winemac+steamclient with both of its two
@@ -831,6 +841,11 @@ jobs:
         run: |
           "$GW2/trees.zsh" unpack toolchains/mach9.tar.xz "$RUNNER_TEMP" dwrite=dist/dwrite/dwrite.dll
           "$SRC/tests/gw2/dwrite.zsh" "$RUNNER_TEMP"
+      - name: Test my kernel32.dll
+        if: env.SCOPE == 'kernel32'
+        run: |
+          "$GW2/trees.zsh" unpack toolchains/mach9.tar.xz "$RUNNER_TEMP" kernel32=dist/kernel32/kernel32.dll
+          "$SRC/tests/gw2/kernel32.zsh" "$RUNNER_TEMP"
       - name: Test my gw2steamclient
         if: env.SCOPE == 'steamclient' || env.SCOPE == 'winemac+steamclient'
         run: |
@@ -868,7 +883,7 @@ jobs:
           case $LANE in
             full-window)
               trees=(macdrv=dist/macdrv/winemac.so mmdevapi=dist/mmdevapi/mmdevapi.dll d3dx9=dist/d3dx9/d3dx9_43.dll
-                dwrite=dist/dwrite/dwrite.dll
+                dwrite=dist/dwrite/dwrite.dll kernel32=dist/kernel32/kernel32.dll
                 steamclient=dist/steamclient/gw2steamclient.dll steamclient=dist/steamclient/gw2steamclient.so)
               boot=(macdrv) ;;
             *) trees=(mine=dist/ntdll/ntdll.so) boot=(engine mine) ;;
@@ -878,7 +893,7 @@ jobs:
           status=0
           case $LANE in
             full-window)
-              for f in winemac mmdevapi d3dx9 dwrite steamclient; do "$SRC/tests/gw2/$f.zsh" "$work" || status=1; done ;;
+              for f in winemac mmdevapi d3dx9 dwrite kernel32 steamclient; do "$SRC/tests/gw2/$f.zsh" "$work" || status=1; done ;;
             full-core | full-heat) GW2_FULL=1 "$SRC/tests/gw2/ntdll.zsh" "${LANE#full-}" "$work" || status=1 ;;
             ntdll-core | ntdll-heat) GW2_FULL=0 "$SRC/tests/gw2/ntdll.zsh" "${LANE#ntdll-}" "$work" || status=1 ;;
             *) echo "::error::nothing runs the lane $LANE"; exit 1 ;;
@@ -931,6 +946,7 @@ jobs:
             dlls/winemac.drv
             dlls/d3dx9_36
             dlls/gw2steamclient
+            dlls/kernel32
             tests/gw2
           persist-credentials: false
       - name: Install zsh
@@ -1003,6 +1019,11 @@ jobs:
           name: dwrite-arm64-${{ env.COMMIT }}
           path: dist/dwrite
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: contains(env.KINDS, 'kernel32')
+        with:
+          name: kernel32-arm64-${{ env.COMMIT }}
+          path: dist/kernel32
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: contains(env.KINDS, 'gw2steamclient')
         with:
           name: gw2steamclient-arm64-${{ env.COMMIT }}
@@ -1018,6 +1039,7 @@ jobs:
               mmdevapi) files=(mmdevapi.dll) mode=644 ;;
               d3dx9) files=(d3dx9_43.dll) mode=644 ;;
               dwrite) files=(dwrite.dll) mode=644 ;;
+              kernel32) files=(kernel32.dll) mode=644 ;;
               gw2steamclient) files=(gw2steamclient.dll gw2steamclient.so) mode=644 ;;
             esac
             name="$kind-arm64-$COMMIT.tar.xz"
@@ -1032,8 +1054,8 @@ jobs:
       - name: Upload to the pre-release ${{ env.RELEASE }}
         run: |
           if ! gh release view "$RELEASE" >/dev/null 2>&1; then
-            gh release create "$RELEASE" --prerelease --latest=false --target "$COMMIT" --title "arm64 builds of my ntdll.so, winemac.so, mmdevapi.dll, d3dx9_43.dll, dwrite.dll and gw2steamclient" \
-              --notes "CI output for GW2 on Mac's arm64 line, not a release of Wine: my ntdll.so, winemac.so, mmdevapi.dll, d3dx9_43.dll, dwrite.dll and gw2steamclient for Mach9 $MACH9_VERSION's engine, built and checked by .depot/workflows/gw2.yml when I start it to publish. One asset of each kind it built per commit, ntdll-arm64-<full sha>.tar.xz, macdrv-arm64-<full sha>.tar.xz, mmdevapi-arm64-<full sha>.tar.xz, d3dx9-arm64-<full sha>.tar.xz, dwrite-arm64-<full sha>.tar.xz and gw2steamclient-arm64-<full sha>.tar.xz; the 30 newest of each kind stay, and those of the commits in .github/gw2/protected-pins.txt."
+            gh release create "$RELEASE" --prerelease --latest=false --target "$COMMIT" --title "arm64 builds of my ntdll.so, winemac.so, mmdevapi.dll, d3dx9_43.dll, dwrite.dll, kernel32.dll and gw2steamclient" \
+              --notes "CI output for GW2 on Mac's arm64 line, not a release of Wine: my ntdll.so, winemac.so, mmdevapi.dll, d3dx9_43.dll, dwrite.dll, kernel32.dll and gw2steamclient for Mach9 $MACH9_VERSION's engine, built and checked by .depot/workflows/gw2.yml when I start it to publish. One asset of each kind it built per commit, ntdll-arm64-<full sha>.tar.xz, macdrv-arm64-<full sha>.tar.xz, mmdevapi-arm64-<full sha>.tar.xz, d3dx9-arm64-<full sha>.tar.xz, dwrite-arm64-<full sha>.tar.xz, kernel32-arm64-<full sha>.tar.xz and gw2steamclient-arm64-<full sha>.tar.xz; the 30 newest of each kind stay, and those of the commits in .github/gw2/protected-pins.txt."
           fi
           id=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE" -q .id)
           # assets <jq filter>: every page, since the release itself lists no more than 100

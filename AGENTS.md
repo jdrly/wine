@@ -1,11 +1,11 @@
 # jdrly/wine agent guidance
 
 This fork belongs to GW2 on Mac, my app for Guild Wars 2 on Apple Silicon, and to SWTOR on Mac. Its branch `gw2-on-mac`
-(the default) carries my changes to five files of athei's arm64 Wine, the engine of Mach9:
+(the default) carries my changes to six files of athei's arm64 Wine, the engine of Mach9:
 `ntdll.so`, `winemac.so` and the PE files `mmdevapi.dll` (`docs/gw2/adr/0025`), `d3dx9_43.dll`
-(`docs/gw2/adr/0036`) and `dwrite.dll` (`docs/gw2/adr/0043`). My app drops the first two into Mach9's engine in place of its own, and
+(`docs/gw2/adr/0036`), `dwrite.dll` (`docs/gw2/adr/0043`) and `kernel32.dll` (`docs/gw2/adr/0045`). My app drops the first two into Mach9's engine in place of its own, and
 doesn't install the third yet. The fourth is for SWTOR on Mac, and GW2 never loads it.
-No app installs the fifth yet. Beside them
+No app installs the fifth yet, nor the sixth, which is for SWTOR on Mac. Beside them
 it builds a module the engine doesn't have, `gw2steamclient.dll` and `.so`, which connects GW2 to the
 player's macOS Steam (`docs/gw2/adr/0037`). My app doesn't install it yet. Up to
 2026-11-27 there was a `win32u.so` as well (`docs/gw2/adr/0024`). The branch starts at athei/wine
@@ -47,7 +47,7 @@ Paid CI is for public releases and the archives the apps pin (`docs/gw2/adr/0041
 
 ```sh
 depot ci dispatch --org jhrqfkmrdn --repo jdrly/wine --workflow gw2.yml --ref <branch> \
-  --input scope=<auto|full|winemac|mmdevapi|d3dx9|dwrite|steamclient|winemac+steamclient|ntdll> [--input publish=true]
+  --input scope=<auto|full|winemac|mmdevapi|d3dx9|dwrite|kernel32|steamclient|winemac+steamclient|ntdll> [--input publish=true]
 ```
 
 The workflow's header says what each scope does. `.github/workflows/gw2.yml` is its copy for GitHub's
@@ -68,7 +68,7 @@ Development builds and tests run on my M5 Max, one session at a time:
 - Builds: `.github/gw2/wine.zsh`, whose header has the variables for a local one. It uses `ccache`
   automatically when it is on `PATH` (shared host `CCACHE_DIR`, opt out with `WINE_NO_CCACHE=1`).
 - Tier A needs no desktop and runs freely: `compare.py`, and `tests/gw2/ntdll.zsh`, `d3dx9.zsh`,
-  `mmdevapi.zsh`, `dwrite.zsh` and `steamclient.zsh`, with the work folder in `$TMPDIR`. They go through `run.zsh`,
+  `mmdevapi.zsh`, `dwrite.zsh`, `kernel32.zsh` and `steamclient.zsh`, with the work folder in `$TMPDIR`. They go through `run.zsh`,
   which takes only prefixes of its own there and ends only what it started. `steamclient.zsh` tests a Mac
   without Steam, so it waits until mine isn't running.
 - Tier B is `tests/gw2/winemac.zsh`. It takes the front, clicks and switches Spaces, so it needs my
@@ -77,7 +77,7 @@ Development builds and tests run on my M5 Max, one session at a time:
 A local build is never published, and a check that didn't run is pending, not passed.
 
 A new test goes into the script of the file it tests, `tests/gw2/winemac.zsh`, `ntdll.zsh` (or
-`matrix.zsh`), `mmdevapi.zsh`, `d3dx9.zsh`, `dwrite.zsh` or `steamclient.zsh`, and leaves `gw2.yml` alone, since `auto` runs everything after a change to that.
+`matrix.zsh`), `mmdevapi.zsh`, `d3dx9.zsh`, `dwrite.zsh`, `kernel32.zsh` or `steamclient.zsh`, and leaves `gw2.yml` alone, since `auto` runs everything after a change to that.
 A new file under `tests/gw2` needs a row in `.github/gw2/scope.py`'s table. Without one the scope `auto`
 runs everything. `python3 -I .github/gw2/scope.py files <path>...` says what `auto` would run for a
 change.

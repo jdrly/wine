@@ -93,6 +93,27 @@ static inline void ldr_data_table_entry_32to64(LDR_DATA_TABLE_ENTRY *dst, LDR_DA
     dst->SizeOfImage = src->SizeOfImage;
 }
 
+/* gw2 (docs/gw2/adr/0045): makes room for entry num. On failure the array stays as it is, for the caller to free */
+static BOOL grow_modules( LDR_DATA_TABLE_ENTRY **ldr_mod, ULONG *capacity, ULONG num )
+{
+    ULONG new_capacity = *capacity ? *capacity * 2 : 64;
+    LDR_DATA_TABLE_ENTRY *new_mod;
+
+    if (num < *capacity) return TRUE;
+    if (*ldr_mod)
+        new_mod = HeapReAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, *ldr_mod, new_capacity * sizeof(*new_mod) );
+    else
+        new_mod = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, new_capacity * sizeof(*new_mod) );
+    if (!new_mod)
+    {
+        SetLastError( ERROR_NOT_ENOUGH_MEMORY );
+        return FALSE;
+    }
+    *ldr_mod = new_mod;
+    *capacity = new_capacity;
+    return TRUE;
+}
+
 static BOOL fetch_module( DWORD process, DWORD flags, LDR_DATA_TABLE_ENTRY **ldr_mod, ULONG *num )
 {
     static const BOOL           is_win64 = (sizeof(void *) > sizeof(int));
@@ -113,6 +134,7 @@ static BOOL fetch_module( DWORD process, DWORD flags, LDR_DATA_TABLE_ENTRY **ldr
     DWORD                       pLdrData32, tmp;
     WCHAR                       system32[MAX_PATH] = {}, syswow64[MAX_PATH] = {};
     int                         system32_len = 0, syswow64_len = 0;
+    ULONG                       capacity = 0;
 
     *num = 0;
 
@@ -120,7 +142,8 @@ static BOOL fetch_module( DWORD process, DWORD flags, LDR_DATA_TABLE_ENTRY **ldr
 
     if (!IsWow64Process( GetCurrentProcess(), &is_wow64 )) return FALSE;
 
-    if (process)
+    /* gw2 (docs/gw2/adr/0045): with a real handle each read below is a wineserver call, also in our own process */
+    if (process && process != GetCurrentProcessId())
     {
         hProcess = OpenProcess( PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, process );
         if (!hProcess) return FALSE;
@@ -130,7 +153,7 @@ static BOOL fetch_module( DWORD process, DWORD flags, LDR_DATA_TABLE_ENTRY **ldr
 
     if (hProcess != GetCurrentProcess())
     {
-        if (!IsWow64Process( hProcess, &target_wow64 )) return FALSE;
+        if (!IsWow64Process( hProcess, &target_wow64 )) goto out;
     }
     else target_wow64 = is_wow64;
 
@@ -160,12 +183,7 @@ static BOOL fetch_module( DWORD process, DWORD flags, LDR_DATA_TABLE_ENTRY **ldr
 
             while (curr != head)
             {
-                if (!*num)
-                    *ldr_mod = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(LDR_DATA_TABLE_ENTRY) );
-                else
-                    *ldr_mod = HeapReAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, *ldr_mod,
-                                            (*num + 1) * sizeof(LDR_DATA_TABLE_ENTRY) );
-                if (!*ldr_mod) break;
+                if (!grow_modules( ldr_mod, &capacity, *num )) goto out;
                 if (!ReadProcessMemory( hProcess,
                                         CONTAINING_RECORD(curr, LDR_DATA_TABLE_ENTRY,
                                                           InLoadOrderLinks),
@@ -217,11 +235,7 @@ static BOOL fetch_module( DWORD process, DWORD flags, LDR_DATA_TABLE_ENTRY **ldr
         LDR_DATA_TABLE_ENTRY32 entry32;
         LDR_DATA_TABLE_ENTRY*  out_entry;
         int full_dll_name_len;
-        if (!*num)
-            *ldr_mod = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(LDR_DATA_TABLE_ENTRY) );
-        else
-            *ldr_mod = HeapReAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, *ldr_mod,
-                                    (*num + 1) * sizeof(LDR_DATA_TABLE_ENTRY) );
+        if (!grow_modules( ldr_mod, &capacity, *num )) goto out;
         out_entry = &(*ldr_mod)[*num];
         if (!ReadProcessMemory( hProcess,
                                 CONTAINING_RECORD(curr32, LDR_DATA_TABLE_ENTRY32, InLoadOrderLinks),
@@ -245,7 +259,7 @@ static BOOL fetch_module( DWORD process, DWORD flags, LDR_DATA_TABLE_ENTRY **ldr
                             out_entry->FullDllName.Buffer, system32_len ) == CSTR_EQUAL)
         {
             int new_len = full_dll_name_len - system32_len + syswow64_len;
-            WCHAR *new_path = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, new_len * sizeof(WCHAR) );
+            WCHAR *new_path = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, (new_len + 1) * sizeof(WCHAR) );
 
             if (!new_path)
             {
@@ -271,17 +285,23 @@ static BOOL fetch_module( DWORD process, DWORD flags, LDR_DATA_TABLE_ENTRY **ldr
             /* When 32bit modules are requested on old WoW64, we are expected to return the main
              * module twice, once for the 64-bit portion, once for the 32-bit portion */
             LDR_DATA_TABLE_ENTRY *prev_entry;
-            *ldr_mod = HeapReAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, *ldr_mod,
-                                    (*num + 1) * sizeof(LDR_DATA_TABLE_ENTRY) );
+            if (!grow_modules( ldr_mod, &capacity, *num )) goto out;
             out_entry = &(*ldr_mod)[1];
             prev_entry = &(*ldr_mod)[0];
             *out_entry = *prev_entry;
 
             out_entry->BaseDllName.Buffer = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY,
                     out_entry->BaseDllName.MaximumLength );
-            RtlCopyUnicodeString(&out_entry->BaseDllName, &prev_entry->BaseDllName);
             out_entry->FullDllName.Buffer = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY,
                     out_entry->FullDllName.MaximumLength );
+            if (!out_entry->BaseDllName.Buffer || !out_entry->FullDllName.Buffer)
+            {
+                HeapFree( GetProcessHeap(), 0, out_entry->BaseDllName.Buffer );
+                HeapFree( GetProcessHeap(), 0, out_entry->FullDllName.Buffer );
+                SetLastError( ERROR_NOT_ENOUGH_MEMORY );
+                goto out;
+            }
+            RtlCopyUnicodeString(&out_entry->BaseDllName, &prev_entry->BaseDllName);
             RtlCopyUnicodeString(&out_entry->FullDllName, &prev_entry->FullDllName);
             (*num)++;
         }
@@ -289,7 +309,7 @@ static BOOL fetch_module( DWORD process, DWORD flags, LDR_DATA_TABLE_ENTRY **ldr
     ret = TRUE;
 
 out:
-    if (process) CloseHandle( hProcess );
+    if (hProcess != GetCurrentProcess()) CloseHandle( hProcess );
     return ret;
 }
 

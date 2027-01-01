@@ -53,6 +53,8 @@
   (ADR 0036). It also has my fixes for memory bugs in Wine's own effect code.
 - In `dwrite-fonts` (#715) I read no switch. A program's own font collection keeps the dot-named families
   that the system's leaves out. Only the PE file is mine, and the engine's `dwrite.so` stays (ADR 0043).
+- In `kernel32-toolhelp` I read no switch. A process that lists its own modules reads them without the
+  wineserver, and I fix `toolhelp.c`'s handle leak, overflow and handling of no memory (ADR 0045).
 - In `steamclient` (#627) I read no switch. It is a module the engine doesn't have, and nothing loads
   it until the registry names it (ADR 0037).
 - In `macdrv-steam-overlay` (#636) I read `WINE_MAC_STEAM_OVERLAY` once per process, off by default.
@@ -188,6 +190,7 @@ How to read the columns:
 | `mmdevapi-sessions` | 1, after the table's head | `IAudioSessionManager2`'s session notifications register and unregister with `S_OK` instead of `E_NOTIMPL`, so NAudio doesn't throw from its finalizer and end Blish HUD (jdrly/gw2-on-mac#387). In `mmdevapi.dll`, a PE file (ADR 0025) | none | not in 0.2.1 | not yet: the app installs no PE file of mine | Blish HUD's test 1 on 0.2 died within 5 s on the finalizer's `NotImplementedException` (workspace `advisor-plans/2026-11-27-blish-hud/TEST1.md`) | **keep.** Always on, a fix without a switch (ADR 0006) |
 | `d3dx9-swtor` | 2, after the table's head | D3DX9's effect calls cost less, and a parameter set to the value it holds isn't uploaded again, ported from SWTOR on Mac (ADR 0036). The second commit gives three parameters the scaled scene's values, a later one prepares the evaluation of a shader's constants, another batches the calls of an x64 state manager, and one fixes memory bugs of Wine's own effect code. In `d3dx9_43.dll`, a PE file of its own, with the code in `dlls/d3dx9_36/swtor_d3dx9.h`, `swtor_eval.h`, `swtor_manager.h` and `swtor_batch*` and hooks in `effect.c`, `preshader.c`, `shader.c`, `d3dx9_private.h` and `dlls/d3dx9_43/Makefile.in` | none of mine, d9mt's `D9MT_SCENE_SCALE` | not in 0.2.1 | no, for SWTOR on Mac only | SWTOR on Mac's x86_64 build has it since 0.1.11 | **keep.** Always on in a file only SWTOR on Mac installs |
 | `dwrite-fonts` | 1, after the table's head | A program's own DirectWrite collection keeps families whose name starts with a dot, which only the system's leaves out now, so Chromium finds such web fonts (jdrly/gw2-on-mac#715). In `dwrite.dll`, a PE file of its own (ADR 0043), with the engine's `dwrite.so` untouched | none | not in 0.2.1 | not yet | #715, `tests/gw2/dwrite_fonts.c` | **keep.** Always on, a fix without a switch (ADR 0006) |
+| `kernel32-toolhelp` | 1, after the table's head | A snapshot of a process's own modules by its id makes no wineserver call for its reads, and `toolhelp.c` no longer leaks a handle, writes past a path or crashes without memory. In `kernel32.dll`, a PE file of its own (ADR 0045) | none | not in 0.2.1 | not yet | `tests/gw2/native/toolhelp_ownpid.c`, `tests/gw2/toolhelp.c` | **keep.** Always on, a fix without a switch (ADR 0006) |
 | `steamclient` | 1, after the table's head | `gw2steamclient.dll` and `.so`, a module of its own in `dlls/gw2steamclient`, answer GW2's Steam library with the player's macOS Steam (jdrly/gw2-on-mac#627, ADR 0037). Three lines in `configure.ac` and `configure` build it | none | not in 0.2.1 | not yet | #627 | **keep.** Nothing loads it until the registry names it |
 | `macdrv-nativefs` | 3, after the table's head | With `NativeFullscreen` set, the game's borderless window that covers one screen goes into a fullscreen Space of its own and out again, ported from SWTOR on Mac (jdrly/gw2-on-mac#422, ADR 0026). Since #435 a maximized one counts too when it is opaque and can activate the app, as I take GW2's DX11 Fullscreen to make it, and under `warn+nativefs` a `NATIVEFS: facts` line says why a window doesn't qualify. Since #548 `MonitorBelowHousing` has the monitor and its modes start below a camera housing, and a window that insists on another rect leaves the Space (ADR 0029). In the Space the pointer looks through the invisible windows macOS keeps along the top, so the game's cursor stays there. The decision and the window's side are in `nativefs*.h`, with hooks in `cocoa_window.m`, `cocoa_app.m`, `cocoa_display.m`, `display.c` and `window.c` | `NativeFullscreen` and `MonitorBelowHousing`, registry values (off), and `WINE_MACDRV_FAKE_HOUSING` (off, tests only) | not in 0.2.1 | Release, from 0.2.2.1: *Native fullscreen (own Space)*, off by default (jdrly/gw2-on-mac#423) | SWTOR on Mac's option of the same name (jdrly/swtor-on-mac#127) | **keep.** A player's setting |
 | `macdrv-app-icon` | 1, after the table's head | `WINE_MAC_APP_ICON` keeps the icon of the process's bundle or takes a file's, in place of the exe's Windows icon, which has no margin and looks too large on macOS 26 and later (jdrly/gw2-on-mac#559, ADR 0030). In `app_icon*.h`, with hooks in `window.c` and `cocoa_app.m` | `WINE_MAC_APP_ICON` (the exe's icon) | not in 0.2.1 | not yet | #559 | **keep.** For the app to set |
@@ -854,6 +857,7 @@ dlls/mmdevapi/* mmdevapi-sessions
 dlls/d3dx9_36/* d3dx9-swtor
 dlls/d3dx9_43/* d3dx9-swtor
 dlls/dwrite/* dwrite-fonts
+dlls/kernel32/* kernel32-toolhelp
 dlls/gw2steamclient/* steamclient
 configure steamclient
 configure.ac steamclient
@@ -887,6 +891,7 @@ macdrv-cursor-scale
 mmdevapi-sessions
 d3dx9-swtor
 dwrite-fonts
+kernel32-toolhelp
 steamclient
 macdrv-steam-overlay
 tests
@@ -898,7 +903,7 @@ kept-0.8.1-history
 ```
 
 ```series-titles
-ci CI: Build and compare my five files against Mach9 0.9.0
+ci CI: Build and compare my six files against Mach9 0.9.0
 heat-core Heat core: The switch parser, the process filter and the hooks' shared state
 job-wakes Job wakes: A semaphore release makes fewer wake calls, and can skip them without a waiter
 msync-fixes msync: My fixes to athei's msync, without a switch
@@ -926,6 +931,7 @@ dlopen-fix ntdll: Block suspension during by-name unixlib lookup and unload
 mmdevapi-sessions mmdevapi: Session notifications register and unregister instead of failing
 d3dx9-swtor D3DX9: Cheaper effect calls for SWTOR on Mac
 dwrite-fonts dwrite: Keep dot-named font families in custom collections
+kernel32-toolhelp kernel32: Read our own modules without the wineserver
 steamclient Steam: GW2's Steam library talks to the player's macOS Steam
 macdrv-steam-overlay Mac driver: The overlay of the player's macOS Steam
 ```

@@ -42,6 +42,10 @@ workflows_agree() {
   body() { sed -n '/^name: GW2$/,$p' "$1/workflows/gw2.yml"; }
   [[ $(body .depot | wc -l) -gt 500 ]]
   diff <(body .depot | sed -E 's/^(  RUNNER: &runner )depot-macos-27$/\1xcode-27/; s/^(    runs-on: )depot-/\1/') <(body .github)
+  # both run this script, so a folder one of its checks needs has to be in both checkouts
+  folders() { sed -n '/^  lint:$/,/persist-credentials:/p' "$1" | sed -n '/sparse-checkout: |/,/persist-credentials:/p'; }
+  [[ $(folders .github/workflows/lint.yml | wc -l) -gt 5 ]]
+  diff <(folders .github/workflows/lint.yml) <(folders .depot/workflows/gw2.yml)
 }
 
 # docs/gw2/adr/0041: what costs money starts by hand only
@@ -133,6 +137,15 @@ cursor_scale() {
   "$tmp/cursor_scale"
 }
 
+# docs/gw2/adr/0045: kernel32's module snapshots, their handles and allocations, under ASan with UBSan
+toolhelp_ownpid() {
+  gcc -std=gnu2x -O2 -g -Wall -Wextra -Werror -fshort-wchar -fno-strict-aliasing \
+    -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -D__WINESRC__ -DWINE_NO_TRACE_MSGS -DWINE_NO_DEBUG_MSGS -Iinclude -Idlls/kernel32 \
+    -o "$tmp/toolhelp_ownpid" tests/gw2/native/toolhelp_ownpid.c
+  "$tmp/toolhelp_ownpid"
+}
+
 # docs/gw2/adr/0035: the mouse's speed factor and mouse-look's moves, under ASan with UBSan
 mouse_scale() {
   gcc -std=gnu2x -g -Wall -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -174,7 +187,7 @@ compare() {
   python3 -I .github/gw2/compare.py selftest "$tmp/engine/lib/wine/aarch64-unix"
 }
 
-all=(actionlint workflows_agree no_paid_trigger scripts switches heatreq series touched prefix_guard steamclient d3dx9_eval cursor_scale mouse_scale mouse_replay heat_raw compare)
+all=(actionlint workflows_agree no_paid_trigger scripts switches heatreq series touched prefix_guard steamclient d3dx9_eval toolhelp_ownpid cursor_scale mouse_scale mouse_replay heat_raw compare)
 (( $# )) || set -- "${all[@]}"
 for check in "$@"; do
   [[ " ${all[*]} " == *" $check "* ]] || { echo "lint.sh: the checks are ${all[*]}, not $check" >&2; exit 2; }
