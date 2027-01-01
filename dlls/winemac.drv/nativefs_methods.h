@@ -329,14 +329,15 @@
     - (void) nfsEnter
     {
         NSScreen* screen = [self screen];
+        NSRect request = [self nfsRequest];
         NSRect frame;
 
-        if (!screen)
+        if (!screen || !nativefs_rects_close([self contentRectForFrameRect:[self frame]], request))
         {
-            /* A smaller display mode can leave the window above the screen, although Wine's request
-               covers it.  AppKit would enter an empty Space then. */
-            nativefs_log("reconcile", @"off screen at %@, set again", nativefs_wine_rect([self frame]));
-            [self setFrameAndWineFrame:[self frameRectForContentRect:[self nfsRequest]]];
+            /* A smaller display mode can leave the window above the screen or partly on it, although
+               Wine's request covers the screen.  Without a screen AppKit would enter an empty Space. */
+            nativefs_log("reconcile", @"frame at %@, set again", nativefs_wine_rect([self frame]));
+            [self setFrameAndWineFrame:[self frameRectForContentRect:request]];
             screen = [self screen];
         }
         if (!screen)
@@ -347,6 +348,10 @@
             return;
         }
 
+        /* A frame from before the mode change may still be queued.  Wine would take it during the
+           transition and ask for it, which ends the Space, so this one replaces it. */
+        [self postWindowFrameChanged:self.wine_fractionalFrame fullscreen:FALSE resizing:FALSE skipSizeMove:TRUE];
+
         frame = [screen frame];
         nfsTransition = TRUE;
         nfsExitRequested = FALSE;
@@ -354,7 +359,7 @@
         [self adjustFullScreenBehavior:[self collectionBehavior]];
         nativefs_log("reconcile", @"enter screen=%u frame=%.0fx%.0fpt scale=%g safeTop=%g request=%@",
                      nativefs_screen_id(screen), NSWidth(frame), NSHeight(frame), [screen backingScaleFactor],
-                     [screen safeAreaInsets].top, nativefs_wine_rect([self nfsRequest]));
+                     [screen safeAreaInsets].top, nativefs_wine_rect(request));
         [self nfsWatchTransition];
         [super toggleFullScreen:nil];
     }
