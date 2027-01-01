@@ -395,9 +395,9 @@ side spin-app spin app WINE_HEAT_SPIN=lock=20:game,event=30:game WINE_HEAT_ALERT
 collect
 side spin-app-isb spin app-isb WINE_HEAT_SPIN=lock=20:game,event=30:game WINE_HEAT_SPIN_ISB=1
 collect
-side spin-wlock spin wlock WINE_HEAT_SPIN=lock=20:game,wlock=10,event=30:game WINE_HEAT_ALERT_PARK=1  # jdrly/gw2-on-mac#532
+side spin-wlock spin wlock WINE_HEAT_SPIN=lock=20:game,wlock=30,event=30:game WINE_HEAT_ALERT_PARK=1  # jdrly/gw2-on-mac#532
 collect
-side spin-wlock-isb spin wlock-isb WINE_HEAT_SPIN=lock=20:game,wlock=10,event=30:game WINE_HEAT_SPIN_ISB=1
+side spin-wlock-isb spin wlock-isb WINE_HEAT_SPIN=lock=20:game,wlock=30,event=30:game WINE_HEAT_SPIN_ISB=1
 collect
 side spin-sem-isb spin sem-isb WINE_HEAT_SPIN=sem=5 WINE_HEAT_WAKE=one,skip WINE_HEAT_SPIN_ISB=1
 collect
