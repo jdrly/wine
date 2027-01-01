@@ -329,8 +329,25 @@
     - (void) nfsEnter
     {
         NSScreen* screen = [self screen];
-        NSRect frame = [screen frame];
+        NSRect frame;
 
+        if (!screen)
+        {
+            /* A smaller display mode can leave the window above the screen, although Wine's request
+               covers it.  AppKit would enter an empty Space then. */
+            nativefs_log("reconcile", @"off screen at %@, set again", nativefs_wine_rect([self frame]));
+            [self setFrameAndWineFrame:[self frameRectForContentRect:[self nfsRequest]]];
+            screen = [self screen];
+        }
+        if (!screen)
+        {
+            nativefs_log("reconcile", @"enter failed, no screen (try %d/%d)",
+                         nfs_enter_failed(&nfs, [[NSProcessInfo processInfo] systemUptime]), NFS_ENTER_TRIES);
+            [self nfsReconcile]; /* waits for the next try, or gives up after the last */
+            return;
+        }
+
+        frame = [screen frame];
         nfsTransition = TRUE;
         nfsExitRequested = FALSE;
         nfsTransitionStart = [[NSProcessInfo processInfo] systemUptime];
