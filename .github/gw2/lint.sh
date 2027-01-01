@@ -42,6 +42,10 @@ workflows_agree() {
   body() { sed -n '/^name: GW2$/,$p' "$1/workflows/gw2.yml"; }
   [[ $(body .depot | wc -l) -gt 500 ]]
   diff <(body .depot | sed -E 's/^(  RUNNER: &runner )depot-macos-27$/\1xcode-27/; s/^(    runs-on: )depot-/\1/') <(body .github)
+  # both run this script, so a folder one of its checks needs has to be in both checkouts
+  folders() { sed -n '/^  lint:$/,/persist-credentials:/p' "$1" | sed -n '/sparse-checkout: |/,/persist-credentials:/p'; }
+  [[ $(folders .github/workflows/lint.yml | wc -l) -gt 5 ]]
+  diff <(folders .github/workflows/lint.yml) <(folders .depot/workflows/gw2.yml)
 }
 
 # docs/gw2/adr/0041: what costs money starts by hand only

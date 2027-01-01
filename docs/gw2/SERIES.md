@@ -903,7 +903,7 @@ kept-0.8.1-history
 ```
 
 ```series-titles
-ci CI: Build and compare my five files against Mach9 0.9.0
+ci CI: Build and compare my six files against Mach9 0.9.0
 heat-core Heat core: The switch parser, the process filter and the hooks' shared state
 job-wakes Job wakes: A semaphore release makes fewer wake calls, and can skip them without a waiter
 msync-fixes msync: My fixes to athei's msync, without a switch

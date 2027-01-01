@@ -68,7 +68,7 @@ int main( int argc, char **argv )
     SECURITY_DESCRIPTOR sd;
     LARGE_INTEGER freq, start, end;
     WCHAR path[MAX_PATH], command[] = L"toolhelp.exe child";
-    BYTE acl[256];
+    DWORD acl[64];
     HANDLE ready, process;
     PSID everyone;
     int i, count;

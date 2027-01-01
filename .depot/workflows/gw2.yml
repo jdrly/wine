@@ -946,6 +946,7 @@ jobs:
             dlls/winemac.drv
             dlls/d3dx9_36
             dlls/gw2steamclient
+            dlls/kernel32
             tests/gw2
           persist-credentials: false
       - name: Install zsh
