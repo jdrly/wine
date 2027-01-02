@@ -18,6 +18,13 @@
  *    draws the scene, and as set for a multisampled backbuffer, for a target of another size and from a
  *    parameter block. An effect asks for the backbuffer once for each.
  * 7. After setting a parameter of up to 256 bytes to the value it holds, CommitChanges uploads nothing.
+ * 8. On ARM64EC (where kernel32 exports RtlIsEcCode), SetInt, SetFloat, SetVector and SetMatrix live in
+ *    x64 code, and edge cases (NULL handle, NULL value on wrong class, -0.0f vs +0.0f) behave cleanly.
+ *
+ * With GW2_D3DX9_FUZZ=<seeds>:<ops> (24:12000 = 288,000 ops), runs a deterministic differential fuzz
+ * across all four hot setters, getters, parameter blocks, clones, shared pools, annotations, arrays,
+ * structs, partial matrices and preshaders, printing one FNV-1a digest per seed so d3dx9.zsh can
+ * compare my d3dx9_43.dll byte-for-byte against the engine's own.
  *
  * Prints "gw2 test d3dx9_effect: passed" and exits 0, or names what failed and exits 1. The engine's
  * d3dx9_43.dll passes 1 to 6 without the variable and fails at 7, with "SetBool of the value held uploaded 1 registers". */
@@ -543,11 +550,521 @@ static void check_scene( BOOL scaled )
     printf( "gw2 test d3dx9_effect: the scene's parameters arrived scaled for %u sizes\n", i );
 }
 
+/* 8: x64 hot setter vtable and edge checks (after check 7 so the engine's DLL still fails at 7) */
+static void check_x64_setters( void )
+{
+    BOOLEAN (WINAPI *p_RtlIsEcCode)( ULONG_PTR );
+    DWORD nz_bits = 0x80000000u, pz_bits = 0u;
+    float f_nz, f_pz;
+    D3DXVECTOR4 vec = { 1.0f, 2.0f, 3.0f, 4.0f };
+    D3DXMATRIX mat;
+
+    memset( &mat, 0, sizeof(mat) );
+    memcpy( &f_nz, &nz_bits, 4 );
+    memcpy( &f_pz, &pz_bits, 4 );
+
+    p_RtlIsEcCode = (void *)GetProcAddress( GetModuleHandleW( L"kernel32.dll" ), "RtlIsEcCode" );
+    if (p_RtlIsEcCode)
+    {
+        if (p_RtlIsEcCode( (ULONG_PTR)effect->lpVtbl->SetInt )
+                || p_RtlIsEcCode( (ULONG_PTR)effect->lpVtbl->SetFloat )
+                || p_RtlIsEcCode( (ULONG_PTR)effect->lpVtbl->SetVector )
+                || p_RtlIsEcCode( (ULONG_PTR)effect->lpVtbl->SetMatrix ))
+            FAIL( "an x64 hot setter vtable entry is ARM64EC code, not x64" );
+        if (!p_RtlIsEcCode( (ULONG_PTR)effect->lpVtbl->CommitChanges ))
+            FAIL( "CommitChanges is not ARM64EC code" );
+    }
+
+    if (effect->lpVtbl->SetInt( effect, NULL, 1 ) != D3DERR_INVALIDCALL
+            || effect->lpVtbl->SetFloat( effect, NULL, 1.0f ) != D3DERR_INVALIDCALL
+            || effect->lpVtbl->SetVector( effect, NULL, &vec ) != D3DERR_INVALIDCALL
+            || effect->lpVtbl->SetVector( effect, NULL, NULL ) != D3DERR_INVALIDCALL
+            || effect->lpVtbl->SetMatrix( effect, NULL, &mat ) != D3DERR_INVALIDCALL
+            || effect->lpVtbl->SetMatrix( effect, NULL, NULL ) != D3DERR_INVALIDCALL
+            || effect->lpVtbl->SetVector( effect, handles[MATRIX], NULL ) != D3DERR_INVALIDCALL
+            || effect->lpVtbl->SetMatrix( effect, handles[QUAD], NULL ) != D3DERR_INVALIDCALL
+            || effect->lpVtbl->SetFloat( effect, "no_such_param", 1.0f ) != D3DERR_INVALIDCALL)
+        FAIL( "x64 hot setter accepted an invalid handle or NULL pointer" );
+
+    /* -0.0f vs +0.0f on SetFloat must dirty and upload; repeated -0.0f must not */
+    held[SCALE].f[0] = f_pz;
+    CHECK( effect->lpVtbl->SetFloat( effect, handles[SCALE], f_pz ) );
+    commit( 1u << SCALE, "SetFloat(+0.0f)", "" );
+    held[SCALE].f[0] = f_nz;
+    CHECK( effect->lpVtbl->SetFloat( effect, handles[SCALE], f_nz ) );
+    commit( 1u << SCALE, "SetFloat(-0.0f)", " after +0.0f" );
+    CHECK( effect->lpVtbl->SetFloat( effect, handles[SCALE], f_nz ) );
+    commit( 0, "SetFloat(-0.0f)", " repeated" );
+    printf( "gw2 test d3dx9_effect: x64 hot setters and edge cases passed%s\n",
+            p_RtlIsEcCode ? " (verified x64 via RtlIsEcCode)" : "" );
+}
+
+/* Live differential fuzz (GW2_D3DX9_FUZZ=<seeds>:<ops>, default 24:12000 = 288,000 ops).
+ * Compares patched d3dx9_43.dll against the engine's stock file by hashing every setter/getter HRESULT,
+ * every getter readback byte, and the shadow GPU constant registers after every BeginPass/CommitChanges. */
+
+#define FUZZ_REGS 96
+static DWORD fuzz_regs[2][FUZZ_REGS][4];
+static unsigned long long fuzz_rng;
+
+struct fuzz_manager
+{
+    void *const *vtbl;
+    UINT idx;
+};
+
+static UINT fuzz_rand( UINT n )
+{
+    fuzz_rng ^= fuzz_rng << 13;
+    fuzz_rng ^= fuzz_rng >> 7;
+    fuzz_rng ^= fuzz_rng << 17;
+    return (UINT)((fuzz_rng * 0x2545f4914f6cdd1dull) >> 32) % n;
+}
+
+static unsigned long long fnv_bytes( unsigned long long h, const void *data, size_t n )
+{
+    const unsigned char *p = data;
+    size_t i;
+
+    for (i = 0; i < n; i++)
+        h = (h ^ p[i]) * 0x100000001b3ull;
+    return h;
+}
+
+static DWORD fuzz_num( D3DXPARAMETER_TYPE type )
+{
+    static const DWORD floats[] = { 0u, 0x80000000u, 0x3f800000u, 0xbf800000u, 0x3effffffu, 0x40490fdbu, 0x42c80000u };
+    static const DWORD ints[] = { 0u, 1u, 0xffffffffu, 0x7fffffffu, 0x80000000u, 0x11223344u, 255u };
+    float f;
+    DWORD v;
+
+    if (type == D3DXPT_BOOL) return fuzz_rand( 4 ) ? fuzz_rand( 2 ) : ints[fuzz_rand( ARRAYSIZE(ints) )];
+    if (type == D3DXPT_INT) return fuzz_rand( 4 ) ? (DWORD)((int)fuzz_rand( 20 ) - 10) : ints[fuzz_rand( ARRAYSIZE(ints) )];
+    if (!fuzz_rand( 4 )) return floats[fuzz_rand( ARRAYSIZE(floats) )];
+    f = (int)fuzz_rand( 64 ) - 32.0f + fuzz_rand( 16 ) * 0.0625f;
+    memcpy( &v, &f, 4 );
+    return v;
+}
+
+static HRESULT WINAPI fuzz_SetVertexShaderConstantF( void *iface, UINT start, const float *data, UINT count )
+{
+    struct fuzz_manager *mgr = iface;
+
+    if (start >= FUZZ_REGS || count > FUZZ_REGS - start)
+        FAIL( "fuzz upload out of range: c%u count %u", start, count );
+    memcpy( fuzz_regs[mgr->idx][start], data, count * sizeof(fuzz_regs[0][0]) );
+    return D3D_OK;
+}
+
+struct fuzz_desc
+{
+    const char *name;
+    D3DXPARAMETER_CLASS class;
+    D3DXPARAMETER_TYPE type;
+    UINT rows, cols, elems, reg, reg_count;
+    BOOL shared;
+};
+
+static const struct fuzz_desc fuzz_params[] =
+{
+    { "f_sc",   D3DXPC_SCALAR,         D3DXPT_FLOAT, 1, 1, 0,  0,  1, FALSE },
+    { "i_sc",   D3DXPC_SCALAR,         D3DXPT_INT,   1, 1, 0,  1,  1, FALSE },
+    { "b_sc",   D3DXPC_SCALAR,         D3DXPT_BOOL,  1, 1, 0,  2,  1, FALSE },
+    { "v2",     D3DXPC_VECTOR,         D3DXPT_FLOAT, 1, 2, 0,  3,  1, FALSE },
+    { "v3",     D3DXPC_VECTOR,         D3DXPT_FLOAT, 1, 3, 0,  4,  1, FALSE },
+    { "v4",     D3DXPC_VECTOR,         D3DXPT_FLOAT, 1, 4, 0,  5,  1, FALSE },
+    { "iv4",    D3DXPC_VECTOR,         D3DXPT_INT,   1, 4, 0,  6,  1, FALSE },
+    { "bv4",    D3DXPC_VECTOR,         D3DXPT_BOOL,  1, 4, 0,  7,  1, FALSE },
+    { "m44",    D3DXPC_MATRIX_ROWS,    D3DXPT_FLOAT, 4, 4, 0,  8,  4, FALSE },
+    { "mc44",   D3DXPC_MATRIX_COLUMNS, D3DXPT_FLOAT, 4, 4, 0, 12,  4, FALSE },
+    { "m33",    D3DXPC_MATRIX_ROWS,    D3DXPT_FLOAT, 3, 3, 0, 16,  3, FALSE },
+    { "m43",    D3DXPC_MATRIX_ROWS,    D3DXPT_FLOAT, 4, 3, 0, 19,  4, FALSE },
+    { "m34",    D3DXPC_MATRIX_ROWS,    D3DXPT_FLOAT, 3, 4, 0, 23,  3, FALSE },
+    { "m14",    D3DXPC_MATRIX_ROWS,    D3DXPT_FLOAT, 1, 4, 0, 26,  1, FALSE },
+    { "m41",    D3DXPC_MATRIX_ROWS,    D3DXPT_FLOAT, 4, 1, 0, 27,  4, FALSE },
+    { "mi44",   D3DXPC_MATRIX_ROWS,    D3DXPT_INT,   4, 4, 0, 31,  4, FALSE },
+    { "arr_v4", D3DXPC_VECTOR,         D3DXPT_FLOAT, 1, 4, 3, 35,  3, FALSE },
+    { "arr_m4", D3DXPC_MATRIX_ROWS,    D3DXPT_FLOAT, 4, 4, 2, 38,  8, FALSE },
+    { "sh_f",   D3DXPC_SCALAR,         D3DXPT_FLOAT, 1, 1, 0, 46,  1, TRUE  },
+    { "sh_i",   D3DXPC_SCALAR,         D3DXPT_INT,   1, 1, 0, 47,  1, TRUE  },
+    { "sh_v4",  D3DXPC_VECTOR,         D3DXPT_FLOAT, 1, 4, 0, 48,  1, TRUE  },
+    { "sh_m44", D3DXPC_MATRIX_ROWS,    D3DXPT_FLOAT, 4, 4, 0, 49,  4, TRUE  },
+    { "pre_v4", D3DXPC_VECTOR,         D3DXPT_FLOAT, 1, 4, 0, 53,  1, TRUE  },
+    { "pre_f",  D3DXPC_SCALAR,         D3DXPT_FLOAT, 1, 1, 0, 54,  1, FALSE },
+};
+#define FUZZ_PARAMS ARRAYSIZE(fuzz_params)
+#define FUZZ_PRE_FIRST (FUZZ_PARAMS - 2)
+
+static UINT fuzz_bytes( UINT i )
+{
+    return fuzz_params[i].rows * fuzz_params[i].cols * max( fuzz_params[i].elems, 1 ) * sizeof(DWORD);
+}
+
+struct fuzz_buf
+{
+    DWORD data[4096];
+    UINT count;
+};
+
+static UINT fput( struct fuzz_buf *b, DWORD v )
+{
+    if (b->count == ARRAYSIZE(b->data)) FAIL( "fuzz effect buffer overflow" );
+    b->data[b->count] = v;
+    return b->count++ * sizeof(DWORD);
+}
+
+static UINT fput_str( struct fuzz_buf *b, const char *s )
+{
+    UINT i, start = b->count * sizeof(DWORD), len = strlen( s ) + 1;
+    for (i = 0; i < len; i += 4)
+    {
+        DWORD v = 0;
+        memcpy( &v, s + i, min( 4u, len - i ) );
+        fput( b, v );
+    }
+    return start;
+}
+
+static void fput_buf( struct fuzz_buf *b, const struct fuzz_buf *src )
+{
+    UINT i;
+    for (i = 0; i < src->count; i++) fput( b, src->data[i] );
+}
+
+static void fput_comment( struct fuzz_buf *b, DWORD fourcc, const struct fuzz_buf *c )
+{
+    fput( b, (c->count + 1) << 16 | 0xfffe );
+    fput( b, fourcc );
+    fput_buf( b, c );
+}
+
+static void fput_ctab( struct fuzz_buf *b, DWORD ver, UINT first, UINT last, UINT base_reg )
+{
+    UINT i, count = last - first + 1, info = 7, type = info + 5 * count;
+    struct fuzz_buf ctab = { { 0 }, type + 4 * count };
+
+    ctab.data[0] = 7 * sizeof(DWORD);
+    ctab.data[2] = ver;
+    ctab.data[3] = count;
+    ctab.data[4] = info * sizeof(DWORD);
+    for (i = first; i <= last; i++, info += 5, type += 4)
+    {
+        ctab.data[info] = fput_str( &ctab, fuzz_params[i].name );
+        ctab.data[info + 1] = MAKELONG( D3DXRS_FLOAT4, base_reg == ~0u ? fuzz_params[i].reg : base_reg + i - first );
+        ctab.data[info + 2] = fuzz_params[i].reg_count;
+        ctab.data[info + 3] = type * sizeof(DWORD);
+        ctab.data[type] = MAKELONG( fuzz_params[i].class, fuzz_params[i].type );
+        ctab.data[type + 1] = MAKELONG( fuzz_params[i].rows, fuzz_params[i].cols );
+        ctab.data[type + 2] = max( fuzz_params[i].elems, 1 );
+    }
+    fput_comment( b, MAKEFOURCC( 'C', 'T', 'A', 'B' ), &ctab );
+}
+
+static void build_fuzz_effect( struct fuzz_buf *b )
+{
+    static const UINT vs_state = 0x92;
+    static const DWORD vs_ver = D3DVS_VERSION( 3, 0 ), pre_ver = 0x46580201;
+    struct fuzz_buf body = { { 0 } }, shader = { { 0 } }, pres = { { 0 } }, clit = { { 0 } }, code = { { 0 } };
+    UINT i, zeros, tname, pname, vtype, vobj, names[FUZZ_PARAMS], types[FUZZ_PARAMS];
+    double lit = 2.0;
+
+    zeros = fput( &body, 0 );
+    for (i = 0; i < 32; i++) fput( &body, 0 );
+    tname = fput( &body, 3 ); fput_str( &body, "t0" );
+    pname = fput( &body, 3 ); fput_str( &body, "p0" );
+    for (i = 0; i < FUZZ_PARAMS; i++)
+    {
+        names[i] = fput( &body, strlen( fuzz_params[i].name ) + 1 );
+        fput_str( &body, fuzz_params[i].name );
+    }
+    for (i = 0; i < FUZZ_PARAMS; i++)
+    {
+        BOOL vec = fuzz_params[i].class == D3DXPC_VECTOR;
+        types[i] = fput( &body, fuzz_params[i].type );
+        fput( &body, fuzz_params[i].class );
+        fput( &body, names[i] );
+        fput( &body, zeros );
+        fput( &body, fuzz_params[i].elems );
+        fput( &body, vec ? fuzz_params[i].cols : fuzz_params[i].rows );
+        fput( &body, vec ? fuzz_params[i].rows : fuzz_params[i].cols );
+    }
+    vtype = fput( &body, D3DXPT_VERTEXSHADER );
+    fput( &body, D3DXPC_OBJECT );
+    fput( &body, zeros );
+    fput( &body, zeros );
+    fput( &body, 0 );
+    vobj = fput( &body, 1 );
+
+    /* Preshader with a literal (safe on the engine's file) multiplying pre_v4 by 2.0 into c53 and copying pre_f into c54. */
+    fput( &clit, 4 );
+    for (i = 0; i < 4; i++)
+    {
+        DWORD d[2];
+        memcpy( d, &lit, 8 );
+        fput( &clit, d[0] );
+        fput( &clit, d[1] );
+    }
+    fput( &code, 2 );
+    /* mul oc53.xyzw, c0.xyzw, l0.xyzw */
+    fput( &code, 0x20100004 ); fput( &code, 2 );
+    fput( &code, 0 ); fput( &code, 2 ); fput( &code, 0 );
+    fput( &code, 0 ); fput( &code, 1 ); fput( &code, 0 );
+    fput( &code, 0 ); fput( &code, 4 ); fput( &code, 53 * 4 );
+    /* mov oc54.x, c1.x */
+    fput( &code, 0x10000001 ); fput( &code, 1 );
+    fput( &code, 0 ); fput( &code, 2 ); fput( &code, 4 );
+    fput( &code, 0 ); fput( &code, 4 ); fput( &code, 54 * 4 );
+
+    fput( &pres, pre_ver );
+    fput_ctab( &pres, pre_ver, FUZZ_PRE_FIRST, FUZZ_PARAMS - 1, 0 );
+    fput_comment( &pres, MAKEFOURCC( 'C', 'L', 'I', 'T' ), &clit );
+    fput_comment( &pres, MAKEFOURCC( 'F', 'X', 'L', 'C' ), &code );
+
+    fput( &shader, vs_ver );
+    fput_comment( &shader, MAKEFOURCC( 'P', 'R', 'E', 'S' ), &pres );
+    fput_ctab( &shader, vs_ver, 0, FUZZ_PRE_FIRST - 1, ~0u );
+    fput( &shader, D3DSIO_END );
+
+    b->count = 0;
+    fput( b, 0xfeff0901 );
+    fput( b, body.count * sizeof(DWORD) );
+    fput_buf( b, &body );
+    fput( b, FUZZ_PARAMS );
+    fput( b, 1 ); fput( b, 1 ); fput( b, 2 );
+    for (i = 0; i < FUZZ_PARAMS; i++)
+    {
+        fput( b, types[i] );
+        fput( b, zeros );
+        fput( b, fuzz_params[i].shared ? 1 : 0 );
+        if (!i)
+        {
+            /* 4 annotations on parameter 0 (float, int, float4, float4x4) to test top_level_param == NULL. */
+            fput( b, 4 );
+            fput( b, types[0] ); fput( b, zeros );
+            fput( b, types[1] ); fput( b, zeros );
+            fput( b, types[5] ); fput( b, zeros );
+            fput( b, types[8] ); fput( b, zeros );
+        }
+        else
+            fput( b, 0 );
+    }
+    fput( b, tname ); fput( b, 0 ); fput( b, 1 );
+    fput( b, pname ); fput( b, 0 ); fput( b, 1 );
+    fput( b, vs_state ); fput( b, 0 ); fput( b, vtype ); fput( b, vobj );
+    fput( b, 0 ); fput( b, 1 );
+    fput( b, 0 ); fput( b, 0 ); fput( b, ~0u ); fput( b, 0 ); fput( b, 0 );
+    fput( b, shader.count * sizeof(DWORD) );
+    fput_buf( b, &shader );
+}
+
+static int run_fuzz( HMODULE module, const char *spec )
+{
+    HRESULT (WINAPI *create_effect)( IDirect3DDevice9 *, const void *, UINT, const D3DXMACRO *, ID3DXInclude *,
+                                     DWORD, ID3DXEffectPool *, ID3DXEffect **, ID3DXBuffer ** );
+    HRESULT (WINAPI *create_pool)( ID3DXEffectPool ** );
+    static void *fuzz_mgr_vtbl[METHODS( ID3DXEffectStateManagerVtbl )];
+    static struct fuzz_manager fuzz_mgr[2] = { { fuzz_mgr_vtbl, 0 }, { fuzz_mgr_vtbl, 1 } };
+    static struct fuzz_buf fblob;
+    struct object *dev = create_device();
+    UINT seeds = 24, ops = 12000, s, op, i;
+
+    if (sscanf( spec, "%u:%u", &seeds, &ops ) < 1)
+        FAIL( "bad GW2_D3DX9_FUZZ spec: %s", spec );
+    create_effect = (void *)GetProcAddress( module, "D3DXCreateEffect" );
+    create_pool = (void *)GetProcAddress( module, "D3DXCreateEffectPool" );
+    if (!create_effect || !create_pool)
+        FAIL( "d3dx9_43.dll lacks D3DXCreateEffect or D3DXCreateEffectPool" );
+
+    for (i = 0; i < ARRAYSIZE(fuzz_mgr_vtbl); i++) fuzz_mgr_vtbl[i] = unexpected;
+    fuzz_mgr_vtbl[METHOD( ID3DXEffectStateManagerVtbl, AddRef )] = ok;
+    fuzz_mgr_vtbl[METHOD( ID3DXEffectStateManagerVtbl, Release )] = ok;
+    fuzz_mgr_vtbl[METHOD( ID3DXEffectStateManagerVtbl, SetVertexShader )] = ok;
+    fuzz_mgr_vtbl[METHOD( ID3DXEffectStateManagerVtbl, SetVertexShaderConstantF )] = fuzz_SetVertexShaderConstantF;
+
+    build_fuzz_effect( &fblob );
+
+    for (s = 1; s <= seeds; s++)
+    {
+        ID3DXEffectPool *pool = NULL;
+        ID3DXEffect *fx[2] = { NULL, NULL };
+        D3DXHANDLE handles_f[2][FUZZ_PARAMS];
+        D3DXHANDLE anns[2][4];
+        D3DXHANDLE block[2] = { NULL, NULL };
+        BOOL recording[2] = { FALSE, FALSE }, in_pass[2] = { FALSE, FALSE };
+        unsigned long long digest = 0xcbf29ce484222325ull;
+        DWORD vals[32];
+
+        fuzz_rng = (unsigned long long)s * 0x9e3779b97f4a7c15ull | 1ull;
+        memset( fuzz_regs, 0, sizeof(fuzz_regs) );
+        memset( vals, 0, sizeof(vals) );
+
+        CHECK( create_pool( &pool ) );
+        for (i = 0; i < 2; i++)
+        {
+            UINT k;
+            CHECK( create_effect( (IDirect3DDevice9 *)dev, fblob.data, fblob.count * sizeof(DWORD),
+                                  NULL, NULL, 0, pool, &fx[i], NULL ) );
+            CHECK( fx[i]->lpVtbl->SetStateManager( fx[i], (ID3DXEffectStateManager *)&fuzz_mgr[i] ) );
+            for (k = 0; k < FUZZ_PARAMS; k++)
+                handles_f[i][k] = fx[i]->lpVtbl->GetParameterByName( fx[i], NULL, fuzz_params[k].name );
+            for (k = 0; k < 4; k++)
+                anns[i][k] = fx[i]->lpVtbl->GetAnnotation( fx[i], handles_f[i][0], k );
+            CHECK( fx[i]->lpVtbl->Begin( fx[i], NULL, D3DXFX_DONOTSAVESTATE ) );
+            CHECK( fx[i]->lpVtbl->BeginPass( fx[i], 0 ) );
+            in_pass[i] = TRUE;
+        }
+
+        for (op = 0; op < ops; op++)
+        {
+            UINT e = fuzz_rand( 2 ), r = fuzz_rand( 1000 ), p = fuzz_rand( FUZZ_PARAMS );
+            HRESULT hr = D3D_OK;
+
+            if (fuzz_rand( 3 ))
+                for (i = 0; i < 16; i++) vals[i] = fuzz_num( fuzz_params[p].type );
+
+            if (r < 680)
+            {
+                D3DXHANDLE h;
+                UINT sel = fuzz_rand( 32 );
+                UINT kind = fuzz_rand( 10 );
+
+                if (sel == 0) h = NULL;
+                else if (sel == 1) h = "no_such_param";
+                else if (sel == 2) h = anns[e][fuzz_rand( 4 )];
+                else if (sel < 6) h = fuzz_params[p].name;
+                else
+                {
+                    h = handles_f[e][p];
+                    if (fuzz_params[p].elems && fuzz_rand( 2 ))
+                        h = fx[e]->lpVtbl->GetParameterElement( fx[e], h, fuzz_rand( fuzz_params[p].elems ) );
+                }
+
+                if (kind < 2)
+                    hr = fx[e]->lpVtbl->SetInt( fx[e], h, (INT)vals[0] );
+                else if (kind < 4)
+                    hr = fx[e]->lpVtbl->SetFloat( fx[e], h, *(float *)vals );
+                else if (kind < 7)
+                {
+                    BOOL bad = !h || (sel == 1) || (sel >= 6 && fuzz_params[p].class == D3DXPC_MATRIX_ROWS);
+                    hr = fx[e]->lpVtbl->SetVector( fx[e], h, bad && !fuzz_rand( 4 ) ? NULL : (D3DXVECTOR4 *)vals );
+                }
+                else if (kind < 9)
+                {
+                    BOOL bad = !h || (sel == 1) || (sel >= 6 && fuzz_params[p].class == D3DXPC_VECTOR);
+                    hr = fx[e]->lpVtbl->SetMatrix( fx[e], h, bad && !fuzz_rand( 4 ) ? NULL : (D3DXMATRIX *)vals );
+                }
+                else
+                    hr = fx[e]->lpVtbl->SetValue( fx[e], h, vals, fuzz_bytes( p ) );
+
+                digest = fnv_bytes( digest, &hr, sizeof(hr) );
+            }
+            else if (r < 790)
+            {
+                DWORD rb[32];
+                memset( rb, 0x5a, sizeof(rb) );
+                switch (fuzz_rand( 5 ))
+                {
+                case 0: hr = fx[e]->lpVtbl->GetInt( fx[e], handles_f[e][p], (INT *)rb ); digest = fnv_bytes( digest, rb, 4 ); break;
+                case 1: hr = fx[e]->lpVtbl->GetFloat( fx[e], handles_f[e][p], (float *)rb ); digest = fnv_bytes( digest, rb, 4 ); break;
+                case 2: hr = fx[e]->lpVtbl->GetVector( fx[e], handles_f[e][p], (D3DXVECTOR4 *)rb ); digest = fnv_bytes( digest, rb, 16 ); break;
+                case 3: hr = fx[e]->lpVtbl->GetMatrix( fx[e], handles_f[e][p], (D3DXMATRIX *)rb ); digest = fnv_bytes( digest, rb, 64 ); break;
+                default: hr = fx[e]->lpVtbl->GetValue( fx[e], handles_f[e][p], rb, fuzz_bytes( p ) ); digest = fnv_bytes( digest, rb, fuzz_bytes( p ) ); break;
+                }
+                digest = fnv_bytes( digest, &hr, sizeof(hr) );
+            }
+            else if (r < 920)
+            {
+                if (!in_pass[e])
+                {
+                    CHECK( fx[e]->lpVtbl->Begin( fx[e], NULL, D3DXFX_DONOTSAVESTATE ) );
+                    CHECK( fx[e]->lpVtbl->BeginPass( fx[e], 0 ) );
+                    in_pass[e] = TRUE;
+                }
+                else
+                    CHECK( fx[e]->lpVtbl->CommitChanges( fx[e] ) );
+                digest = fnv_bytes( digest, fuzz_regs, sizeof(fuzz_regs) );
+            }
+            else if (r < 955)
+            {
+                if (in_pass[e])
+                {
+                    CHECK( fx[e]->lpVtbl->EndPass( fx[e] ) );
+                    CHECK( fx[e]->lpVtbl->BeginPass( fx[e], 0 ) );
+                    digest = fnv_bytes( digest, fuzz_regs, sizeof(fuzz_regs) );
+                }
+            }
+            else if (r < 975)
+            {
+                if (!recording[e])
+                {
+                    CHECK( fx[e]->lpVtbl->BeginParameterBlock( fx[e] ) );
+                    recording[e] = TRUE;
+                }
+                else
+                {
+                    D3DXHANDLE nb = fx[e]->lpVtbl->EndParameterBlock( fx[e] );
+                    recording[e] = FALSE;
+                    if (block[e]) fx[e]->lpVtbl->DeleteParameterBlock( fx[e], block[e] );
+                    block[e] = nb;
+                }
+            }
+            else if (r < 990)
+            {
+                if (block[e] && !recording[e])
+                {
+                    hr = fx[e]->lpVtbl->ApplyParameterBlock( fx[e], block[e] );
+                    digest = fnv_bytes( digest, &hr, sizeof(hr) );
+                }
+            }
+            else
+            {
+                if (!recording[e])
+                {
+                    ID3DXEffect *cloned = NULL;
+                    UINT k;
+                    if (in_pass[e]) { CHECK( fx[e]->lpVtbl->EndPass( fx[e] ) ); CHECK( fx[e]->lpVtbl->End( fx[e] ) ); in_pass[e] = FALSE; }
+                    CHECK( fx[e]->lpVtbl->CloneEffect( fx[e], (IDirect3DDevice9 *)dev, &cloned ) );
+                    fx[e]->lpVtbl->Release( fx[e] );
+                    fx[e] = cloned;
+                    block[e] = NULL;
+                    CHECK( fx[e]->lpVtbl->SetStateManager( fx[e], (ID3DXEffectStateManager *)&fuzz_mgr[e] ) );
+                    for (k = 0; k < FUZZ_PARAMS; k++)
+                        handles_f[e][k] = fx[e]->lpVtbl->GetParameterByName( fx[e], NULL, fuzz_params[k].name );
+                    for (k = 0; k < 4; k++)
+                        anns[e][k] = fx[e]->lpVtbl->GetAnnotation( fx[e], handles_f[e][0], k );
+                    CHECK( fx[e]->lpVtbl->Begin( fx[e], NULL, D3DXFX_DONOTSAVESTATE ) );
+                    CHECK( fx[e]->lpVtbl->BeginPass( fx[e], 0 ) );
+                    in_pass[e] = TRUE;
+                    digest = fnv_bytes( digest, fuzz_regs, sizeof(fuzz_regs) );
+                }
+            }
+        }
+
+        for (i = 0; i < 2; i++)
+        {
+            if (recording[i])
+            {
+                D3DXHANDLE nb = fx[i]->lpVtbl->EndParameterBlock( fx[i] );
+                if (nb) fx[i]->lpVtbl->DeleteParameterBlock( fx[i], nb );
+            }
+            if (block[i]) fx[i]->lpVtbl->DeleteParameterBlock( fx[i], block[i] );
+            if (in_pass[i]) { fx[i]->lpVtbl->EndPass( fx[i] ); fx[i]->lpVtbl->End( fx[i] ); }
+            fx[i]->lpVtbl->Release( fx[i] );
+        }
+        pool->lpVtbl->Release( pool );
+        printf( "gw2 test d3dx9_effect: fuzz seed %02u: ops=%u hash=%016llx\n", s, ops, digest );
+    }
+
+    printf( "gw2 test d3dx9_effect: passed\n" );
+    return 0;
+}
+
 int main( void )
 {
     HRESULT (WINAPI *create_effect)( IDirect3DDevice9 *, const void *, UINT, const D3DXMACRO *, ID3DXInclude *,
                                      DWORD, ID3DXEffectPool *, ID3DXEffect **, ID3DXBuffer ** );
     const char *scale = getenv( "D9MT_SCENE_SCALE" );
+    const char *fuzz = getenv( "GW2_D3DX9_FUZZ" );
     static struct buffer blob;
     D3DXVECTOR4 recorded;
     D3DXHANDLE block;
@@ -557,6 +1074,7 @@ int main( void )
     setvbuf( stdout, NULL, _IONBF, 0 );
     if (scale && strcmp( scale, "0.6666667" )) FAIL( "D9MT_SCENE_SCALE is %s, and I know the sizes for 0.6666667", scale );
     if (!(module = LoadLibraryW( L"d3dx9_43.dll" ))) FAIL( "LoadLibrary(d3dx9_43.dll), error %lu", GetLastError() );
+    if (fuzz && *fuzz) return run_fuzz( module, fuzz );
     create_effect = (void *)GetProcAddress( module, "D3DXCreateEffect" );
     if (!create_effect) FAIL( "d3dx9_43.dll has no D3DXCreateEffect" );
 
@@ -629,6 +1147,8 @@ int main( void )
         commit( 0, params[i].setter, " of the value held" );
     }
     printf( "gw2 test d3dx9_effect: no value a parameter held already was uploaded\n" );
+
+    check_x64_setters();
 
     CHECK( effect->lpVtbl->EndPass( effect ) );
     CHECK( effect->lpVtbl->End( effect ) );

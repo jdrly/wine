@@ -81,17 +81,7 @@ static FORCEINLINE BOOL d3dx_equal(const void *a, const void *b, unsigned int si
     }
 }
 
-/* The scene scale. With D9MT_SCENE_SCALE d9mt draws the scene into targets smaller than the
- * backbuffer, and the game goes on setting the backbuffer's size. An effect's preshader computes
- * from those values, so d3dx9 is the last place that knows them by name. */
-struct d3dx_scene
-{
-    float scale; /* 0 when off */
-    const struct d3dx_parameter *target_size, *screen_size, *shadow_dither;
-    LONG generation; /* of d3dx_scene_generation() when I last asked for the backbuffer, or 0 */
-    UINT width, height; /* the backbuffer's */
-    UINT scaled_width, scaled_height; /* the scene's, 0 when d9mt doesn't scale it */
-};
+/* struct d3dx_scene is in d3dx9_private.h, shared with swtor_batch_x64.c. */
 
 /* Changes when a backbuffer may have. No effect trusts the size it kept from before that. */
 static inline LONG *d3dx_scene_generation(void)

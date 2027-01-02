@@ -1,7 +1,8 @@
 # d3dx9_43.dll is a fourth file of mine, for SWTOR on Mac
 
-Decided 2026-12-24. Status: accepted. Amended 2026-12-25 with the scene scale
-and 2026-12-29 with the prepared evaluation, the batched state manager and the fixes to Wine's own code.
+Decided 2026-12-24. Status: accepted. Amended 2026-12-25 with the scene scale,
+2026-12-29 with the prepared evaluation, the batched state manager and the fixes to Wine's own code,
+and 2027-01-02 with the x64 hot setters.
 
 SWTOR draws through D3DX9 effects, Wine's `d3dx9_43.dll`. It sets an effect's parameters again in each
 effect phase, also those that hold the value already, and at each commit Wine reruns the preshaders
@@ -155,6 +156,41 @@ code is in the X64 range of the code map, and both gates pass against a build of
 the benchmark above, an earlier version with the x64 code in a module of its own took the frame from 1.16 to
 1.02 ms with warm caches and from 1.50 to 1.37 with cold ones.
 
+## The x64 hot setters
+
+In my modelled frame of SWTOR's renderer, x64 code calls `SetMatrix`, `SetVector`, `SetFloat` and
+`SetInt` about 19,000 times per frame. Each call left FEX for ARM64EC just to compare a few bytes and
+bump a version counter. Now `swtor_batch_x64.c` carries x64 entries for those four methods as well, and
+on ARM64EC `swtor_manager.h` installs them into a copy of `ID3DXEffect_Vtbl` once through
+`InitOnceExecuteOnce`.
+
+- **No hardcoded offsets.** `struct d3dx_effect` and `struct d3dx_scene` live in `d3dx9_private.h`, so
+  both `effect.c` (ARM64EC) and `swtor_batch_x64.c` (x64) read the same C struct definitions with
+  `offsetof` and `_Static_assert` checks at compile time. `swtor_batch_x64.c` also exports a read-only
+  `struct d3dx_x64_layout` table of its `sizeof` and `offsetof` values, and `swtor_manager.h` compares
+  it against the ARM64EC compile's own table before installing the x64 vtable. Any ABI mismatch falls
+  back to the ARM64EC vtable instead of corrupting memory.
+- **Common cases inline, everything else to ARM64EC.** A handle is validated for alignment and its four
+  magic bytes short-circuit byte by byte so a short parameter name never reads past its NUL terminator.
+  The fast path runs only when there is no active parameter block, the value pointer and backing data
+  are non-null, the parameter is not an array (`element_count == 0`) or annotation
+  (`top_level_param != NULL`), and its class, type and dimensions match the hot case: 4x4 row-major
+  float matrix for `SetMatrix`, 2/3/4-component float vector for `SetVector` (falling back for the
+  three `D9MT_SCENE_SCALE` parameters when scene scale is active), and 1x1 float or int scalar for
+  `SetFloat` and `SetInt`. Equal bytes return `D3D_OK` without dirtying; changed bytes are copied
+  inline with `__builtin_memcpy` and bump `versions->counter` and either `shared_data->update_version`
+  or `top_level_param->update_version` (stopping any enclosing state-manager batch identically to
+  `set_dirty`). Every other case (NULL pointers, names, wrong class/type, color fixups, column-major or
+  partial matrices, arrays, annotations, parameter blocks, scaled scene parameters) tail-calls the
+  native ARM64EC setter directly.
+- **No new import and no new object.** All four setters live in `swtor_batch_x64.c`, using only inline
+  copies and XOR compares, so `d3dx9_43.dll`'s imports stay identical to the engine's plus the single
+  `RtlIsEcCode` import already allowed by `pe.zsh compare`, and `pe.zsh objects` stays unchanged.
+- **No Mac measurement yet.** In the synthetic frame benchmark on my M5 Max, an earlier version with the
+  x64 code in a module of its own, hardcoded offsets and simpler fallbacks took the frame from 1.02 to
+  0.87 ms with warm caches and from 1.37 to 1.18 ms with cold ones. Real in-game impact and live Mac
+  `d3dx9.zsh` verification for this build remain pending.
+
 ## Fixes to Wine's own code
 
 The test for the two parts above had to leave out some of the sanitizers' checks, since Wine's own code
@@ -204,18 +240,25 @@ had this on for the game since 0.1.11.
 - A pull request that reaches only this file builds and tests only this file (ADR 0032). A full run
   builds one more module, and its lane `full-window` runs `tests/gw2/d3dx9.zsh`.
 - `tests/gw2/d3dx9_effect.c` counts what an effect uploads, through a state manager and a stub of a
-  device. Under the engine with my file every check has to pass. Under the engine's own only the last
-  has to fail, a value held already that is uploaded again. A third run has my file with
+  device. Under the engine with my file every check has to pass, including verifying that `SetInt`,
+  `SetFloat`, `SetVector` and `SetMatrix` sit in x64 code via `RtlIsEcCode`. Under the engine's own only
+  check 7 has to fail, a value held already that is uploaded again. A third run has my file with
   `D9MT_SCENE_SCALE=0.6666667`, and the three parameters have to come out of a preshader scaled. Its state
-  manager is x64 code, so under my file each `BeginPass` is a batch.
-- `tests/gw2/d3dx9_eval` builds `effect.c`, `preshader.c` and `shader.c` with gcc for Linux, and Lint runs
-  it under ASan and UBSan. It makes the same random calls on two sets of random effects, one with
-  plans and one without, and compares each call on the device and the state manager. The effects are
-  cloned, share pools that grow, record and apply parameter blocks, and some of the calls fail or set
-  parameters from a callback. For the batches Linux runs the x64 code as it is. Only the set with plans has
-  them, the callbacks also replace the state manager and begin and commit passes, and before each batch the
-  constants are evaluated twice and have to stay the same. Before the random effects it runs a small one for each
-  bug of Wine's under "Fixes to Wine's own code".
+  manager is x64 code, so under my file each `BeginPass` is a batch. With `GW2_D3DX9_FUZZ=24:12000`,
+  `d3dx9.zsh` also runs 288,000 random operations (24 seeds x 12,000 ops) on both my `d3dx9_43.dll` and
+  the engine's own and requires all 24 per-seed digests of return codes, getter readbacks and shadow
+  constant registers to match byte-for-byte.
+- `tests/gw2/d3dx9_eval` builds `effect.c`, `preshader.c`, `shader.c` and `swtor_batch_x64.c` with gcc
+  for Linux, and Lint runs it under ASan and UBSan. It makes the same 288,000 random calls (24 seeds x
+  12,000 ops) on two sets of random effects, one with plans, batches and x64 setters and one without,
+  and compares each call on the device and the state manager as well as periodic `GetValue` readbacks.
+  The effects are cloned, share pools that grow, record and apply parameter blocks, carry annotations,
+  and some of the calls fail or set parameters from a callback. Before the random effects it runs small
+  cases for each bug of Wine's under "Fixes to Wine's own code", plus adversarial edge cases and
+  `D9MT_SCENE_SCALE` checks for the x64 setters. Afterward it runs six negative break controls (mutating
+  a temporary copy of `swtor_batch_x64.c` to corrupt an offset, skip dirtying, skip parameter-block
+  recording, skip shared-parameter versioning, skip scene scaling or truncate a vec3 copy) and confirms
+  every fault is caught.
 - No test here draws anything or measures time. How much it saves in the game on this engine is a
   measurement on a Mac.
 
