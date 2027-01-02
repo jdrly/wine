@@ -1,0 +1,8 @@
+MODULE    = gw2steamclient.dll
+UNIXLIB   = gw2steamclient.so
+
+SOURCES = \
+	main.c \
+	session.c \
+	trust.c \
+	unixlib.c

@@ -1,0 +1,7 @@
+@ cdecl CreateInterface(str ptr)
+@ cdecl Steam_BGetCallback(long ptr ptr)
+@ cdecl Steam_FreeLastCallback(long)
+@ cdecl Steam_GetAPICallResult(long int64 ptr long long ptr)
+@ cdecl Steam_IsKnownInterface(str)
+@ cdecl Steam_NotifyMissingInterface(long str)
+@ cdecl Steam_ReleaseThreadLocalMemory(long)
