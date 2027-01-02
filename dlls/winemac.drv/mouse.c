@@ -30,6 +30,8 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(cursor);
 
+#include "cursor_scale_frames.h"  /* GW2 on Mac (docs/gw2/adr/0044), needs the channel */
+
 
 static pthread_mutex_t cursor_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
 static CFMutableDictionaryRef cursor_cache;
@@ -846,6 +848,9 @@ void macdrv_SetCursor(HWND hwnd, HCURSOR cursor)
             }
             else
                 cursor_frames = create_monochrome_cursor(hdc, &info, bm.bmWidth, bm.bmHeight);
+
+            if (cursor_scale > 1 && cursor_frames) /* GW2 on Mac (docs/gw2/adr/0044) */
+                cursor_frames = scale_cursor_frames(cursor_frames);
 
             NtGdiDeleteObjectApp(info.hbmMask);
             NtGdiDeleteObjectApp(hdc);
