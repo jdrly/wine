@@ -194,4 +194,54 @@ static inline void state_manager_changed(struct d3dx_effect *effect)
 
 #endif /* SWTOR_MANAGER_BATCH */
 
+#ifdef SWTOR_X64_SETTERS
+
+_Static_assert(offsetof(struct d3dx_effect, ID3DXEffect_iface) == 0,
+        "ID3DXEffect_iface must start struct d3dx_effect");
+_Static_assert(offsetof(struct d3dx_parameter, magic_string) == 0,
+        "magic_string must start struct d3dx_parameter");
+_Static_assert(sizeof(((struct d3dx_parameter *)0)->magic_string) == 4,
+        "magic_string must be 4 bytes");
+_Static_assert(offsetof(struct d3dx_top_level_parameter, param) == 0,
+        "param must start struct d3dx_top_level_parameter");
+
+static BOOL d3dx_x64_layout_matches(void)
+{
+    static const struct d3dx_x64_layout expected = D3DX_X64_LAYOUT_INIT;
+
+    return !memcmp(&d3dx_x64_layout, &expected, sizeof(expected));
+}
+
+static struct ID3DXEffectVtbl swtor_x64_effect_vtbl;
+
+static BOOL WINAPI swtor_init_effect_vtbl(INIT_ONCE *once, void *param, void **context)
+{
+    swtor_x64_effect_vtbl = *(const struct ID3DXEffectVtbl *)param;
+    if (d3dx_x64_layout_matches())
+    {
+        swtor_x64_effect_vtbl.SetInt = d3dx_effect_SetInt_x64;
+        swtor_x64_effect_vtbl.SetFloat = d3dx_effect_SetFloat_x64;
+        swtor_x64_effect_vtbl.SetVector = d3dx_effect_SetVector_x64;
+        swtor_x64_effect_vtbl.SetMatrix = d3dx_effect_SetMatrix_x64;
+    }
+    return TRUE;
+}
+
+static inline const struct ID3DXEffectVtbl *swtor_effect_vtbl(const struct ID3DXEffectVtbl *base)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+
+    InitOnceExecuteOnce(&once, swtor_init_effect_vtbl, (void *)base, NULL);
+    return &swtor_x64_effect_vtbl;
+}
+
+#else
+
+static inline const struct ID3DXEffectVtbl *swtor_effect_vtbl(const struct ID3DXEffectVtbl *base)
+{
+    return base;
+}
+
+#endif /* SWTOR_X64_SETTERS */
+
 #endif /* __WINE_SWTOR_MANAGER_H */

@@ -24,6 +24,7 @@
 
 #include <stdint.h>
 #include "wine/debug.h"
+#include "wine/list.h"
 #include "wine/rbtree.h"
 
 #define COBJMACROS
@@ -314,10 +315,27 @@ struct d3dx_shared_data
 };
 
 struct d3dx_effect;
+struct d3dx_technique;
+struct d3dx_object;
+struct d3dx_effect_pool;
+struct d3dx_pass;
+struct d3dx_parameter_block;
+
+/* gw2 (docs/gw2/adr/0036): the scene scale. With D9MT_SCENE_SCALE d9mt draws the scene into targets
+ * smaller than the backbuffer, and the game goes on setting the backbuffer's size. An effect's
+ * preshader computes from those values, so d3dx9 is the last place that knows them by name. */
+struct d3dx_scene
+{
+    float scale; /* 0 when off */
+    const struct d3dx_parameter *target_size, *screen_size, *shadow_dither;
+    LONG generation; /* of d3dx_scene_generation() when I last asked for the backbuffer, or 0 */
+    UINT width, height; /* the backbuffer's */
+    UINT scaled_width, scaled_height; /* the scene's, 0 when d9mt doesn't scale it */
+};
 
 static inline BOOL is_top_level_parameter(struct d3dx_parameter *param)
 {
-    return &param->top_level_param->param == param;
+    return param->top_level_param && &param->top_level_param->param == param;
 }
 
 static inline struct d3dx_top_level_parameter
@@ -361,6 +379,45 @@ struct d3dx_parameters_store
 
     char *full_name_tmp;
     unsigned int full_name_tmp_size;
+};
+
+/* gw2 (docs/gw2/adr/0036): shared with swtor_batch_x64.c so the x64 setters use the struct's own offsets */
+struct d3dx_effect
+{
+    ID3DXEffect ID3DXEffect_iface;
+    LONG ref;
+
+    unsigned int technique_count;
+    unsigned int object_count;
+    struct d3dx_technique *techniques;
+    struct d3dx_object *objects;
+    DWORD flags;
+
+    struct d3dx_parameters_store params;
+
+    struct ID3DXEffectStateManager *manager;
+    struct IDirect3DDevice9 *device;
+    struct d3dx_effect_pool *pool;
+    struct d3dx_technique *active_technique;
+    struct d3dx_pass *active_pass;
+    BOOL started;
+    DWORD begin_flags;
+    struct d3dx_versions versions;
+
+    D3DLIGHT9 current_light[8];
+    unsigned int light_updated;
+    D3DMATERIAL9 current_material;
+    BOOL material_updated;
+
+    struct list parameter_block_list;
+    struct d3dx_parameter_block *current_parameter_block;
+
+    char *source;
+    SIZE_T source_size;
+    char *skip_constants_string;
+
+    struct d3dx_scene scene; /* gw2, docs/gw2/adr/0036 */
+    BOOL manager_x64; /* gw2, swtor_manager.h */
 };
 
 extern const unsigned int d3dx_decltype_size[];

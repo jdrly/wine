@@ -21,6 +21,7 @@ effect() {
   local tree=$1 scale=${2:-} expect= who="my d3dx9_43.dll" run_name=effect-$1${2:+-scaled}
   local log=$work/$run_name.txt
   integer rc=0
+  unset GW2_D3DX9_FUZZ
   if [[ -n $scale ]]; then export D9MT_SCENE_SCALE=$scale; who+=" with D9MT_SCENE_SCALE=$scale"; else unset D9MT_SCENE_SCALE; fi
   if [[ $tree == engine ]]; then expect=programs who="the engine's d3dx9_43.dll"; fi
   GW2_TEST_EXPECT_FAIL=$expect "$run" "$work/$tree/wine" "$work/$run_name" "$exes/d3dx9_effect.exe" >"$log" || rc=$?
@@ -35,9 +36,38 @@ effect() {
   grep -F 'SetBool of the value held uploaded 1 registers' "$log" >/dev/null ||
     { error "under $who: d3dx9_effect.exe didn't fail on the value the parameter held"; return 1 }
 }
+
+# 288,000-op differential fuzz (24 seeds x 12,000 ops): run identically on my d3dx9_43.dll and the
+# engine's own, then require all 24 per-seed digests to match byte-for-byte.
+#   fuzz <tree>
+fuzz() {
+  local tree=$1 who="my d3dx9_43.dll" run_name=fuzz-$1
+  local log=$work/$run_name.txt
+  integer rc=0
+  unset D9MT_SCENE_SCALE
+  if [[ $tree == engine ]]; then who="the engine's d3dx9_43.dll"; fi
+  GW2_D3DX9_FUZZ=24:12000 "$run" "$work/$tree/wine" "$work/$run_name" "$exes/d3dx9_effect.exe" >"$log" || rc=$?
+  { print "### d3dx9_effect.exe 288k fuzz under $who"; print '```'; cat "$log"; print '```' } | summary
+  (( rc == 0 )) || { error "d3dx9_effect.exe 288k fuzz failed under $who"; return 1 }
+  grep -E 'fuzz seed [0-9]+:' "$log" >"$work/$run_name.hashes"
+  (( $(wc -l <"$work/$run_name.hashes") == 24 )) || { error "d3dx9_effect.exe fuzz produced fewer than 24 seeds under $who"; return 1 }
+}
+
 side effect-d3dx9 effect d3dx9
 side effect-scaled effect d3dx9 0.6666667
 side effect-engine effect engine
+side fuzz-d3dx9 fuzz d3dx9
+side fuzz-engine fuzz engine
 collect || true
+
+if [[ -f $work/fuzz-d3dx9.hashes && -f $work/fuzz-engine.hashes ]]; then
+  if ! diff -u "$work/fuzz-engine.hashes" "$work/fuzz-d3dx9.hashes" >"$work/fuzz-diff.txt"; then
+    { print "### 288k differential fuzz mismatch (engine vs my d3dx9_43.dll)"; print '```'; cat "$work/fuzz-diff.txt"; print '```' } | summary
+    error "288k differential fuzz differed between my d3dx9_43.dll and the engine's"
+    failed+=1
+  else
+    print "ok    288k differential fuzz matched across all 24 seeds (288,000 ops)"
+  fi
+fi
 
 (( failed == 0 ))

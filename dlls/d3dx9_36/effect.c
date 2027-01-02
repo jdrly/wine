@@ -167,43 +167,7 @@ struct d3dx_recorded_parameter
     unsigned int bytes;
 };
 
-struct d3dx_effect
-{
-    ID3DXEffect ID3DXEffect_iface;
-    LONG ref;
-
-    unsigned int technique_count;
-    unsigned int object_count;
-    struct d3dx_technique *techniques;
-    struct d3dx_object *objects;
-    DWORD flags;
-
-    struct d3dx_parameters_store params;
-
-    struct ID3DXEffectStateManager *manager;
-    struct IDirect3DDevice9 *device;
-    struct d3dx_effect_pool *pool;
-    struct d3dx_technique *active_technique;
-    struct d3dx_pass *active_pass;
-    BOOL started;
-    DWORD begin_flags;
-    struct d3dx_versions versions;
-
-    D3DLIGHT9 current_light[8];
-    unsigned int light_updated;
-    D3DMATERIAL9 current_material;
-    BOOL material_updated;
-
-    struct list parameter_block_list;
-    struct d3dx_parameter_block *current_parameter_block;
-
-    char *source;
-    SIZE_T source_size;
-    char *skip_constants_string;
-
-    struct d3dx_scene scene; /* gw2, docs/gw2/adr/0036 */
-    BOOL manager_x64; /* gw2, swtor_manager.h */
-};
+/* struct d3dx_effect is in d3dx9_private.h so swtor_batch_x64.c shares its layout (docs/gw2/adr/0036). */
 
 #define INITIAL_SHARED_DATA_SIZE 4
 
@@ -2722,7 +2686,7 @@ static HRESULT WINAPI d3dx_effect_GetBoolArray(ID3DXEffect *iface, D3DXHANDLE pa
     return D3DERR_INVALIDCALL;
 }
 
-static HRESULT WINAPI d3dx_effect_SetInt(ID3DXEffect *iface, D3DXHANDLE parameter, INT n)
+SWTOR_SETTER_LINKAGE HRESULT WINAPI d3dx_effect_SetInt(ID3DXEffect *iface, D3DXHANDLE parameter, INT n)
 {
     struct d3dx_effect *effect = impl_from_ID3DXEffect(iface);
     struct d3dx_parameter *param = get_valid_parameter(effect, parameter);
@@ -2869,7 +2833,7 @@ static HRESULT WINAPI d3dx_effect_GetIntArray(ID3DXEffect *iface, D3DXHANDLE par
     return D3DERR_INVALIDCALL;
 }
 
-static HRESULT WINAPI d3dx_effect_SetFloat(ID3DXEffect *iface, D3DXHANDLE parameter, float f)
+SWTOR_SETTER_LINKAGE HRESULT WINAPI d3dx_effect_SetFloat(ID3DXEffect *iface, D3DXHANDLE parameter, float f)
 {
     struct d3dx_effect *effect = impl_from_ID3DXEffect(iface);
     struct d3dx_parameter *param = get_valid_parameter(effect, parameter);
@@ -2979,7 +2943,7 @@ static HRESULT WINAPI d3dx_effect_GetFloatArray(ID3DXEffect *iface, D3DXHANDLE p
     return D3DERR_INVALIDCALL;
 }
 
-static HRESULT WINAPI d3dx_effect_SetVector(ID3DXEffect *iface, D3DXHANDLE parameter, const D3DXVECTOR4 *vector)
+SWTOR_SETTER_LINKAGE HRESULT WINAPI d3dx_effect_SetVector(ID3DXEffect *iface, D3DXHANDLE parameter, const D3DXVECTOR4 *vector)
 {
     struct d3dx_effect *effect = impl_from_ID3DXEffect(iface);
     struct d3dx_parameter *param = get_valid_parameter(effect, parameter);
@@ -3172,7 +3136,7 @@ static HRESULT WINAPI d3dx_effect_GetVectorArray(ID3DXEffect *iface, D3DXHANDLE 
     return D3DERR_INVALIDCALL;
 }
 
-static HRESULT WINAPI d3dx_effect_SetMatrix(ID3DXEffect *iface, D3DXHANDLE parameter, const D3DXMATRIX *matrix)
+SWTOR_SETTER_LINKAGE HRESULT WINAPI d3dx_effect_SetMatrix(ID3DXEffect *iface, D3DXHANDLE parameter, const D3DXMATRIX *matrix)
 {
     struct d3dx_effect *effect = impl_from_ID3DXEffect(iface);
     struct d3dx_parameter *param = get_valid_parameter(effect, parameter);
@@ -6668,7 +6632,7 @@ static HRESULT d3dx9_effect_init_from_binary(struct d3dx_effect *effect,
     unsigned int i, j;
     HRESULT hr;
 
-    effect->ID3DXEffect_iface.lpVtbl = &ID3DXEffect_Vtbl;
+    effect->ID3DXEffect_iface.lpVtbl = swtor_effect_vtbl(&ID3DXEffect_Vtbl); /* gw2, docs/gw2/adr/0036 */
     effect->ref = 1;
 
     effect->flags = flags;

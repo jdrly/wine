@@ -1,6 +1,7 @@
-/* gw2 (docs/gw2/adr/0036): d3dx9's prepared evaluation of shader constants (dlls/d3dx9_36/swtor_eval.h)
- * and its batches of state manager calls (swtor_manager.h) against the code they stand in for. run.sh
- * builds effect.c, preshader.c, shader.c and swtor_batch_x64.c with gcc for Linux.
+/* gw2 (docs/gw2/adr/0036): d3dx9's prepared evaluation of shader constants (dlls/d3dx9_36/swtor_eval.h),
+ * its batches of state manager calls (swtor_manager.h) and its x64 hot setters (swtor_batch_x64.c)
+ * against the code they stand in for. run.sh builds effect.c, preshader.c, shader.c and
+ * swtor_batch_x64.c with gcc for Linux.
  *
  *   fixture <first seed> <seeds> <operations>
  *   fixture <case>
@@ -98,7 +99,7 @@ struct shape
     D3DXPARAMETER_CLASS class;
     D3DXPARAMETER_TYPE type;
     UINT rows, columns, elements, members;
-    char name[8];
+    char name[40];
     struct shape *member;
 };
 static struct shape shapes[PARAMS], members[PARAMS][3];
@@ -425,14 +426,14 @@ static void put_shader(struct buffer *b, BOOL vs, UINT samplers)
 
 static UINT put_typedef(struct buffer *b, const struct shape *s)
 {
-    UINT i, start, names[4];
+    UINT i, start, name, names[4];
 
-    names[3] = put_name(b, s->name);
+    name = put_name(b, s->name);
     for (i = 0; i < s->members; ++i)
         names[i] = put_name(b, s->member[i].name);
     start = put(b, s->type);
     put(b, s->class);
-    put(b, names[3]);
+    put(b, name);
     put(b, 0);
     put(b, s->elements);
     if (s->members)
@@ -474,12 +475,13 @@ static void make_effect(struct buffer *b, UINT index)
     static const char *const shader_names[2] = {"vs", "ps"};
     static struct buffer body, resources, strings, shader;
     UINT i, j, types[PARAMS], values[PARAMS], sampler_type[SAMPLERS], sampler_value[SAMPLERS];
-    UINT texture_type, integer_type, string_type, shader_type[2], value[PASSES][2], object = 1, resource_count = 0;
+    UINT texture_type, integer_type, string_type, shader_type[2], value[PASSES][2], object = 1, resource_count = 0, tech_name;
     struct shape named = sampler, own = integer, shader_shapes[2] = {vertex, pixel};
     UINT own_type[OWN], shader_param[2], shader_value[2];
 
     body.count = resources.count = strings.count = 0;
     put(&body, 0);
+    tech_name = put_name(&body, "tech0");
     for (i = 0; i < PARAMS; ++i)
     {
         types[i] = put_typedef(&body, &shapes[i]);
@@ -598,7 +600,17 @@ static void make_effect(struct buffer *b, UINT index)
         put(b, i < PARAMS ? types[i] : sampler_type[i - PARAMS]);
         put(b, i < PARAMS ? values[i] : sampler_value[i - PARAMS]);
         put(b, i < PARAMS && SHARED(i));
-        put(b, 0);
+        /* Put annotations on parameter 0 so the fuzz also exercises top_level_param == NULL. */
+        if (!i)
+        {
+            put(b, 2);
+            put(b, integer_type);
+            put(b, 0);
+            put(b, types[0]);
+            put(b, values[0]);
+        }
+        else
+            put(b, 0);
     }
     for (i = 0; i < OWN; ++i)
     {
@@ -614,7 +626,7 @@ static void make_effect(struct buffer *b, UINT index)
         put(b, 1);
         put(b, 0);
     }
-    put(b, 0);
+    put(b, tech_name);
     put(b, 0);
     put(b, PASSES);
     for (i = 0; i < PASSES; ++i)
@@ -719,7 +731,12 @@ static void callback(struct set *set, char method)
             moved_in = method;
     }
     for (p = r >> 16 & 3; set->effect[i] && p < PARAMS; p += 4)
-        set_parameter(set->effect[i], set, shapes[p].name, p, mix(r, p) % 3, mix(r, p + 1));
+    {
+        D3DXHANDLE cb_handle = (r ^ p) & 1 ? shapes[p].name
+                : set->effect[i]->lpVtbl->GetParameterByName(set->effect[i], NULL, shapes[p].name);
+
+        set_parameter(set->effect[i], set, cb_handle, p, mix(r, p) % 24, mix(r, p + 1));
+    }
     r = mix(r, 2);
     if (r & 3)
         i = set->current;
@@ -833,6 +850,29 @@ static HRESULT WINAPI EndStateBlock(void *iface, void **out)
     return record(iface, ']', 0, 0, NULL, 0) & 0;
 }
 
+static D3DSURFACE_DESC test_backbuffer = { .Format = D3DFMT_X8R8G8B8, .Type = D3DRTYPE_SURFACE, .Width = 1920, .Height = 1080 };
+static HRESULT WINAPI SurfaceGetDesc(void *iface, D3DSURFACE_DESC *desc)
+{
+    *desc = test_backbuffer;
+    return D3D_OK;
+}
+static HRESULT WINAPI DeviceGetBackBuffer(void *iface, UINT chain, UINT index, D3DBACKBUFFER_TYPE type, void **out)
+{
+    static void *surface_vtbl[sizeof(IDirect3DSurface9Vtbl) / sizeof(void *)];
+    static struct object surface = {surface_vtbl};
+    UINT i;
+
+    if (!surface_vtbl[0])
+    {
+        for (i = 0; i < ARRAY_SIZE(surface_vtbl); ++i)
+            surface_vtbl[i] = unexpected;
+        surface_vtbl[offsetof(IDirect3DSurface9Vtbl, Release) / sizeof(void *)] = ok;
+        surface_vtbl[offsetof(IDirect3DSurface9Vtbl, GetDesc) / sizeof(void *)] = SurfaceGetDesc;
+    }
+    *out = &surface;
+    return D3D_OK;
+}
+
 #define COMMON(vtbl, type) \
     vtbl[offsetof(type, AddRef) / sizeof(void *)] = ok; \
     vtbl[offsetof(type, Release) / sizeof(void *)] = ok; \
@@ -866,6 +906,7 @@ static void init_set(struct set *set)
     device[offsetof(IDirect3DDevice9Vtbl, CreatePixelShader) / sizeof(void *)] = CreateShader;
     device[offsetof(IDirect3DDevice9Vtbl, BeginStateBlock) / sizeof(void *)] = BeginStateBlock;
     device[offsetof(IDirect3DDevice9Vtbl, EndStateBlock) / sizeof(void *)] = EndStateBlock;
+    device[offsetof(IDirect3DDevice9Vtbl, GetBackBuffer) / sizeof(void *)] = DeviceGetBackBuffer;
 
     memset(set, 0, sizeof(*set));
     set->device = (struct object){device, set};
@@ -1009,6 +1050,39 @@ unsigned int CDECL __wrap_d3dx_run_manager_batch(ID3DXEffectStateManager *manage
     return done;
 }
 
+/* ---- the linker sends the x64 setters and their native fallbacks through here */
+
+enum x64_setter_kind {SETTER_INT, SETTER_FLOAT, SETTER_VECTOR, SETTER_MATRIX, X64_SETTER_COUNT};
+static struct {unsigned int total[X64_SETTER_COUNT], fallback[X64_SETTER_COUNT];} x64_setters;
+static BOOL in_x64_setter;
+
+#define WRAP_SETTER(name, kind, arg_type) \
+    HRESULT WINAPI __real_d3dx_effect_##name(ID3DXEffect *iface, D3DXHANDLE parameter, arg_type val); \
+    HRESULT WINAPI __wrap_d3dx_effect_##name(ID3DXEffect *iface, D3DXHANDLE parameter, arg_type val) \
+    { \
+        if (in_x64_setter) \
+            ++x64_setters.fallback[kind]; \
+        return __real_d3dx_effect_##name(iface, parameter, val); \
+    } \
+    HRESULT WINAPI __real_d3dx_effect_##name##_x64(ID3DXEffect *iface, D3DXHANDLE parameter, arg_type val); \
+    HRESULT WINAPI __wrap_d3dx_effect_##name##_x64(ID3DXEffect *iface, D3DXHANDLE parameter, arg_type val) \
+    { \
+        HRESULT hr; \
+        if (original) \
+            return __real_d3dx_effect_##name(iface, parameter, val); \
+        ++x64_setters.total[kind]; \
+        in_x64_setter = TRUE; \
+        hr = __real_d3dx_effect_##name##_x64(iface, parameter, val); \
+        in_x64_setter = FALSE; \
+        return hr; \
+    }
+
+WRAP_SETTER(SetInt, SETTER_INT, INT)
+WRAP_SETTER(SetFloat, SETTER_FLOAT, float)
+WRAP_SETTER(SetVector, SETTER_VECTOR, const D3DXVECTOR4 *)
+WRAP_SETTER(SetMatrix, SETTER_MATRIX, const D3DXMATRIX *)
+#undef WRAP_SETTER
+
 /* ---- the calls */
 
 /* half the time the one that is x64 code */
@@ -1065,7 +1139,15 @@ static void set_parameter(ID3DXEffect *effect, struct set *set, D3DXHANDLE handl
         bytes = shape_bytes(s);
         elements = max(s->elements, 1);
     }
-    if (how < 3 || s->members)
+    if (how == 20)
+        hr = vtbl->SetInt(effect, handle, (INT)values[0]);
+    else if (how == 21)
+        hr = vtbl->SetFloat(effect, handle, *(float *)values);
+    else if (how == 22)
+        hr = vtbl->SetVector(effect, handle, (D3DXVECTOR4 *)values);
+    else if (how == 23)
+        hr = vtbl->SetMatrix(effect, handle, (D3DXMATRIX *)values);
+    else if (how < 3 || s->members)
         hr = vtbl->SetValue(effect, handle, values, bytes);
     else if (how == 3)
         hr = vtbl->SetRawValue(effect, handle, values, 0, bytes);
@@ -1130,11 +1212,30 @@ static HRESULT run_step(struct set *set, const struct step *step)
     {
         case SET:
         {
+            if (!(step->r & 0x3f))
+            {
+                /* Exercise NULL handle, unknown names, and annotations on the 4 hot setters. */
+                D3DXHANDLE h = NULL;
+                switch (step->r >> 6 & 3)
+                {
+                    case 0: h = NULL; break;
+                    case 1: h = "no_such_param"; break;
+                    case 2: h = effect->lpVtbl->GetAnnotation(effect, effect->lpVtbl->GetParameter(effect, NULL, 0), 0); break;
+                    default: h = effect->lpVtbl->GetAnnotation(effect, effect->lpVtbl->GetParameter(effect, NULL, 0), 1); break;
+                }
+                switch (step->how & 3)
+                {
+                    case 0: return effect->lpVtbl->SetInt(effect, h, (INT)values[0]);
+                    case 1: return effect->lpVtbl->SetFloat(effect, h, *(float *)values);
+                    case 2: return effect->lpVtbl->SetVector(effect, h, !h && (step->part & 1) ? NULL : (D3DXVECTOR4 *)values);
+                    default: return effect->lpVtbl->SetMatrix(effect, h, !h && (step->part & 1) ? NULL : (D3DXMATRIX *)values);
+                }
+            }
             /* by name at any alignment, with nothing behind it, or by handle */
             char *buffer = malloc(step->r % 4 + strlen(shapes[step->p].name) + 1), *name = buffer + step->r % 4;
 
             strcpy(name, shapes[step->p].name);
-            handle = step->r & 16 ? name : effect->lpVtbl->GetParameterByName(effect, NULL, name);
+            handle = !(step->r & 48) ? name : effect->lpVtbl->GetParameterByName(effect, NULL, name);
             set_parameter(effect, set, handle, step->p, step->how, step->part);
             free(buffer);
             return set_result;
@@ -1244,6 +1345,20 @@ static void run_seed(unsigned int operations)
             if (j < sets[1].call_count)
                 print_call("with a plan", &sets[1].calls[j]);
             FAIL("the results are %#x and %#x", (unsigned int)hr[0], (unsigned int)hr[1]);
+        }
+        /* Read back the modified numeric parameter periodically to catch silent write corruption even before commit. */
+        if (step.op == SET && step.p < NUMERIC && !(step.r & 3) && sets[0].effect[step.effect] && sets[1].effect[step.effect])
+        {
+            static DWORD readback[2][1280];
+            UINT bytes = shape_bytes(&shapes[step.p]);
+            HRESULT r0, r1;
+
+            memset(readback, 0x5a, sizeof(readback));
+            r0 = sets[0].effect[step.effect]->lpVtbl->GetValue(sets[0].effect[step.effect], shapes[step.p].name, readback[0], bytes);
+            r1 = sets[1].effect[step.effect]->lpVtbl->GetValue(sets[1].effect[step.effect], shapes[step.p].name, readback[1], bytes);
+            if (r0 != r1 || (r0 == D3D_OK && memcmp(readback[0], readback[1], bytes)))
+                FAIL("seed %u, operation %u: GetValue(%s) differed (%#x vs %#x)",
+                        seed, i, shapes[step.p].name, (unsigned int)r0, (unsigned int)r1);
         }
     }
     for (i = 0; i < 2; ++i)
@@ -1449,6 +1564,513 @@ static int run_case(const char *name)
     return 0;
 }
 
+static void check_x64_edges(void)
+{
+    static const struct d3dx_x64_layout expected_layout = D3DX_X64_LAYOUT_INIT;
+    static const struct shape struct_members[4] = {
+        {D3DXPC_SCALAR, D3DXPT_FLOAT, 1, 1, 0, 0, "sf"},
+        {D3DXPC_SCALAR, D3DXPT_INT, 1, 1, 0, 0, "si"},
+        {D3DXPC_VECTOR, D3DXPT_FLOAT, 1, 3, 0, 0, "sv3"},
+        {D3DXPC_MATRIX_ROWS, D3DXPT_FLOAT, 4, 4, 0, 0, "sm4"},
+    };
+    static const struct shape edge_params[] = {
+        {D3DXPC_SCALAR, D3DXPT_FLOAT, 1, 1, 0, 0, "s"},
+        {D3DXPC_SCALAR, D3DXPT_INT, 1, 1, 0, 0, "n"},
+        {D3DXPC_SCALAR, D3DXPT_BOOL, 1, 1, 0, 0, "b"},
+        {D3DXPC_VECTOR, D3DXPT_FLOAT, 1, 2, 0, 0, "v2"},
+        {D3DXPC_VECTOR, D3DXPT_FLOAT, 1, 3, 0, 0, "v3"},
+        {D3DXPC_VECTOR, D3DXPT_FLOAT, 1, 4, 0, 0, "v4"},
+        {D3DXPC_VECTOR, D3DXPT_INT, 1, 4, 0, 0, "iv4"},
+        {D3DXPC_VECTOR, D3DXPT_BOOL, 1, 4, 0, 0, "bv4"},
+        {D3DXPC_MATRIX_ROWS, D3DXPT_FLOAT, 4, 4, 0, 0, "m44"},
+        {D3DXPC_MATRIX_COLUMNS, D3DXPT_FLOAT, 4, 4, 0, 0, "mc44"},
+        {D3DXPC_MATRIX_ROWS, D3DXPT_FLOAT, 3, 3, 0, 0, "m33"},
+        {D3DXPC_MATRIX_ROWS, D3DXPT_FLOAT, 4, 3, 0, 0, "m43"},
+        {D3DXPC_MATRIX_ROWS, D3DXPT_FLOAT, 3, 4, 0, 0, "m34"},
+        {D3DXPC_MATRIX_ROWS, D3DXPT_FLOAT, 1, 4, 0, 0, "m14"},
+        {D3DXPC_MATRIX_ROWS, D3DXPT_FLOAT, 4, 1, 0, 0, "m41"},
+        {D3DXPC_MATRIX_ROWS, D3DXPT_FLOAT, 2, 1, 0, 0, "m21"},
+        {D3DXPC_MATRIX_ROWS, D3DXPT_INT, 4, 4, 0, 0, "mi44"},
+        {D3DXPC_VECTOR, D3DXPT_FLOAT, 1, 4, 3, 0, "arrv"},
+        {D3DXPC_MATRIX_ROWS, D3DXPT_FLOAT, 4, 4, 2, 0, "arrm"},
+        {D3DXPC_STRUCT, D3DXPT_VOID, 1, 1, 0, 4, "st", (struct shape *)struct_members},
+        {D3DXPC_VECTOR, D3DXPT_FLOAT, 1, 4, 0, 0, "shv4"},
+        {D3DXPC_MATRIX_ROWS, D3DXPT_FLOAT, 4, 4, 0, 0, "shm44"},
+    };
+    static const struct shape vertex = {D3DXPC_OBJECT, D3DXPT_VERTEXSHADER};
+    static struct buffer body, shader, blob;
+    UINT i, j, types[ARRAY_SIZE(edge_params)], values_off[ARRAY_SIZE(edge_params)], vtype, vval, tech_name, reg = 0;
+    struct constant c[ARRAY_SIZE(edge_params)];
+    UINT ccount = 0;
+    ID3DXEffect *e[2], *peer[2], *laa[2];
+    D3DXHANDLE h[2][ARRAY_SIZE(edge_params)];
+
+    if (memcmp(&d3dx_x64_layout, &expected_layout, sizeof(expected_layout)))
+        FAIL("x64-setters-edges: d3dx_x64_layout mismatch");
+
+    body.count = shader.count = blob.count = 0;
+    put(&body, 0);
+    tech_name = put_name(&body, "t0");
+    for (i = 0; i < ARRAY_SIZE(edge_params); ++i)
+    {
+        types[i] = put_typedef(&body, &edge_params[i]);
+        values_off[i] = body.count * sizeof(DWORD);
+        for (j = 0; j < shape_bytes(&edge_params[i]); j += sizeof(DWORD))
+            put(&body, 0);
+        if (edge_params[i].class != D3DXPC_STRUCT && edge_params[i].class != D3DXPC_MATRIX_COLUMNS)
+        {
+            c[ccount] = (struct constant){&edge_params[i], D3DXRS_FLOAT4, reg, register_count(&edge_params[i], D3DXRS_FLOAT4, FALSE), FALSE};
+            reg += c[ccount].count;
+            ++ccount;
+        }
+    }
+    vtype = put_typedef(&body, &vertex);
+    vval = put(&body, 1);
+    put(&shader, D3DVS_VERSION(3, 0));
+    put_constant_table(&shader, D3DVS_VERSION(3, 0), c, ccount);
+    put(&shader, D3DSIO_END);
+
+    put(&blob, 0xfeff0901);
+    put(&blob, body.count * sizeof(DWORD));
+    put_bytes(&blob, body.data, body.count * sizeof(DWORD));
+    put(&blob, ARRAY_SIZE(edge_params));
+    put(&blob, 1);
+    put(&blob, 1);
+    put(&blob, 2);
+    for (i = 0; i < ARRAY_SIZE(edge_params); ++i)
+    {
+        put(&blob, types[i]);
+        put(&blob, values_off[i]);
+        put(&blob, i >= ARRAY_SIZE(edge_params) - 2 ? 1 : 0);
+        if (!i)
+        {
+            /* Annotations of float, int, float4, float4x4 on parameter 0 (top_level_param == NULL). */
+            put(&blob, 4);
+            put(&blob, types[0]); put(&blob, values_off[0]);
+            put(&blob, types[1]); put(&blob, values_off[1]);
+            put(&blob, types[5]); put(&blob, values_off[5]);
+            put(&blob, types[8]); put(&blob, values_off[8]);
+        }
+        else
+            put(&blob, 0);
+    }
+    put(&blob, tech_name); put(&blob, 0); put(&blob, 1);
+    put(&blob, tech_name); put(&blob, 0); put(&blob, 1);
+    put(&blob, VERTEX_SHADER); put(&blob, 0); put(&blob, vtype); put(&blob, vval);
+    put(&blob, 0); put(&blob, 1);
+    put(&blob, 0); put(&blob, 0); put(&blob, ~0u); put(&blob, 0); put(&blob, 0);
+    put(&blob, shader.count * sizeof(DWORD));
+    put_bytes(&blob, shader.data, shader.count * sizeof(DWORD));
+
+    memset(&x64_setters, 0, sizeof(x64_setters));
+    for (i = 0; i < 2; ++i)
+    {
+        original = !i;
+        init_set(&sets[i]);
+        if (D3DXCreateEffectEx((IDirect3DDevice9 *)&sets[i].device, blob.data, blob.count * sizeof(DWORD),
+                NULL, NULL, NULL, 0, sets[i].pool, &e[i], NULL) != D3D_OK)
+            FAIL("x64-setters-edges: create e[%u]", i);
+        if (D3DXCreateEffectEx((IDirect3DDevice9 *)&sets[i].device, blob.data, blob.count * sizeof(DWORD),
+                NULL, NULL, NULL, 0, sets[i].pool, &peer[i], NULL) != D3D_OK)
+            FAIL("x64-setters-edges: create peer[%u]", i);
+        if (D3DXCreateEffectEx((IDirect3DDevice9 *)&sets[i].device, blob.data, blob.count * sizeof(DWORD),
+                NULL, NULL, NULL, D3DXFX_LARGEADDRESSAWARE, NULL, &laa[i], NULL) != D3D_OK)
+            FAIL("x64-setters-edges: create laa[%u]", i);
+        for (j = 0; j < ARRAY_SIZE(edge_params); ++j)
+            h[i][j] = e[i]->lpVtbl->GetParameterByName(e[i], NULL, edge_params[j].name);
+        e[i]->lpVtbl->Begin(e[i], NULL, D3DXFX_DONOTSAVESTATE);
+        e[i]->lpVtbl->BeginPass(e[i], 0);
+        peer[i]->lpVtbl->Begin(peer[i], NULL, D3DXFX_DONOTSAVESTATE);
+        peer[i]->lpVtbl->BeginPass(peer[i], 0);
+    }
+
+    /* 1. NULL handles, NULL value pointers on invalid/wrong-class params, and short unaligned string names. */
+    {
+        static const char *const bad_names[] = {"", "s", "@!", "@!#", "unknown_param"};
+        D3DXVECTOR4 vec = {1.0f, 2.0f, 3.0f, 4.0f};
+        D3DXMATRIX mat = {.m = {{1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11, 12}, {13, 14, 15, 16}}};
+        UINT fb_before = x64_setters.fallback[SETTER_INT] + x64_setters.fallback[SETTER_FLOAT]
+                + x64_setters.fallback[SETTER_VECTOR] + x64_setters.fallback[SETTER_MATRIX];
+        UINT total_before = x64_setters.total[SETTER_INT] + x64_setters.total[SETTER_FLOAT]
+                + x64_setters.total[SETTER_VECTOR] + x64_setters.total[SETTER_MATRIX];
+
+        for (i = 0; i < 2; ++i)
+        {
+            D3DXHANDLE tech = e[i]->lpVtbl->GetTechnique(e[i], 0);
+            D3DXHANDLE pass = e[i]->lpVtbl->GetPass(e[i], tech, 0);
+            D3DXHANDLE blk;
+
+            original = !i;
+            e[i]->lpVtbl->BeginParameterBlock(e[i]);
+            blk = e[i]->lpVtbl->EndParameterBlock(e[i]);
+
+            if (e[i]->lpVtbl->SetInt(e[i], NULL, 7) != D3DERR_INVALIDCALL
+                    || e[i]->lpVtbl->SetFloat(e[i], NULL, 1.0f) != D3DERR_INVALIDCALL
+                    || e[i]->lpVtbl->SetVector(e[i], NULL, &vec) != D3DERR_INVALIDCALL
+                    || e[i]->lpVtbl->SetVector(e[i], NULL, NULL) != D3DERR_INVALIDCALL
+                    || e[i]->lpVtbl->SetMatrix(e[i], NULL, &mat) != D3DERR_INVALIDCALL
+                    || e[i]->lpVtbl->SetMatrix(e[i], NULL, NULL) != D3DERR_INVALIDCALL)
+                FAIL("x64-setters-edges: NULL handle didn't return INVALIDCALL");
+
+            /* NULL value pointer on wrong-class and array handles must fall back cleanly without crashing. */
+            if (e[i]->lpVtbl->SetVector(e[i], h[i][8], NULL) != D3DERR_INVALIDCALL
+                    || e[i]->lpVtbl->SetVector(e[i], h[i][17], NULL) != D3DERR_INVALIDCALL
+                    || e[i]->lpVtbl->SetMatrix(e[i], h[i][5], NULL) != D3DERR_INVALIDCALL
+                    || e[i]->lpVtbl->SetMatrix(e[i], h[i][18], NULL) != D3DERR_INVALIDCALL)
+                FAIL("x64-setters-edges: NULL value ptr on wrong class/array didn't return INVALIDCALL");
+
+            /* Non-parameter handles (parameter block, technique, pass) must fall back and fail. */
+            if (e[i]->lpVtbl->SetInt(e[i], blk, 1) != D3DERR_INVALIDCALL
+                    || e[i]->lpVtbl->SetFloat(e[i], tech, 1.0f) != D3DERR_INVALIDCALL
+                    || e[i]->lpVtbl->SetVector(e[i], pass, &vec) != D3DERR_INVALIDCALL
+                    || e[i]->lpVtbl->SetMatrix(e[i], blk, &mat) != D3DERR_INVALIDCALL)
+                FAIL("x64-setters-edges: non-parameter handle accepted");
+            e[i]->lpVtbl->DeleteParameterBlock(e[i], blk);
+
+            /* Short string names allocated to exact length (ASan guards every byte past NUL) at alignments 0..3. */
+            for (j = 0; j < ARRAY_SIZE(bad_names); ++j)
+            {
+                UINT align;
+                for (align = 0; align < 4; ++align)
+                {
+                    char *buf = malloc(align + strlen(bad_names[j]) + 1);
+                    char *name = buf + align;
+                    HRESULT want = !strcmp(bad_names[j], "s") ? D3D_OK : D3DERR_INVALIDCALL;
+
+                    strcpy(name, bad_names[j]);
+                    if (e[i]->lpVtbl->SetFloat(e[i], name, 3.25f) != want)
+                        FAIL("x64-setters-edges: short name '%s' align %u", bad_names[j], align);
+                    free(buf);
+                }
+            }
+
+            /* D3DXFX_LARGEADDRESSAWARE rejects string names but accepts handles. */
+            if (laa[i]->lpVtbl->SetFloat(laa[i], "s", 1.5f) != D3DERR_INVALIDCALL
+                    || laa[i]->lpVtbl->SetVector(laa[i], "v4", &vec) != D3DERR_INVALIDCALL
+                    || laa[i]->lpVtbl->SetMatrix(laa[i], "m44", &mat) != D3DERR_INVALIDCALL
+                    || laa[i]->lpVtbl->SetInt(laa[i], "n", 9) != D3DERR_INVALIDCALL)
+                FAIL("x64-setters-edges: LARGEADDRESSAWARE accepted name");
+        }
+        if ((x64_setters.total[SETTER_INT] + x64_setters.total[SETTER_FLOAT]
+                + x64_setters.total[SETTER_VECTOR] + x64_setters.total[SETTER_MATRIX] - total_before)
+                != (x64_setters.fallback[SETTER_INT] + x64_setters.fallback[SETTER_FLOAT]
+                + x64_setters.fallback[SETTER_VECTOR] + x64_setters.fallback[SETTER_MATRIX] - fb_before))
+            FAIL("x64-setters-edges: an invalid/name call didn't fall back");
+    }
+
+    /* 2. Bitwise float/int fast path (-0.0f vs +0.0f, NaN payloads, INT_MIN/INT_MAX) and equal skip. */
+    {
+        DWORD neg_zero = 0x80000000u, pos_zero = 0, nan1 = 0x7fc01234u, nan2 = 0x7fc05678u;
+        float f_nz, f_pz, f_n1, f_n2;
+        UINT fb_f = x64_setters.fallback[SETTER_FLOAT], fb_i = x64_setters.fallback[SETTER_INT];
+
+        memcpy(&f_nz, &neg_zero, 4); memcpy(&f_pz, &pos_zero, 4);
+        memcpy(&f_n1, &nan1, 4); memcpy(&f_n2, &nan2, 4);
+        for (i = 0; i < 2; ++i)
+        {
+            original = !i;
+            sets[i].call_count = 0;
+            e[i]->lpVtbl->SetFloat(e[i], h[i][0], f_pz);
+            e[i]->lpVtbl->CommitChanges(e[i]);
+            sets[i].call_count = 0;
+            /* -0.0f has different bits from +0.0f, so it must dirty and upload. */
+            e[i]->lpVtbl->SetFloat(e[i], h[i][0], f_nz);
+            e[i]->lpVtbl->CommitChanges(e[i]);
+            if (sets[i].call_count != 1)
+                FAIL("x64-setters-edges: -0.0f didn't dirty after +0.0f");
+            sets[i].call_count = 0;
+            e[i]->lpVtbl->SetFloat(e[i], h[i][0], f_nz);
+            e[i]->lpVtbl->CommitChanges(e[i]);
+            if (sets[i].call_count != 0)
+                FAIL("x64-setters-edges: repeated -0.0f dirtied");
+            e[i]->lpVtbl->SetFloat(e[i], h[i][0], f_n1);
+            e[i]->lpVtbl->CommitChanges(e[i]);
+            if (sets[i].call_count != 1)
+                FAIL("x64-setters-edges: nan1 didn't dirty");
+            sets[i].call_count = 0;
+            e[i]->lpVtbl->SetFloat(e[i], h[i][0], f_n1);
+            e[i]->lpVtbl->CommitChanges(e[i]);
+            if (sets[i].call_count != 0)
+                FAIL("x64-setters-edges: repeated nan1 dirtied");
+            e[i]->lpVtbl->SetFloat(e[i], h[i][0], f_n2);
+            e[i]->lpVtbl->CommitChanges(e[i]);
+            if (sets[i].call_count != 1)
+                FAIL("x64-setters-edges: nan2 didn't dirty");
+
+            sets[i].call_count = 0;
+            e[i]->lpVtbl->SetInt(e[i], h[i][1], (INT)0x80000000u);
+            e[i]->lpVtbl->CommitChanges(e[i]);
+            if (sets[i].call_count != 1)
+                FAIL("x64-setters-edges: INT_MIN didn't dirty");
+            sets[i].call_count = 0;
+            e[i]->lpVtbl->SetInt(e[i], h[i][1], (INT)0x80000000u);
+            e[i]->lpVtbl->CommitChanges(e[i]);
+            if (sets[i].call_count != 0)
+                FAIL("x64-setters-edges: repeated INT_MIN dirtied");
+            e[i]->lpVtbl->SetInt(e[i], h[i][1], 0x7fffffff);
+            e[i]->lpVtbl->CommitChanges(e[i]);
+            if (sets[i].call_count != 1)
+                FAIL("x64-setters-edges: INT_MAX didn't dirty");
+        }
+        if (x64_setters.fallback[SETTER_FLOAT] != fb_f || x64_setters.fallback[SETTER_INT] != fb_i)
+            FAIL("x64-setters-edges: scalar float/int fast path unexpectedly fell back");
+    }
+
+    /* 3. Cross-type conversions, color fixups, partial/col-major matrices, vec2/vec3/vec4, arrays, structs, annotations. */
+    {
+        D3DXVECTOR4 v = {0.25f, 0.5f, 0.75f, 1.0f};
+        D3DXMATRIX m = {.m = {{1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11, 12}, {13, 14, 15, 16}}};
+        DWORD rb[2][32];
+        HRESULT hr0, hr1;
+
+        for (j = 0; j < ARRAY_SIZE(edge_params); ++j)
+        {
+            UINT setter;
+            for (setter = 0; setter < 4; ++setter)
+            {
+                HRESULT r[2];
+                for (i = 0; i < 2; ++i)
+                {
+                    original = !i;
+                    sets[i].call_count = 0;
+                    switch (setter)
+                    {
+                        case 0: r[i] = e[i]->lpVtbl->SetInt(e[i], h[i][j], 0x11223344); break;
+                        case 1: r[i] = e[i]->lpVtbl->SetFloat(e[i], h[i][j], 2.75f); break;
+                        case 2: r[i] = e[i]->lpVtbl->SetVector(e[i], h[i][j], &v); break;
+                        default: r[i] = e[i]->lpVtbl->SetMatrix(e[i], h[i][j], &m); break;
+                    }
+                    e[i]->lpVtbl->CommitChanges(e[i]);
+                }
+                if (r[0] != r[1] || sets[0].call_count != sets[1].call_count
+                        || (sets[0].call_count && memcmp(sets[0].calls, sets[1].calls, sets[0].call_count * sizeof(struct call))))
+                    FAIL("x64-setters-edges: setter %u on %s diverged (%#x vs %#x)", setter, edge_params[j].name, (unsigned int)r[0], (unsigned int)r[1]);
+                if (shape_bytes(&edge_params[j]) <= sizeof(rb[0]))
+                {
+                    memset(rb, 0xaa, sizeof(rb));
+                    hr0 = e[0]->lpVtbl->GetValue(e[0], h[0][j], rb[0], shape_bytes(&edge_params[j]));
+                    hr1 = e[1]->lpVtbl->GetValue(e[1], h[1][j], rb[1], shape_bytes(&edge_params[j]));
+                    if (hr0 != hr1 || (hr0 == D3D_OK && memcmp(rb[0], rb[1], shape_bytes(&edge_params[j]))))
+                        FAIL("x64-setters-edges: GetValue after setter %u on %s diverged", setter, edge_params[j].name);
+                }
+            }
+        }
+
+        /* Array elements and struct members take fast path and dirty parent; annotations fall back cleanly. */
+        {
+            UINT fb_v = x64_setters.fallback[SETTER_VECTOR], fb_m = x64_setters.fallback[SETTER_MATRIX];
+            D3DXVECTOR4 v2 = {9.0f, 8.0f, 7.0f, 6.0f};
+            D3DXMATRIX m2 = {.m = {{16, 15, 14, 13}, {12, 11, 10, 9}, {8, 7, 6, 5}, {4, 3, 2, 1}}};
+
+            for (i = 0; i < 2; ++i)
+            {
+                D3DXHANDLE elem_v = e[i]->lpVtbl->GetParameterElement(e[i], h[i][17], 1);
+                D3DXHANDLE elem_m = e[i]->lpVtbl->GetParameterElement(e[i], h[i][18], 1);
+                D3DXHANDLE mem_v3 = e[i]->lpVtbl->GetParameterByName(e[i], h[i][19], "sv3");
+                D3DXHANDLE mem_m4 = e[i]->lpVtbl->GetParameterByName(e[i], h[i][19], "sm4");
+
+                original = !i;
+                sets[i].call_count = 0;
+                if (e[i]->lpVtbl->SetVector(e[i], elem_v, &v2) != D3D_OK
+                        || e[i]->lpVtbl->SetMatrix(e[i], elem_m, &m2) != D3D_OK
+                        || e[i]->lpVtbl->SetVector(e[i], mem_v3, &v2) != D3D_OK
+                        || e[i]->lpVtbl->SetMatrix(e[i], mem_m4, &m2) != D3D_OK)
+                    FAIL("x64-setters-edges: element/member set failed");
+                e[i]->lpVtbl->CommitChanges(e[i]);
+            }
+            if (x64_setters.fallback[SETTER_VECTOR] != fb_v || x64_setters.fallback[SETTER_MATRIX] != fb_m)
+                FAIL("x64-setters-edges: array element / struct member fell back");
+            if (sets[0].call_count != sets[1].call_count || !sets[0].call_count
+                    || memcmp(sets[0].calls, sets[1].calls, sets[0].call_count * sizeof(struct call)))
+                FAIL("x64-setters-edges: array element / struct member commit diverged");
+
+            /* Annotations (top_level_param == NULL) must fall back and match GetValue. */
+            for (j = 0; j < 4; ++j)
+            {
+                DWORD arb[2][16];
+                UINT abytes = j == 3 ? 64 : j == 2 ? 16 : 4;
+                for (i = 0; i < 2; ++i)
+                {
+                    D3DXHANDLE ann = e[i]->lpVtbl->GetAnnotation(e[i], h[i][0], j);
+                    original = !i;
+                    switch (j)
+                    {
+                        case 0: e[i]->lpVtbl->SetFloat(e[i], ann, 4.5f); break;
+                        case 1: e[i]->lpVtbl->SetInt(e[i], ann, 42); break;
+                        case 2: e[i]->lpVtbl->SetVector(e[i], ann, &v2); break;
+                        default: e[i]->lpVtbl->SetMatrix(e[i], ann, &m2); break;
+                    }
+                    memset(arb[i], 0x55, sizeof(arb[i]));
+                    e[i]->lpVtbl->GetValue(e[i], ann, arb[i], abytes);
+                }
+                if (memcmp(arb[0], arb[1], abytes))
+                    FAIL("x64-setters-edges: annotation %u readback diverged", j);
+            }
+        }
+
+        /* 4. Shared parameter set on effect A via x64 fast path dirties peer effect B in the same pool. */
+        {
+            D3DXVECTOR4 sv = {42.0f, 43.0f, 44.0f, 45.0f};
+            D3DXMATRIX sm = {.m = {{2, 0, 0, 0}, {0, 3, 0, 0}, {0, 0, 4, 0}, {0, 0, 0, 5}}};
+            UINT fb_v = x64_setters.fallback[SETTER_VECTOR], fb_m = x64_setters.fallback[SETTER_MATRIX];
+
+            for (i = 0; i < 2; ++i)
+            {
+                original = !i;
+                peer[i]->lpVtbl->CommitChanges(peer[i]);
+                sets[i].call_count = 0;
+                e[i]->lpVtbl->SetVector(e[i], h[i][ARRAY_SIZE(edge_params) - 2], &sv);
+                e[i]->lpVtbl->SetMatrix(e[i], h[i][ARRAY_SIZE(edge_params) - 1], &sm);
+                peer[i]->lpVtbl->CommitChanges(peer[i]);
+            }
+            if (x64_setters.fallback[SETTER_VECTOR] != fb_v || x64_setters.fallback[SETTER_MATRIX] != fb_m)
+                FAIL("x64-setters-edges: shared param fell back");
+            if (!sets[0].call_count || sets[0].call_count != sets[1].call_count
+                    || memcmp(sets[0].calls, sets[1].calls, sets[0].call_count * sizeof(struct call)))
+                FAIL("x64-setters-edges: shared param commit on peer diverged");
+        }
+
+        /* 5. Parameter block recording must fall back even for equal values and not mutate live state. */
+        {
+            D3DXVECTOR4 cur_v = {42.0f, 43.0f, 44.0f, 45.0f}, tmp_v = {1.0f, 1.0f, 1.0f, 1.0f};
+            D3DXMATRIX cur_m = {.m = {{2, 0, 0, 0}, {0, 3, 0, 0}, {0, 0, 4, 0}, {0, 0, 0, 5}}}, tmp_m = {{{0}}};
+            D3DXHANDLE pb[2];
+
+            for (i = 0; i < 2; ++i)
+            {
+                original = !i;
+                e[i]->lpVtbl->BeginParameterBlock(e[i]);
+                e[i]->lpVtbl->SetVector(e[i], h[i][ARRAY_SIZE(edge_params) - 2], &cur_v);
+                e[i]->lpVtbl->SetMatrix(e[i], h[i][ARRAY_SIZE(edge_params) - 1], &cur_m);
+                pb[i] = e[i]->lpVtbl->EndParameterBlock(e[i]);
+                e[i]->lpVtbl->SetVector(e[i], h[i][ARRAY_SIZE(edge_params) - 2], &tmp_v);
+                e[i]->lpVtbl->SetMatrix(e[i], h[i][ARRAY_SIZE(edge_params) - 1], &tmp_m);
+                e[i]->lpVtbl->CommitChanges(e[i]);
+                sets[i].call_count = 0;
+                e[i]->lpVtbl->ApplyParameterBlock(e[i], pb[i]);
+                e[i]->lpVtbl->CommitChanges(e[i]);
+                e[i]->lpVtbl->DeleteParameterBlock(e[i], pb[i]);
+            }
+            if (!sets[0].call_count || sets[0].call_count != sets[1].call_count
+                    || memcmp(sets[0].calls, sets[1].calls, sets[0].call_count * sizeof(struct call)))
+                FAIL("x64-setters-edges: parameter block apply diverged");
+        }
+    }
+
+    for (i = 0; i < 2; ++i)
+    {
+        original = !i;
+        e[i]->lpVtbl->EndPass(e[i]); e[i]->lpVtbl->End(e[i]); e[i]->lpVtbl->Release(e[i]);
+        peer[i]->lpVtbl->EndPass(peer[i]); peer[i]->lpVtbl->End(peer[i]); peer[i]->lpVtbl->Release(peer[i]);
+        laa[i]->lpVtbl->Release(laa[i]);
+        sets[i].pool->lpVtbl->Release(sets[i].pool);
+    }
+    printf("ok x64-setters-edges\n");
+}
+
+static void check_x64_scene_scale(void)
+{
+    static const struct shape scene_params[4] = {
+        {D3DXPC_VECTOR, D3DXPT_FLOAT, 1, 4, 0, 0, "renderTargetSize"},
+        {D3DXPC_VECTOR, D3DXPT_FLOAT, 1, 4, 0, 0, "screenSize"},
+        {D3DXPC_VECTOR, D3DXPT_FLOAT, 1, 4, 0, 0, "shadowDitherCinematicMutiplier"},
+        {D3DXPC_VECTOR, D3DXPT_FLOAT, 1, 4, 0, 0, "plainVec"},
+    };
+    static const struct shape vertex = {D3DXPC_OBJECT, D3DXPT_VERTEXSHADER};
+    static struct buffer body, shader, blob;
+    struct constant c[4];
+    UINT i, j, types[4], vals[4], vtype, vval;
+    ID3DXEffect *e[2];
+    D3DXHANDLE h[2][4];
+    D3DXVECTOR4 target = {1920.0f, 1080.0f, 0.5f / 1920.0f, 0.5f / 1080.0f};
+    D3DXVECTOR4 screen = {1920.0f, 1080.0f, 1.0f / 1920.0f, 1.0f / 1080.0f};
+    D3DXVECTOR4 dither = {1.0f, 1.5f, 1.0f, 1.5f};
+    D3DXVECTOR4 plain = {1920.0f, 1080.0f, 0.25f, 0.5f};
+    D3DXVECTOR4 out[2][4];
+    UINT fb_before;
+
+    body.count = shader.count = blob.count = 0;
+    put(&body, 0);
+    for (i = 0; i < 4; ++i)
+    {
+        types[i] = put_typedef(&body, &scene_params[i]);
+        vals[i] = body.count * sizeof(DWORD);
+        for (j = 0; j < 4; ++j) put(&body, 0);
+        c[i] = (struct constant){&scene_params[i], D3DXRS_FLOAT4, i, 1, FALSE};
+    }
+    vtype = put_typedef(&body, &vertex);
+    vval = put(&body, 1);
+    put(&shader, D3DVS_VERSION(3, 0));
+    put_constant_table(&shader, D3DVS_VERSION(3, 0), c, 4);
+    put(&shader, D3DSIO_END);
+
+    put(&blob, 0xfeff0901);
+    put(&blob, body.count * sizeof(DWORD));
+    put_bytes(&blob, body.data, body.count * sizeof(DWORD));
+    put(&blob, 4); put(&blob, 1); put(&blob, 1); put(&blob, 2);
+    for (i = 0; i < 4; ++i) { put(&blob, types[i]); put(&blob, vals[i]); put(&blob, 0); put(&blob, 0); }
+    put(&blob, 0); put(&blob, 0); put(&blob, 1);
+    put(&blob, 0); put(&blob, 0); put(&blob, 1);
+    put(&blob, VERTEX_SHADER); put(&blob, 0); put(&blob, vtype); put(&blob, vval);
+    put(&blob, 0); put(&blob, 1);
+    put(&blob, 0); put(&blob, 0); put(&blob, ~0u); put(&blob, 0); put(&blob, 0);
+    put(&blob, shader.count * sizeof(DWORD));
+    put_bytes(&blob, shader.data, shader.count * sizeof(DWORD));
+
+    memset(&x64_setters, 0, sizeof(x64_setters));
+    for (i = 0; i < 2; ++i)
+    {
+        original = !i;
+        init_set(&sets[i]);
+        if (D3DXCreateEffectEx((IDirect3DDevice9 *)&sets[i].device, blob.data, blob.count * sizeof(DWORD),
+                NULL, NULL, NULL, 0, NULL, &e[i], NULL) != D3D_OK)
+            FAIL("x64-setters-scene-scale: create e[%u]", i);
+        for (j = 0; j < 4; ++j)
+            h[i][j] = e[i]->lpVtbl->GetParameterByName(e[i], NULL, scene_params[j].name);
+    }
+
+    /* The 3 scene-scale parameters must fall back to native and produce scaled values. */
+    fb_before = x64_setters.fallback[SETTER_VECTOR];
+    for (i = 0; i < 2; ++i)
+    {
+        original = !i;
+        e[i]->lpVtbl->SetVector(e[i], h[i][0], &target);
+        e[i]->lpVtbl->SetVector(e[i], h[i][1], &screen);
+        e[i]->lpVtbl->SetVector(e[i], h[i][2], &dither);
+        for (j = 0; j < 3; ++j)
+            e[i]->lpVtbl->GetVector(e[i], h[i][j], &out[i][j]);
+    }
+    if (x64_setters.fallback[SETTER_VECTOR] != fb_before + 3)
+        FAIL("x64-setters-scene-scale: expected 3 fallbacks for scaled params, got %u",
+                x64_setters.fallback[SETTER_VECTOR] - fb_before);
+    if (out[1][0].x != 1280.0f || out[1][0].y != 720.0f || out[1][1].x != 1280.0f || out[1][2].x != 0.0f)
+        FAIL("x64-setters-scene-scale: scaled values wrong (target %.1fx%.1f)", out[1][0].x, out[1][0].y);
+    for (j = 0; j < 3; ++j)
+        if (memcmp(&out[0][j], &out[1][j], sizeof(D3DXVECTOR4)))
+            FAIL("x64-setters-scene-scale: scaled param %u differed from native", j);
+
+    /* A regular float4 parameter must still take the x64 fast path even when D9MT_SCENE_SCALE is set. */
+    fb_before = x64_setters.fallback[SETTER_VECTOR];
+    for (i = 0; i < 2; ++i)
+    {
+        original = !i;
+        e[i]->lpVtbl->SetVector(e[i], h[i][3], &plain);
+        e[i]->lpVtbl->GetVector(e[i], h[i][3], &out[i][3]);
+    }
+    if (x64_setters.fallback[SETTER_VECTOR] != fb_before)
+        FAIL("x64-setters-scene-scale: plain float4 unexpectedly fell back");
+    if (memcmp(&out[0][3], &out[1][3], sizeof(D3DXVECTOR4)) || out[1][3].x != 1920.0f)
+        FAIL("x64-setters-scene-scale: plain float4 value differed");
+
+    for (i = 0; i < 2; ++i)
+    {
+        original = !i;
+        e[i]->lpVtbl->Release(e[i]);
+        sets[i].pool->lpVtbl->Release(sets[i].pool);
+    }
+    printf("ok x64-setters-scene-scale\n");
+}
+
 int main(int argc, char **argv)
 {
 #define METHOD(name) offsetof(ID3DXEffectStateManagerVtbl, name)
@@ -1459,7 +2081,19 @@ int main(int argc, char **argv)
 
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc == 2)
+    {
+        if (!strcmp(argv[1], "x64-setters-edges"))
+        {
+            check_x64_edges();
+            return 0;
+        }
+        if (!strcmp(argv[1], "x64-setters-scene-scale"))
+        {
+            check_x64_scene_scale();
+            return 0;
+        }
         return run_case(argv[1]);
+    }
     if (argc != 4)
         return 2;
     first = atoi(argv[1]);
@@ -1481,6 +2115,15 @@ int main(int argc, char **argv)
             " shader, a constant and a sampler %u, %u and %u failed, and %u, %u and %u changed something\n",
             batches.complete, batches.longest, batches.nested, batches.commit, batches.too_long, batches.failed[AT_SHADER], batches.failed[AT_CONSTANT],
             batches.failed[AT_SAMPLER], batches.changed[AT_SHADER], batches.changed[AT_CONSTANT], batches.changed[AT_SAMPLER]);
+    printf("gw2 test d3dx9_eval: x64 setters (fast / fallback): SetInt %u/%u, SetFloat %u/%u, SetVector %u/%u, SetMatrix %u/%u\n",
+            x64_setters.total[SETTER_INT] - x64_setters.fallback[SETTER_INT], x64_setters.fallback[SETTER_INT],
+            x64_setters.total[SETTER_FLOAT] - x64_setters.fallback[SETTER_FLOAT], x64_setters.fallback[SETTER_FLOAT],
+            x64_setters.total[SETTER_VECTOR] - x64_setters.fallback[SETTER_VECTOR], x64_setters.fallback[SETTER_VECTOR],
+            x64_setters.total[SETTER_MATRIX] - x64_setters.fallback[SETTER_MATRIX], x64_setters.fallback[SETTER_MATRIX]);
+    for (i = 0; i < X64_SETTER_COUNT; ++i)
+        if (!x64_setters.fallback[i] || x64_setters.total[i] <= x64_setters.fallback[i])
+            FAIL("x64 setter %u did not hit both fast path and fallback (%u/%u)",
+                    i, x64_setters.total[i] - x64_setters.fallback[i], x64_setters.fallback[i]);
     for (i = 0; i < ARRAY_SIZE(methods); ++i)
         if (!batch_methods[methods[i] / sizeof(void *)])
             FAIL("no batch called the method at %#x", (unsigned int)methods[i]);
@@ -1543,4 +2186,23 @@ BOOL WINAPI InitOnceExecuteOnce(INIT_ONCE *once, PINIT_ONCE_FN func, void *param
         func(once, param, context);
     once->Ptr = once;
     return TRUE;
+}
+
+HMODULE WINAPI GetModuleHandleW(const WCHAR *name)
+{
+    static int ucrtbase_marker;
+    return name ? (HMODULE)&ucrtbase_marker : NULL;
+}
+
+static float __cdecl host_strtof(const char *s, char **end)
+{
+    return strtof(s, end);
+}
+
+FARPROC WINAPI GetProcAddress(HMODULE module, const char *name)
+{
+    if (module && name && !strcmp(name, "strtof"))
+        return (FARPROC)(void *)host_strtof;
+    not_here();
+    return NULL;
 }
