@@ -4720,7 +4720,8 @@ HRESULT create_font_collection(IDWriteFactory7 *factory, IDWriteFontFileEnumerat
     return hr;
 }
 
-static HRESULT collection_add_font_entry(struct dwrite_fontcollection *collection, const struct fontface_desc *desc)
+static HRESULT collection_add_font_entry(struct dwrite_fontcollection *collection, const struct fontface_desc *desc,
+        BOOL is_system)
 {
     struct dwrite_font_data *font_data;
     WCHAR familyW[255];
@@ -4732,8 +4733,8 @@ static HRESULT collection_add_font_entry(struct dwrite_fontcollection *collectio
 
     fontstrings_get_en_string(font_data->family_names, familyW, ARRAY_SIZE(familyW));
 
-    /* ignore dot named faces */
-    if (familyW[0] == '.')
+    /* ignore dot named faces, only in the system's collection (jdrly/gw2-on-mac#715) */
+    if (is_system && familyW[0] == '.')
     {
         WARN("Ignoring face %s\n", debugstr_w(familyW));
         release_font_data(font_data);
@@ -4811,7 +4812,7 @@ HRESULT create_font_collection_from_set(IDWriteFactory7 *factory, IDWriteFontSet
         desc.simulations = entry->simulations;
         desc.font_data = NULL;
 
-        if (FAILED(hr = collection_add_font_entry(collection, &desc)))
+        if (FAILED(hr = collection_add_font_entry(collection, &desc, set->is_system)))
             WARN("Failed to add font collection element, hr %#lx.\n", hr);
 
         IDWriteFontFileStream_Release(stream);
