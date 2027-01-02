@@ -29,6 +29,8 @@
 
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
+#include "nativefs_display.h"  /* GW2 on Mac (jdrly/gw2-on-mac#548) */
+
 static uint64_t dedicated_gpu_id;
 static uint64_t integrated_gpu_id;
 
@@ -936,6 +938,7 @@ int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** ne
                 monitors[monitor_count].id = display_ids[i];
                 monitors[monitor_count].rc_monitor = cgrect_win_from_mac(convert_display_rect(screen.frame, primary_frame));
                 monitors[monitor_count].rc_work = cgrect_win_from_mac(convert_display_rect(screen.visibleFrame, primary_frame));
+                nativefs_lower_monitor(&monitors[monitor_count], screen); /* GW2 on Mac (jdrly/gw2-on-mac#548) */
 
                 monitors[monitor_count].hdr_enabled = (screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0) ? true : false;
                 monitor_count++;
