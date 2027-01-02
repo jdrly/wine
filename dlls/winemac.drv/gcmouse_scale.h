@@ -69,4 +69,14 @@ static inline int gcmouse_take_counts(double *sum)
     return counts;
 }
 
+/* adds one GCMouse report and takes its whole counts. False when there are none yet, and nothing to send. */
+static inline bool gcmouse_take_report(double *sum_x, double *sum_y, float delta_x, float delta_y,
+                                       double scale, int *x, int *y)
+{
+    gcmouse_add_movement(sum_x, sum_y, delta_x, delta_y, scale);
+    *x = gcmouse_take_counts(sum_x);
+    *y = gcmouse_take_counts(sum_y);
+    return *x || *y;
+}
+
 #endif /* __WINE_MACDRV_GCMOUSE_SCALE_H */

@@ -26,6 +26,7 @@
 
 #include "config.h"
 #include "macdrv.h"
+#include "swtor_mouse.h"  /* GW2 on Mac (docs/gw2/adr/0035) */
 
 WINE_DEFAULT_DEBUG_CHANNEL(cursor);
 
@@ -143,6 +144,14 @@ void macdrv_send_mouse_input(HWND hwnd, UINT flags, int x, int y,
            without the flag the server would drop them. */
         NtUserSendHardwareInput(NULL, SEND_HWMSG_RAWINPUT, &flush, 0);
         send_flags = 0;
+    }
+
+    /* GW2 on Mac (docs/gw2/adr/0035): a click or scroll during mouse-look is where the Windows cursor
+       is, and the Mac's stands still somewhere else */
+    if (raw_mouse_when_cursor_hidden && flags & MOUSEEVENTF_ABSOLUTE && macdrv_swtor_mouse_keeps_position())
+    {
+        flags &= ~MOUSEEVENTF_ABSOLUTE;
+        x = y = 0;
     }
 
     if (flags & MOUSEEVENTF_ABSOLUTE || x || y) flags |= MOUSEEVENTF_MOVE;
@@ -684,6 +693,9 @@ BOOL macdrv_GetCursorPos(LPPOINT pos)
 {
     CGPoint pt, warped;
     BOOL ret;
+
+    if (raw_mouse_when_cursor_hidden && macdrv_swtor_mouse_keeps_position()) /* GW2 on Mac (docs/gw2/adr/0035) */
+        return TRUE;
 
     ret = macdrv_get_cursor_position(&pt);
     if (ret)
