@@ -1484,6 +1484,53 @@ static NTSTATUS do_single_wait( int obj, void *obj_shm, int alert_obj, void *ale
     return status;
 }
 
+/* WINE_HEAT_SPIN=event and sem (jdrly/gw2-on-mac#45): before a wait-any first sleeps, spin while
+ * every object is an event and none releases the wait, or before a single, non-alertable wait first
+ * sleeps on a semaphore, until its count is above 0. Returns TRUE when something came and the caller
+ * tries to take it. must_wait_for_event() counts the thread in the auto-reset events before the first
+ * look, as it does before a sleep, so a pulse during the spin leaves a release for this thread. */
+static BOOL heat_spin_objs( void **objs_shm, struct msync_any_wait *any, int count,
+                            void *alert_obj_shm, const struct deadline *end )
+{
+    enum heat_spin_kind kind = HEAT_SPIN_KIND_EVENT;
+    unsigned long long budget, start;
+    BOOL hit = FALSE;
+    unsigned int turn;
+    uint64_t state;
+    int i;
+
+    if (count == 1 && !alert_obj_shm && ((struct semaphore *)objs_shm[0])->msync_type == MSYNC_SEMAPHORE)
+        kind = HEAT_SPIN_KIND_SEM;
+    else
+        for (i = 0; i < count; i++) if (!is_event( objs_shm[i] )) return FALSE;
+    if (!(heat_mode & (kind == HEAT_SPIN_KIND_SEM ? HEAT_SPIN_SEM : HEAT_SPIN_EVENT))) return FALSE;
+    if (!(budget = heat_spin_budget( kind ))) return FALSE;
+    if (end)
+    {
+        ULONGLONG left = update_timeout( end );  /* 100 ns */
+
+        if (!left) return FALSE;
+        if (left < budget / 100) budget = left * 100;
+    }
+
+    start = heat_now();
+    for (turn = 1;; turn++)
+    {
+        if (kind == HEAT_SPIN_KIND_SEM)
+            hit = !!__atomic_load_n( &((struct semaphore *)objs_shm[0])->count, __ATOMIC_ACQUIRE );
+        else
+        {
+            hit = alert_obj_shm && __atomic_load_n( (int *)alert_obj_shm, __ATOMIC_ACQUIRE );
+            for (i = 0; i < count && !hit; i++) hit = !must_wait_for_event( objs_shm[i], any, i, &state );
+        }
+        if (hit) break;
+        heat_pause();
+        if (!(turn & 15) && heat_now() - start >= budget) break;
+    }
+    heat_spin_done( kind, hit, start );
+    return hit;
+}
+
 static NTSTATUS wait_objs( const DWORD count, const int *objs, void **objs_shm, BOOLEAN wait_any,
                            int alert_obj, const LARGE_INTEGER *timeout, struct msync_any_wait *any )
 {
@@ -1540,6 +1587,7 @@ static NTSTATUS wait_objs( const DWORD count, const int *objs, void **objs_shm, 
     if (wait_any || count <= 1)
     {
         BOOL woken = FALSE;
+        BOOL spun = !(heat_mode & (HEAT_SPIN_EVENT | HEAT_SPIN_SEM)) || !count;  /* jdrly/gw2-on-mac#45 */
 
         while (1)
         {
@@ -1610,6 +1658,13 @@ static NTSTATUS wait_objs( const DWORD count, const int *objs, void **objs_shm, 
                 /* Unlike esync, we already know that we've timed out, so we
                  * can avoid a syscall. */
                 return STATUS_TIMEOUT;
+            }
+
+            /* WINE_HEAT_SPIN=event and sem: once a wait, before its first sleep */
+            if (!spun)
+            {
+                spun = TRUE;
+                if (heat_spin_objs( objs_shm, any, count, alert_obj_shm, timeout ? &end : NULL )) continue;
             }
 
             if (alert_obj && single_wait)
