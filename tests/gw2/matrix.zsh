@@ -268,7 +268,7 @@ collect
 fi
 
 # 3b. jdrly/gw2-on-mac#219: putback under mine with WINE_HEAT_WAKE=<mode>, which has to pass. After
-# block 3, not beside it: each run has two busy threads.
+# block 3, not beside it: each run has three busy threads.
 putback() {
   local m=$1
   env -u WINE_HEAT_COUNT -u WINE_HEAT_LOG WINE_HEAT_EXE=putback.exe WINE_HEAT_WAKE=$m GW2_TEST_SECONDS=300 \
