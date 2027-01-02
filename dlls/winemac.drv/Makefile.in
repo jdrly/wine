@@ -41,6 +41,7 @@ SOURCES = \
 	macdrv_main.c \
 	mouse.c \
 	opengl.c \
+	steam_overlay.c \
 	surface.c \
 	systray.c \
 	vulkan.c \
