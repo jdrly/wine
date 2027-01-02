@@ -1146,6 +1146,16 @@ static int wait_on( const union select_op *select_op, unsigned int count, struct
     return current->wait ? 1 : 0;
 }
 
+/* check if two of the objects are the same, also through different handles */
+static int has_duplicates( struct object *objects[], unsigned int count )
+{
+    unsigned int i, j;
+
+    for (i = 1; i < count; i++)
+        for (j = 0; j < i; j++) if (objects[i] == objects[j]) return 1;
+    return 0;
+}
+
 static int wait_on_handles( const union select_op *select_op, unsigned int count, const obj_handle_t *handles,
                             int flags, abstime_t when )
 {
@@ -1159,7 +1169,14 @@ static int wait_on_handles( const union select_op *select_op, unsigned int count
         if (!(objects[i] = get_handle_obj( current->process, handles[i], SYNCHRONIZE, NULL )))
             break;
 
-    if (i == count) ret = wait_on( select_op, count, objects, flags, when );
+    if (i == count)
+    {
+        /* waiting for all of them would take an object twice that may be there only once */
+        if (select_op->op == SELECT_WAIT_ALL && has_duplicates( objects, count ))
+            set_error( STATUS_INVALID_PARAMETER_MIX );
+        else
+            ret = wait_on( select_op, count, objects, flags, when );
+    }
 
     while (i > 0) release_object( objects[--i] );
     return ret;
@@ -1651,6 +1668,13 @@ restart:
     }
 }
 
+/* A signal has no exit code: leave that of a thread which is killed by one in its
+ * wait pipe. Its client reads it if the thread is the last one of the process. */
+static void send_thread_exit_code( struct thread *thread )
+{
+    if (thread->wait_fd && thread->exit_code) send_thread_wakeup( thread, 0, thread->exit_code );
+}
+
 /* kill a thread on the spot */
 void kill_thread( struct thread *thread, int violent_death )
 {
@@ -1685,7 +1709,11 @@ void kill_thread( struct thread *thread, int violent_death )
             violent_death = 0;
         }
         kill_console_processes( thread, 0 );
-        if (violent_death) held = hold_thread( thread );
+        if (violent_death)
+        {
+            send_thread_exit_code( thread );
+            held = hold_thread( thread );
+        }
         abandon_mutexes( thread );
     }
     signal_sync( thread->sync );
@@ -1734,9 +1762,22 @@ void end_thread( struct thread *thread )
         while (thread->wait) end_wait( thread, STATUS_THREAD_IS_TERMINATING );
         send_thread_wakeup( thread, 0, thread->exit_code );
     }
-    else if (!send_thread_signal( thread, SIGQUIT )) kill_thread( thread, 0 );
+    else
+    {
+        send_thread_exit_code( thread );
+        if (!send_thread_signal( thread, SIGQUIT )) kill_thread( thread, 0 );
+    }
     release_held_thread( held );
     release_object( thread );
+}
+
+/* refuse a request of the current thread if it has been killed, and the request
+ * would end or suspend the threads that remain in its own process */
+int refuse_ending_thread( struct process *process )
+{
+    if (current->state != ENDING || current->process != process) return 0;
+    set_error( STATUS_THREAD_IS_TERMINATING );
+    return 1;
 }
 
 /* copy parts of a context structure */
@@ -1930,6 +1971,11 @@ DECL_HANDLER(terminate_thread)
 
     if ((thread = get_thread_from_handle( req->handle, THREAD_TERMINATE )))
     {
+        if (thread != current && refuse_ending_thread( thread->process ))
+        {
+            release_object( thread );
+            return;
+        }
         /* an ending thread keeps the exit code of its first termination */
         if (thread->state != ENDING) thread->exit_code = req->exit_code;
         if (thread != current) end_thread( thread );
@@ -2032,7 +2078,7 @@ DECL_HANDLER(suspend_thread)
     if ((thread = get_thread_from_handle( req->handle, THREAD_SUSPEND_RESUME )))
     {
         if (thread->state != RUNNING) set_error( STATUS_ACCESS_DENIED );
-        else reply->count = suspend_thread( thread );
+        else if (!refuse_ending_thread( thread->process )) reply->count = suspend_thread( thread );
         release_object( thread );
     }
 }
@@ -2243,6 +2289,9 @@ DECL_HANDLER(queue_apc)
         break;
     case APC_VIRTUAL_QUERY:
         process = get_process_from_handle( req->handle, PROCESS_QUERY_LIMITED_INFORMATION );
+        break;
+    case APC_VIRTUAL_WRITE:
+        process = get_process_from_handle( req->handle, PROCESS_VM_WRITE );
         break;
     case APC_MAP_VIEW:
     case APC_MAP_VIEW_EX:

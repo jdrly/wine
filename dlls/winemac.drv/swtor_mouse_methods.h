@@ -312,7 +312,7 @@
         int x, y;
 
         if (swtor_mouse_take(&swtor_mouse, queue, swtor_mouse_seconds(), &target, &x, &y))
-            macdrv_send_mouse_input(target.window, MOUSEEVENTF_MOVE_NOCOALESCE, x, y, 0, target.time, NULL);
+            macdrv_send_mouse_input(target.window, MOUSEEVENTF_MOVE_NOCOALESCE, x, y, 0, target.time, false, NULL);
     }
 
     /* macdrv_get_cursor_position on the calling thread. Quartz's y axis points down from the top of

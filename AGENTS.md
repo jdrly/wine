@@ -9,9 +9,9 @@ No app installs the fifth yet, nor the sixth, which is for SWTOR on Mac. Beside 
 it builds a module the engine doesn't have, `gw2steamclient.dll` and `.so`, which connects GW2 to the
 player's macOS Steam (`docs/gw2/adr/0037`). My app doesn't install it yet. Up to
 2026-11-27 there was a `win32u.so` as well (`docs/gw2/adr/0024`). The branch starts at athei/wine
-`5f1357d9069` (wine-12.0-rc3-185), the commit Mach9 0.9.0's engine was built from, which
-`.depot/workflows/gw2.yml` names as `BASE_COMMIT`. My earlier bases were `ba2c1c0c41e`
-(Mach9 0.8.1), `af7a71d3524` (Mach9 0.7.0), `501796b0ed1` (Mach9 0.4.0) and `53def89293a` (Mach9 0.3.1).
+`c8d00efb0e1` (wine-12.0-rc3-240), the commit Mach9 0.9.2's engine was built from, which
+`.depot/workflows/gw2.yml` names as `BASE_COMMIT`. My earlier bases were `5f1357d9069` (Mach9 0.9.0),
+`ba2c1c0c41e` (Mach9 0.8.1), `af7a71d3524` (Mach9 0.7.0), `501796b0ed1` (Mach9 0.4.0) and `53def89293a` (Mach9 0.3.1).
 
 - Nothing goes to athei's repositories or to WineHQ: no pull request, issue, comment or mail from
   this fork's work. The changes here are AI-written. A finding upstream should hear about goes to

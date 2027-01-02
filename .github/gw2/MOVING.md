@@ -19,15 +19,17 @@ read its version string, as the workflow's "Stage" step does with my build:
 strings -a wine/lib/wine/aarch64-unix/ntdll.so | grep -oE 'wine-[0-9]+\.[0-9]+(-rc[0-9]+)?-[0-9]+-g[0-9a-f]+'
 ```
 
-`wine-12.0-rc3-185-g5f1357d9069` means athei/wine `5f1357d9069`.
+`wine-12.0-rc3-240-gc8d00efb0e` means athei/wine `c8d00efb0e1`.
 Since Mach9 0.8.0 the installed Wine tree lives at `wine/wine.app/Contents/SharedSupport/wine`
 with `wine/bin`, `wine/lib` and `wine/share` as symlinks into it, so selective `tar -xf`
 extracts `wine/wine.app/Contents/SharedSupport/wine/lib/wine/...` with `--strip-components 5`.
 
 Then read `SERVER_PROTOCOL_VERSION` in that commit's `include/wine/server_protocol.h`. A release on
 the same Wine version can still change it: 0.4.0 is on 11.21 like 0.3.1, and went from 972 to 973
-with two requests of athei's. My files from the old base can't talk to the new wineserver then, so
-the app has to move the engine and my files in one step.
+with two requests of athei's. 0.9.2 is on 12.0-rc3 like 0.9.0, and went from 1001 to 1003. My files
+from the old base can't talk to the new wineserver then, so the app has to move the engine and my files
+in one step. Nothing checks the same for `winemac.so` and the engine's `win32u.so`: 0.9.2 added a field
+to `struct client_surface`, which both use, and kept `WINE_GDI_DRIVER_VERSION`.
 
 ## 2. What the new base already has
 
@@ -60,7 +62,7 @@ first table of `UPSTREAM.md` as the list of hooks to carry over. Then each of th
   which reach the file through its debug map; check them against the release run.
 - The rows of `series-topics` in `docs/gw2/SERIES.md`: Lint reads them against the new `BASE_COMMIT`, and
   wants a row for each of my commits since it.
-- `core.abbrev 11` in `wine.zsh`: the number of hex digits after `-g` in the string of step 1.
+- `core.abbrev 10` in `wine.zsh`: the number of hex digits after `-g` in the string of step 1.
 - The comment on FreeType in the build job's step "Install Homebrew's bison, freetype, gnutls and
   SDL": the version in Mach9's new release run. The build takes whatever Homebrew has and names it
   in `VERSION`.
@@ -78,12 +80,16 @@ first table of `UPSTREAM.md` as the list of hooks to carry over. Then each of th
 - The tests that have to fail under the engine's own file, on a bug my file fixes: `engine_bugs` in
   `tests/gw2/matrix.zsh`, and the tests in `winemac.zsh`, `ntdll.zsh`, `mmdevapi.zsh`, `d3dx9.zsh`, `dwrite.zsh`, `kernel32.zsh` and `steamclient.zsh` beside it
   that run a program under the tree `engine` and expect it to fail. For every fix the
-  new base has, that run passes now, so it goes. At 0.4.0 that was modeset.exe (#159) and attach.exe (#174), at 0.9.0 mutexall.exe (#44) and putback.exe (#219). A step left
+  new base has, that run passes now, so it goes. At 0.4.0 that was modeset.exe (#159) and attach.exe (#174), at 0.9.0 mutexall.exe (#44) and putback.exe (#219), and at 0.9.2 none. A step left
   testing only code the new base has goes too: both steps, with their programs, went in #323.
 - Hooks that applied without a conflict into code athei changed. Read his diff of every file in
   the first table of `UPSTREAM.md`. At 0.4.0 his remote layers became views a client surface can be
   ordered under, so `WINE_MACDRV_VIEW`'s serial had to change with them too (the switch is gone
-  since #374).
+  since #374). At 0.9.2 two calls no longer matched: his new `put_back_auto_event()` called
+  `signal_all()` without the count I give it, and `swtor_mouse_methods.h`, a file of mine, called
+  `macdrv_send_mouse_input()` without his new `posted`.
+- Test programs that do what the new engine refuses. At 0.9.2 `putback.exe` named one event twice in a
+  wait-all, and both files fail that now, as Windows does.
 
 ## 3b. The pull request of a rebase
 
@@ -101,10 +107,10 @@ replay it too: athei's old commits and mine on them. The next move takes only my
 one, oldest first, and cherry-picks them onto the new commit:
 
 ```zsh
-git rev-list --reverse --no-merges 5f1357d9069..gw2-on-mac ^c158b159626
+git rev-list --reverse --no-merges c8d00efb0e1..gw2-on-mac ^eda3ccf7470
 ```
 
-`5f1357d9069` is the base of 0.9.0 and `c158b159626` the tip of the 0.8.1 line, which reaches the
+`c8d00efb0e1` is the base of 0.9.2 and `eda3ccf7470` the tip of the 0.9.0 line, which reaches the
 older lines too. A later move of this kind puts its own two in their place.
 
 Since 2026-11-26 the series replaces this command: [`docs/gw2/SERIES.md`](../../docs/gw2/SERIES.md)
@@ -154,7 +160,7 @@ Since 2026-12-25 it is Depot's `depot-macos-27` with Xcode 27.2, and the structu
 GitHub had no xcode-27 runner for me ([ADR 0040](../../docs/gw2/adr/0040-ci-runs-on-depot-macos-27.md)).
 A run of GitHub's copy, `gh workflow run gw2.yml --repo jdrly/wine --ref <branch>`, is on the engine's
 runner, xcode-27, and gets the strict gate when `XCODE_VERSION` is the engine's too. It was for 0.8.1.
-Mach9 0.9.0 was built with Xcode 27.3's release candidate, so both get the structural gate now.
+Mach9 0.9.0 and 0.9.2 were built with Xcode 27.3's release candidate, so both get the structural gate now.
 
 Until 2026-11-12 it ran on macos-26 with Xcode 26.6, and my build of the engine's commit was the
 engine's ntdll.so and winemac.so byte for byte in the header, every section of every loaded

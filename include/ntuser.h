@@ -126,6 +126,7 @@ struct ntuser_thread_info
     UINT           dpi_context;       /* DPI awareness context */
     UINT64         client_imm;        /* client IMM thread info */
     UINT64         wmchar_data;       /* client data for WM_CHAR mappings */
+    UINT           ime_open;          /* last IME open status from the user driver */
 };
 
 #ifndef WINE_UNIX_LIB
@@ -646,6 +647,7 @@ enum wine_internal_message
     WM_WINE_SETPIXELFORMAT,
     WM_WINE_SURFACE_SHARE,
     WM_WINE_SURFACE_FLUSH,
+    WM_WINE_UPDATEFRAME,
     WM_WINE_FIRST_DRIVER_MSG = 0x80001000,  /* range of messages reserved for the USER driver */
     WM_WINE_CLIPCURSOR = 0x80001ff0, /* internal driver notification messages */
     WM_WINE_SETCURSOR,

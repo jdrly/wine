@@ -144,6 +144,7 @@ struct thread_data
     void        *abort_jmp;         /* setjmp buffer abort_thread() returns to instead of ending the thread */
     BOOL         aborted;           /* the thread was killed and ends when its unix call returns */
     BOOL         crashed;           /* the unix side crashed in the thread, see crash_thread() */
+    BOOL         has_server_pipes;  /* the server has the pipes of the thread */
     enum killed_in killed_in;
     BOOL         async_io;          /* the thread has started asynchronous I/O */
     void        *stack;             /* stacks from NtCreateThreadEx(), the TEB can name others later */
@@ -267,6 +268,7 @@ extern const WCHAR system_dir[];
 extern unsigned int supported_machines_count;
 extern USHORT supported_machines[8];
 extern BOOL process_exiting;
+extern int process_exit_code;
 extern HANDLE keyed_event;
 extern int inproc_device_fd;
 extern timeout_t server_start_time;
@@ -310,6 +312,7 @@ extern int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *u
 extern int wine_server_receive_fd( obj_handle_t *handle );
 extern void process_exit_wrapper( int status ) DECLSPEC_NORETURN;
 extern void server_linger_at_exit(void);
+extern int server_get_exit_code( struct thread_data *data );
 extern void server_init_process( struct thread_data *data );
 extern void server_init_process_done(void);
 extern void server_init_thread( struct thread_data *data );
@@ -379,6 +382,12 @@ extern NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_
 extern void virtual_map_user_shared_data(void);
 extern void virtual_init_user_shared_data(void);
 extern NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, void *stack );
+extern NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags, BOOL foreign );
+extern SIZE_T virtual_enter_foreign_call( void *addr, SIZE_T size, BOOL self, sigset_t *sigset );
+extern void virtual_leave_foreign_call( SIZE_T code_size, UINT id, void *addr, ULONG arg0, ULONG arg1, sigset_t *sigset );
+extern NTSTATUS virtual_query_foreign( const void *addr, MEMORY_BASIC_INFORMATION *info );
+extern SIZE_T virtual_get_writable_size( void *addr, SIZE_T size, BOOL *notify );
+extern void virtual_finish_foreign_write( void *addr, SIZE_T size );
 extern unsigned int virtual_locked_server_call( void *req_ptr );
 extern ssize_t virtual_locked_read( int fd, void *addr, size_t size );
 extern ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset );

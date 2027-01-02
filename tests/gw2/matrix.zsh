@@ -268,7 +268,7 @@ collect
 fi
 
 # 3b. jdrly/gw2-on-mac#219: putback under mine with WINE_HEAT_WAKE=<mode>, which has to pass. After
-# block 3, not beside it: each run has two busy threads.
+# block 3, not beside it: each run has three busy threads.
 putback() {
   local m=$1
   env -u WINE_HEAT_COUNT -u WINE_HEAT_LOG WINE_HEAT_EXE=putback.exe WINE_HEAT_WAKE=$m GW2_TEST_SECONDS=300 \
@@ -459,7 +459,7 @@ other_fex=$work/fexid/${mine:t}
 named=$(python3 -I - "$other_fex/lib/wine/aarch64-windows" <<'EOF'
 import os, struct, sys
 d = os.path.realpath(sys.argv[1])
-old = bytes.fromhex("bc548dc77900b1944c4c44205044422e")  # heatprof.h's HEAT_FEX_PIN_GUID
+old = bytes.fromhex("cf745887598b21454c4c44205044422e")  # heatprof.h's HEAT_FEX_PIN_GUID
 new = bytes([old[0] ^ 0xff]) + old[1:]
 done, out = set(), None
 for name in ("xtajit64.dll", "libarm64ecfex.dll"):

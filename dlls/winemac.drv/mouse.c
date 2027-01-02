@@ -125,11 +125,28 @@ static const CFStringRef cocoa_cursor_names[] =
  *              macdrv_send_mouse_input
  *
  * Send mouse input directly to win32u.
+ *
+ * While a GCMouse is present, its frames bring the raw motion of hardware
+ * events.  A posted move has no such frame, so the server takes its raw motion
+ * from the cursor.  Buttons and the wheel are never passed as posted: their
+ * position can differ from the server's cursor without any motion, after a warp
+ * or before a move is handled.
  */
 void macdrv_send_mouse_input(HWND hwnd, UINT flags, int x, int y,
-                             DWORD mouse_data, unsigned long time, const struct raw_mouse *raw)
+                             DWORD mouse_data, unsigned long time, bool posted,
+                             const struct raw_mouse *raw)
 {
+    static const INPUT flush = { .type = INPUT_MOUSE, .mi.dwFlags = MOUSEEVENTF_MOVE_NOCOALESCE };
+    UINT send_flags = macdrv_gcmouse_input_active() ? SEND_HWMSG_RAWINPUT : 0;
     INPUT input;
+
+    if (send_flags && posted)
+    {
+        /* win32u sends the frames it holds with the flags of the next event:
+           without the flag the server would drop them. */
+        NtUserSendHardwareInput(NULL, SEND_HWMSG_RAWINPUT, &flush, 0);
+        send_flags = 0;
+    }
 
     /* GW2 on Mac (docs/gw2/adr/0035): a click or scroll during mouse-look is where the Windows cursor
        is, and the Mac's stands still somewhere else */
@@ -149,8 +166,7 @@ void macdrv_send_mouse_input(HWND hwnd, UINT flags, int x, int y,
     input.mi.time           = time;
     input.mi.dwExtraInfo    = 0;
 
-    NtUserSendHardwareInput(hwnd, macdrv_gcmouse_input_active() ? SEND_HWMSG_RAWINPUT : 0,
-                            &input, (LPARAM)raw);
+    NtUserSendHardwareInput(hwnd, send_flags, &input, (LPARAM)raw);
 }
 
 

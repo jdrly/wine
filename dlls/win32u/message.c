@@ -2225,6 +2225,10 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
     case WM_WINE_IME_NOTIFY:
     {
         HWND ime_hwnd = get_default_ime_window( hwnd );
+
+        /* keep the status for the input contexts that aren't active now */
+        if (wparam == IMN_WINE_SET_OPEN_STATUS) get_user_thread_info()->client_info->ime_open = !!lparam;
+
         if (!ime_hwnd || ime_hwnd == NtUserGetParent( hwnd )) return 0;
         return send_message( ime_hwnd, WM_IME_NOTIFY, wparam, lparam );
     }
@@ -2285,6 +2289,9 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
         return share_window_surface( hwnd, wparam );
     case WM_WINE_SURFACE_FLUSH:
         flush_shared_window_surface( hwnd, wparam, lparam );
+        return 0;
+    case WM_WINE_UPDATEFRAME:
+        update_window_frame( hwnd );
         return 0;
     case WM_WINE_TRACKMOUSEEVENT:
     {

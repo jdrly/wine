@@ -814,6 +814,102 @@ static void test_terminate_in_unix_call(void)
     HeapFree( GetProcessHeap(), 0, unix_started );
 }
 
+static DWORD WINAPI spin_proc( void *arg )
+{
+    for (;;) YieldProcessor();
+    return 0;
+}
+
+static LONG terminate_twice_ready;
+
+/* arg is the thread to end before the process, if any */
+static DWORD WINAPI terminate_twice_proc( void *arg )
+{
+    InterlockedIncrement( &terminate_twice_ready );
+    while (ReadNoFence( &terminate_twice_ready ) < 2) YieldProcessor();
+    if (arg) NtTerminateThread( arg, 0x41 );
+    NtTerminateProcess( GetCurrentProcess(), 0x42 );
+    return 0;
+}
+
+/* another process, or the job of the process, ends it */
+static void terminate_outside_subprocess( const char *mode, const char *exe )
+{
+    STARTUPINFOA si = { sizeof(si) };
+    PROCESS_INFORMATION pi;
+    char cmdline[MAX_PATH + 50];
+    HANDLE thread, job;
+    BOOL ret;
+
+    /* a thread that is in no wait, the other thread is in one or in a server call */
+    thread = CreateThread( NULL, 0, spin_proc, NULL, 0, NULL );
+    if (!strcmp( mode, "job" ))
+    {
+        job = CreateJobObjectW( NULL, NULL );
+        ret = AssignProcessToJobObject( job, GetCurrentProcess() ) && TerminateJobObject( job, 0x42 );
+    }
+    else
+    {
+        sprintf( cmdline, "\"%s\" thread terminate_other %lu", exe, GetCurrentProcessId() );
+        ret = CreateProcessA( NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi );
+    }
+    if (thread && ret) Sleep( 10000 );
+    NtTerminateProcess( GetCurrentProcess(), 1 );
+}
+
+static void terminate_other_subprocess( DWORD pid )
+{
+    HANDLE process = OpenProcess( PROCESS_TERMINATE, FALSE, pid );
+
+    TerminateProcess( process, 0x42 );
+}
+
+static void terminate_twice_subprocess( const char *mode )
+{
+    BOOL end_both = !strcmp( mode, "thread" );
+    HANDLE thread, self = NULL;
+
+    if (end_both) self = OpenThread( THREAD_TERMINATE, FALSE, GetCurrentThreadId() );
+    thread = CreateThread( NULL, 0, terminate_twice_proc, self, 0, NULL );
+    if (!thread || (end_both && !self)) NtTerminateProcess( GetCurrentProcess(), 1 );
+    terminate_twice_proc( strcmp( mode, "process" ) ? thread : NULL );
+}
+
+/* The unix process has the exit code too when two threads end it, or each other, at the same moment, or
+ * when one ends the thread that is ending the process. That is the exit code of the ended thread then, if
+ * it still ends the process. The same goes for a process that is ended from outside. */
+static void test_terminate_twice( const char *mode )
+{
+    char * (CDECL *pwine_get_unix_file_name)( const WCHAR * );
+    WCHAR loader[MAX_PATH], exe[MAX_PATH];
+    char *argv[] = { NULL, NULL, (char *)"thread", (char *)"terminate_twice", (char *)mode, NULL };
+    NTSTATUS status;
+    unsigned int i;
+
+    p__wine_unix_spawnvp = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "__wine_unix_spawnvp" );
+    pwine_get_unix_file_name = (void *)GetProcAddress( GetModuleHandleA( "kernel32.dll" ),
+                                                       "wine_get_unix_file_name" );
+    if (!p__wine_unix_spawnvp || !pwine_get_unix_file_name ||
+        !GetEnvironmentVariableW( L"WINELOADER", loader, ARRAY_SIZE(loader) ))
+    {
+        win_skip( "no unix calls\n" );
+        return;
+    }
+
+    GetModuleFileNameW( NULL, exe, ARRAY_SIZE(exe) );
+    argv[0] = pwine_get_unix_file_name( loader );
+    argv[1] = pwine_get_unix_file_name( exe );
+    ok( argv[0] && argv[1], "wine_get_unix_file_name failed\n" );
+    for (i = 0; argv[0] && argv[1] && i < 10; i++)
+    {
+        status = p__wine_unix_spawnvp( argv, TRUE );
+        ok( status == 0x42 || (status == 0x41 && !strcmp( mode, "ender" )),
+            "%s %u: got unix exit code %#lx\n", mode, i, status );
+    }
+    HeapFree( GetProcessHeap(), 0, argv[0] );
+    HeapFree( GetProcessHeap(), 0, argv[1] );
+}
+
 #endif
 
 START_TEST(thread)
@@ -854,6 +950,21 @@ START_TEST(thread)
         exit_in_call_subprocess( argv[3], argv[4] );
         return;
     }
+#ifdef __aarch64__
+    if (argc > 3 && !strcmp( argv[2], "terminate_twice" ))
+    {
+        if (!strcmp( argv[3], "other" ) || !strcmp( argv[3], "job" ))
+            terminate_outside_subprocess( argv[3], argv[0] );
+        else
+            terminate_twice_subprocess( argv[3] );
+        return;
+    }
+    if (argc > 3 && !strcmp( argv[2], "terminate_other" ))
+    {
+        terminate_other_subprocess( atoi( argv[3] ));
+        return;
+    }
+#endif
 
     test_dbg_hidden_thread_creation();
     test_unique_teb();
@@ -866,5 +977,10 @@ START_TEST(thread)
     test_skip_thread_attach();
 #ifdef __aarch64__
     test_terminate_in_unix_call();
+    test_terminate_twice( "process" );
+    test_terminate_twice( "thread" );
+    test_terminate_twice( "ender" );
+    test_terminate_twice( "other" );
+    test_terminate_twice( "job" );
 #endif
 }

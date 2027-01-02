@@ -1162,6 +1162,7 @@ static void macdrv_client_surface_detach(struct client_surface *client)
             if (data->client_view == surface->cocoa_view)
             {
                 data->client_view = NULL;
+                data->client_surface = NULL;
                 toplevel_view = !!data->cocoa_window;
             }
             release_win_data(data);
@@ -1380,6 +1381,9 @@ static void update_client_view_hidden(HWND hwnd, struct macdrv_client_surface *s
 /* client surfaces created through macdrv_functions, guarded by the window data lock */
 static unsigned int d3dmetal_surface_count;
 
+/* whether the process ever created a Vulkan surface, guarded by the window data lock */
+bool has_vulkan_client_surface;
+
 struct d3dmetal_surface_list
 {
     unsigned int count;
@@ -1552,6 +1556,7 @@ static WineContentView *find_client_view_above(HWND hwnd, HWND toplevel, HWND *a
 #define MAX_CLIENT_OVERLAY_RECTS 32
 
 static struct macdrv_client_surface *get_d3dmetal_client_view_surface(const struct macdrv_win_data *data);
+static bool is_d3dmetal_client_view_presenting(struct macdrv_win_data *data);
 
 struct overlay_window
 {
@@ -1563,7 +1568,7 @@ struct overlay_window
     RECT         view_rect;         /* frame of the client view, if the window has one */
     HRGN         region;            /* window region there, if the window has one */
     bool         client_view;
-    bool         presenting;        /* is_d3dmetal_client_view_presenting */
+    bool         presenting;        /* the client view shows frames of DXMT, mtld3d or Vulkan */
 };
 
 struct overlay_window_list
@@ -1580,8 +1585,10 @@ static void collect_overlay_window(const void *key, const void *value, void *con
 
     window->chain[0] = data->hwnd;
     window->client_view = !!data->client_view;
-    if ((window->presenting = is_d3dmetal_client_view_presenting(data)))
-        window->view_rect = get_d3dmetal_client_view_surface(data)->view_rect;
+    /* the last frame of a Vulkan surface shows until a flush hides the view, also without a swapchain */
+    window->presenting = is_d3dmetal_client_view_presenting(data) ||
+                         (data->client_view && data->client_surface->vulkan && data->client_surface->presented);
+    if (window->presenting) window->view_rect = data->client_surface->view_rect;
 }
 
 /* Get the window rect and the client rect of a window in its toplevel's
@@ -1700,7 +1707,7 @@ static void set_client_overlay(struct macdrv_win_data *data, const CGRect *rects
 }
 
 /* The window order of the toplevel, listed on its first use: a toplevel with
- * one client view of DXMT or mtld3d and no other child windows compares no
+ * one presenting client view and no other child windows compares no
  * windows on its moves and makes no server call for them. */
 static const struct window_order *use_window_order(struct window_order *order, HWND toplevel)
 {
@@ -1717,9 +1724,9 @@ static const struct window_order *use_window_order(struct window_order *order, H
  * children, and those of a window with WS_CLIPSIBLINGS leave out its
  * siblings above it, and so do those of its descendants, as the server
  * clips visible regions: not for windows with WS_EX_TRANSPARENT, and only
- * within window regions. Find those parts of the client views of DXMT and
- * mtld3d, less any client view above them, for the window surface to show
- * there above the client views. Do it for the toplevel of hwnd, which may
+ * within window regions. Find those parts of the client views of DXMT,
+ * mtld3d and Vulkan, less any client view above them, for the window surface
+ * to show there above the client views. Do it for the toplevel of hwnd, which may
  * not have painted its new place yet if unpainted is set. The window data
  * lock must not be held.
  */
@@ -1728,17 +1735,17 @@ static void update_client_overlay(HWND hwnd, bool unpainted)
     struct overlay_window_list list = {0};
     struct window_order order = {.list = NULL};
     struct overlay_window *window, *view, *other, *ancestor;
-    unsigned int i, j, k, surfaces, count, serial, rect_count = 0;
+    unsigned int i, j, k, count, serial, rect_count = 0;
     struct macdrv_win_data *data;
     HRGN region, part, rgn;
     RGNDATA *region_data;
     const CGRect *rects = NULL;
-    bool presenting = false;
+    bool surfaces, presenting = false;
     HWND toplevel, chain[32];
     unsigned int chain_count = 0;
 
     pthread_mutex_lock(&win_data_mutex);
-    surfaces = d3dmetal_surface_count;
+    surfaces = d3dmetal_surface_count || has_vulkan_client_surface;
     pthread_mutex_unlock(&win_data_mutex);
     if (!surfaces || !(toplevel = NtUserGetAncestor(hwnd, GA_ROOT))) return;
 
@@ -1791,7 +1798,7 @@ static void update_client_overlay(HWND hwnd, bool unpainted)
         count++;
     }
 
-    /* the client view of DXMT or mtld3d has the frame of its surface */
+    /* a client view that presents has the frame of its surface */
     pthread_mutex_lock(&win_data_mutex);
     for (i = 0; i < count; i++)
     {
@@ -1915,7 +1922,7 @@ static void update_client_overlay(HWND hwnd, bool unpainted)
  *
  * Show the rects of the client overlay that waited for a flush to paint
  * them once one has painted into them. A flush comes for each frame while a
- * child window above a client view of DXMT or mtld3d repaints, as for
+ * child window above a client view that presents repaints, as for
  * an edit control that the game redraws, so this does nothing else. The
  * caller holds the window data.
  */
@@ -1961,7 +1968,7 @@ static void update_client_overlays(void)
     unsigned int i;
 
     pthread_mutex_lock(&win_data_mutex);
-    if (d3dmetal_surface_count && win_datas)
+    if ((d3dmetal_surface_count || has_vulkan_client_surface) && win_datas)
         CFDictionaryApplyFunction(win_datas, collect_overlay_toplevel, &toplevels);
     pthread_mutex_unlock(&win_data_mutex);
 
@@ -2023,6 +2030,7 @@ static bool show_client_view(struct macdrv_client_surface *surface, struct macdr
     if (data->client_view) macdrv_set_view_hidden(data->client_view, TRUE);
     macdrv_set_view_hidden(surface->cocoa_view, surface->hidden);
     data->client_view = surface->cocoa_view;
+    data->client_surface = surface;
     return true;
 }
 
@@ -2131,10 +2139,11 @@ static void macdrv_client_surface_present(struct client_surface *client, HDC hdc
      * once that surface's device has drawn a frame, to show the view again or
      * to size it. So every present but the first comes with a frame, and the
      * first one counts only if it had to show the view. DXMT marks its frames
-     * through CLIENT_SURFACE_PRESENTED instead. The window data lock guards
-     * present_count and presented. */
+     * through CLIENT_SURFACE_PRESENTED instead. A Vulkan surface counts from
+     * its first vkQueuePresentKHR on, also if that one failed. The window data
+     * lock guards present_count and presented. */
     shown = show_client_view(surface, data);
-    if (surface->present_count++ || shown) surface->presented = true;
+    if (surface->present_count++ || shown || surface->vulkan) surface->presented = true;
     /* a view that starts to show frames goes into the client overlay */
     update = surface->presented && (shown || !presented);
     release_win_data(data);
@@ -4102,11 +4111,29 @@ static struct dxmt_win_data *dxmt_get_win_data(HWND hwnd)
  * cover what the window draws with GDI before. The caller holds the window
  * data.
  */
-bool is_d3dmetal_client_view_presenting(struct macdrv_win_data *data)
+static bool is_d3dmetal_client_view_presenting(struct macdrv_win_data *data)
 {
     struct macdrv_client_surface *surface = get_d3dmetal_client_view_surface(data);
 
     return surface && surface->presented && macdrv_view_has_metal_view(data->client_view);
+}
+
+/***********************************************************************
+ *              is_client_view_presenting
+ *
+ * Whether the window's client view shows frames that a window surface flush
+ * must not hide: those of DXMT or mtld3d, or of a Vulkan surface that has
+ * presented and still has a swapchain. There is no time limit, since a
+ * program may present only when its picture changes. A window drawn through
+ * UpdateLayeredWindow shows its bitmap instead of Vulkan's frames. The caller
+ * holds the window data.
+ */
+bool is_client_view_presenting(struct macdrv_win_data *data)
+{
+    struct macdrv_client_surface *surface = data->client_surface;
+
+    if (data->client_view && surface->presented && surface->client.swapchains && !data->ulw_layered) return true;
+    return is_d3dmetal_client_view_presenting(data);
 }
 
 /* The client surface created through macdrv_functions whose cocoa view is

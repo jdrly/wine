@@ -1099,6 +1099,14 @@ static void contexts_to_server( struct context_data server_contexts[2], CONTEXT 
     if (native_context)
     {
         context_to_server( &server_contexts[count++], native_machine, native_context, native_machine );
+#ifdef __aarch64__
+        /* contexts from RtlCaptureContext() and of x64 code come without x18 */
+        if (!(server_contexts[0].flags & SERVER_CTX_TLS))
+        {
+            server_contexts[0].flags |= SERVER_CTX_TLS;
+            server_contexts[0].tls.arm64_x18 = (ULONG_PTR)NtCurrentTeb();
+        }
+#endif
         if (wow_context) context_to_server( &server_contexts[count++], main_image_info.Machine,
                                             wow_context, main_image_info.Machine );
         else if (native_machine != main_image_info.Machine)
@@ -1645,7 +1653,9 @@ NTSTATUS WINAPI PsCreateSystemThread( HANDLE *handle, ACCESS_MASK access, OBJECT
  */
 void abort_thread( int status )
 {
+    static int last_killed_code;
     struct thread_data *data = get_thread_data();
+    int exit_code;
 
     pthread_sigmask( SIG_BLOCK, &server_block_set, NULL );
 #ifdef __APPLE__
@@ -1655,7 +1665,17 @@ void abort_thread( int status )
     if (data->aborted) end_killed_thread( data, status );
     /* also for the last thread: other processes may share the objects */
     msync_abort_thread( data );
-    if (!is_macos_main_thread() && InterlockedDecrement( &nb_threads ) <= 0) abort_process( status );
+    /* a signal and a closed pipe have no exit code */
+    exit_code = status ? status : server_get_exit_code( data );
+    if (data->has_server_pipes) last_killed_code = exit_code;
+    if (!is_macos_main_thread() && InterlockedDecrement( &nb_threads ) <= 0)
+    {
+        if (!status) status = process_exit_code;
+        if (!status) status = exit_code;
+        /* the server can't leave the code for a thread that was still starting */
+        if (!status && !data->has_server_pipes) status = last_killed_code;
+        abort_process( status );
+    }
     /* An uninterrupted section blocks the signal that kills the thread, but
      * the server also closes the pipes of a thread it kills, without waiting
      * for a request in flight, and the server call of the section then ends

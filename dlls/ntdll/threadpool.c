@@ -98,6 +98,10 @@ struct timer_queue
 #define THREADPOOL_WORKER_TIMEOUT 60000
 #define MAXIMUM_WAITQUEUE_OBJECTS (MAXIMUM_WAIT_OBJECTS - 1)
 
+/* Lock order: the loader lock, as a DllMain can call any function here, then timerqueue.cs,
+ * waitqueue.cs or ioqueue.cs (never two of them), then the .cs of a pool, then the .cs of a group.
+ * A thread that holds the .cs of a group takes no other of them. */
+
 /* internal threadpool representation */
 struct threadpool
 {
@@ -195,12 +199,14 @@ struct threadpool_object
             HANDLE          handle;
             HANDLE          duped_handle;
             DWORD           flags;
+            ULONG           milliseconds; /* timeout of each wait without WT_EXECUTEONLYONCE */
             RTL_WAITORTIMERCALLBACKFUNC rtl_callback;
         } wait;
         struct
         {
             PTP_IO_CALLBACK callback;
-            /* locked via .pool->cs */
+            /* Locked via .pool->cs. Each operation that was started is in pending_count, or in skipped_count
+             * when its callback was cancelled, until its completion arrives. */
             unsigned int    pending_count, skipped_count, completion_count, completion_max;
             BOOL            shutting_down;
             struct io_completion *completions;
@@ -300,6 +306,7 @@ struct waitqueue_bucket
     LONG                    objcount;
     struct list             reserved;
     struct list             waiting;
+    struct list             expired;    /* timed out, callback to be run by the wait thread */
     HANDLE                  update_event;
     BOOL                    alertable;
 };
@@ -373,8 +380,9 @@ static inline struct threadpool_instance *impl_from_TP_CALLBACK_INSTANCE( TP_CAL
 static void CALLBACK threadpool_worker_proc( void *param );
 static void tp_object_submit( struct threadpool_object *object, BOOL signaled );
 static void tp_object_execute( struct threadpool_object *object, BOOL wait_thread );
+static void tp_object_drop_callback( struct threadpool_object *object );
 static void tp_object_prepare_shutdown( struct threadpool_object *object );
-static BOOL tp_object_release( struct threadpool_object *object );
+static void tp_object_release( struct threadpool_object *object );
 static struct threadpool *default_threadpool = NULL;
 
 static BOOL array_reserve(void **elements, unsigned int *capacity, unsigned int count, unsigned int size)
@@ -1320,6 +1328,27 @@ static void tp_timerqueue_unlock( struct threadpool_object *timer )
 }
 
 /***********************************************************************
+ *           tp_wait_restart_timeout    (internal)
+ *
+ * Starts the timeout of a wait object without WT_EXECUTEONLYONCE again, when
+ * the object was signaled or the timeout has expired. waitqueue.cs has to be
+ * held.
+ */
+static void tp_wait_restart_timeout( struct threadpool_object *wait )
+{
+    LARGE_INTEGER now;
+
+    /* A timeout of zero expires only once, or the callback would run all the time. */
+    if (!wait->u.wait.milliseconds || wait->u.wait.milliseconds == INFINITE)
+    {
+        wait->u.wait.timeout = MAXLONGLONG;
+        return;
+    }
+    NtQuerySystemTime( &now );
+    wait->u.wait.timeout = now.QuadPart + (ULONGLONG)wait->u.wait.milliseconds * 10000;
+}
+
+/***********************************************************************
  *           waitqueue_thread_proc    (internal)
  */
 static void CALLBACK waitqueue_thread_proc( void *param )
@@ -1331,6 +1360,7 @@ static void CALLBACK waitqueue_thread_proc( void *param )
     struct threadpool_object *wait, *next;
     LARGE_INTEGER now, timeout;
     DWORD num_handles;
+    struct list *ptr;
     NTSTATUS status;
 
     TRACE( "starting wait queue thread\n" );
@@ -1349,41 +1379,70 @@ static void CALLBACK waitqueue_thread_proc( void *param )
         {
             assert( wait->type == TP_OBJECT_TYPE_WAIT );
             assert( wait->u.wait.wait_pending );
-            if (wait->u.wait.timeout <= now.QuadPart)
+            if (wait->u.wait.timeout > now.QuadPart) continue;
+
+            /* Wait object timed out. */
+            if ((wait->u.wait.flags & (WT_EXECUTEINWAITTHREAD | WT_EXECUTEINIOTHREAD)))
             {
-                /* Wait object timed out. */
-                if ((wait->u.wait.flags & WT_EXECUTEONLYONCE))
-                {
-                    list_remove( &wait->u.wait.wait_entry );
-                    list_add_tail( &bucket->reserved, &wait->u.wait.wait_entry );
-                    wait->u.wait.wait_pending = FALSE;
-                }
-                if ((wait->u.wait.flags & (WT_EXECUTEINWAITTHREAD | WT_EXECUTEINIOTHREAD)))
-                {
-                    InterlockedIncrement( &wait->refcount );
-                    wait->num_pending_callbacks++;
-                    RtlEnterCriticalSection( &wait->pool->cs );
-                    tp_object_execute( wait, TRUE );
-                    RtlLeaveCriticalSection( &wait->pool->cs );
-                    tp_object_release( wait );
-                }
-                else tp_object_submit( wait, FALSE );
+                list_remove( &wait->u.wait.wait_entry );
+                list_add_tail( &bucket->expired, &wait->u.wait.wait_entry );
+                continue;
+            }
+            if ((wait->u.wait.flags & WT_EXECUTEONLYONCE))
+            {
+                list_remove( &wait->u.wait.wait_entry );
+                list_add_tail( &bucket->reserved, &wait->u.wait.wait_entry );
+                wait->u.wait.wait_pending = FALSE;
+            }
+            else tp_wait_restart_timeout( wait );
+            tp_object_submit( wait, FALSE );
+        }
+
+        /* A callback runs without the lock, any wait object can be removed or changed meanwhile.
+         * Take the first entry each time, one that was removed or changed has left the list. */
+        while ((ptr = list_head( &bucket->expired )))
+        {
+            wait = LIST_ENTRY( ptr, struct threadpool_object, u.wait.wait_entry );
+            assert( wait->type == TP_OBJECT_TYPE_WAIT );
+            assert( wait->u.wait.wait_pending );
+            list_remove( &wait->u.wait.wait_entry );
+            if ((wait->u.wait.flags & WT_EXECUTEONLYONCE))
+            {
+                list_add_tail( &bucket->reserved, &wait->u.wait.wait_entry );
+                wait->u.wait.wait_pending = FALSE;
             }
             else
             {
-                if (wait->u.wait.timeout < timeout.QuadPart)
-                    timeout.QuadPart = wait->u.wait.timeout;
-
-                assert( num_handles < MAXIMUM_WAITQUEUE_OBJECTS );
-                InterlockedIncrement( &wait->refcount );
-                objects[num_handles] = wait;
-                /* NtWaitForMultipleObjects() fails if any invalid handles are passed, and one invalid handle
-                 * should not affect other waiting items. The calling app is allowed to close waitable timer
-                 * handles immediately after submission, so we need a duplicate for those in particular. */
-                handles[num_handles + 1] = wait->u.wait.duped_handle ? wait->u.wait.duped_handle : wait->u.wait.handle;
-                update_serials[num_handles] = wait->update_serial;
-                num_handles++;
+                list_add_tail( &bucket->waiting, &wait->u.wait.wait_entry );
+                tp_wait_restart_timeout( wait );
             }
+
+            InterlockedIncrement( &wait->refcount );
+            wait->num_pending_callbacks++;
+            RtlEnterCriticalSection( &wait->pool->cs );
+            tp_object_execute( wait, TRUE );
+            RtlLeaveCriticalSection( &wait->pool->cs );
+            tp_object_release( wait );
+        }
+
+        /* The lock is held from here on, so the handles match the list. When the timeout of one has
+         * expired meanwhile, the wait below ends at once. */
+        LIST_FOR_EACH_ENTRY( wait, &bucket->waiting, struct threadpool_object, u.wait.wait_entry )
+        {
+            assert( wait->type == TP_OBJECT_TYPE_WAIT );
+            assert( wait->u.wait.wait_pending );
+            if (wait->u.wait.timeout < timeout.QuadPart)
+                timeout.QuadPart = wait->u.wait.timeout;
+
+            assert( num_handles < MAXIMUM_WAITQUEUE_OBJECTS );
+            InterlockedIncrement( &wait->refcount );
+            objects[num_handles] = wait;
+            /* NtWaitForMultipleObjects() fails if any invalid handles are passed, and one invalid handle
+             * should not affect other waiting items. The calling app is allowed to close waitable timer
+             * handles immediately after submission, so we need a duplicate for those in particular. */
+            handles[num_handles + 1] = wait->u.wait.duped_handle ? wait->u.wait.duped_handle : wait->u.wait.handle;
+            update_serials[num_handles] = wait->update_serial;
+            num_handles++;
         }
 
         if (!bucket->objcount)
@@ -1422,6 +1481,7 @@ static void CALLBACK waitqueue_thread_proc( void *param )
                         list_add_tail( &bucket->reserved, &wait->u.wait.wait_entry );
                         wait->u.wait.wait_pending = FALSE;
                     }
+                    else tp_wait_restart_timeout( wait );
                     if ((wait->u.wait.flags & (WT_EXECUTEINWAITTHREAD | WT_EXECUTEINIOTHREAD)))
                     {
                         wait->u.wait.signaled++;
@@ -1501,6 +1561,7 @@ static void CALLBACK waitqueue_thread_proc( void *param )
     assert( bucket->objcount == 0 );
     assert( list_empty( &bucket->reserved ) );
     assert( list_empty( &bucket->waiting ) );
+    assert( list_empty( &bucket->expired ) );
     NtClose( bucket->update_event );
 
     RtlFreeHeap( GetProcessHeap(), 0, bucket );
@@ -1524,6 +1585,7 @@ static NTSTATUS tp_waitqueue_lock( struct threadpool_object *wait )
     wait->u.wait.timeout        = 0;
     wait->u.wait.handle         = NULL;
     wait->u.wait.duped_handle   = NULL;
+    wait->u.wait.milliseconds   = INFINITE;
 
     RtlEnterCriticalSection( &waitqueue.cs );
 
@@ -1553,6 +1615,7 @@ static NTSTATUS tp_waitqueue_lock( struct threadpool_object *wait )
     bucket->alertable = alertable;
     list_init( &bucket->reserved );
     list_init( &bucket->waiting );
+    list_init( &bucket->expired );
 
     status = NtCreateEvent( &bucket->update_event, EVENT_ALL_ACCESS,
                             NULL, SynchronizationEvent, FALSE );
@@ -1614,8 +1677,8 @@ static void CALLBACK ioqueue_thread_proc( void *param )
     struct threadpool_object *io;
     IO_STATUS_BLOCK iosb;
     ULONG_PTR key, value;
-    BOOL destroy, skip;
     NTSTATUS status;
+    BOOL destroy;
 
     TRACE( "starting I/O completion thread\n" );
     set_thread_name(L"wine_threadpool_ioqueue");
@@ -1629,59 +1692,44 @@ static void CALLBACK ioqueue_thread_proc( void *param )
             ERR("NtRemoveIoCompletion failed, status %#lx.\n", status);
         RtlEnterCriticalSection( &ioqueue.cs );
 
-        destroy = skip = FALSE;
         io = (struct threadpool_object *)key;
 
         TRACE( "io %p, iosb.Status %#lx.\n", io, iosb.Status );
 
-        if (io && (io->shutdown || io->u.io.shutting_down))
-        {
-            RtlEnterCriticalSection( &io->pool->cs );
-            if (!io->u.io.pending_count)
-            {
-                if (io->u.io.skipped_count)
-                    --io->u.io.skipped_count;
-
-                if (io->u.io.skipped_count)
-                    skip = TRUE;
-                else
-                    destroy = TRUE;
-            }
-            RtlLeaveCriticalSection( &io->pool->cs );
-            if (skip) continue;
-        }
-
-        if (destroy)
-        {
-            --ioqueue.objcount;
-            TRACE( "Releasing io %p.\n", io );
-            io->shutdown = TRUE;
-            tp_object_release( io );
-        }
-        else if (io)
+        if (io)
         {
             RtlEnterCriticalSection( &io->pool->cs );
 
-            TRACE( "pending_count %u.\n", io->u.io.pending_count );
+            TRACE( "pending_count %u, skipped_count %u.\n", io->u.io.pending_count, io->u.io.skipped_count );
 
             if (io->u.io.pending_count)
             {
                 --io->u.io.pending_count;
-                if (!array_reserve((void **)&io->u.io.completions, &io->u.io.completion_max,
+                if (array_reserve((void **)&io->u.io.completions, &io->u.io.completion_max,
                         io->u.io.completion_count + 1, sizeof(*io->u.io.completions)))
                 {
-                    ERR( "Failed to allocate memory.\n" );
-                    RtlLeaveCriticalSection( &io->pool->cs );
-                    continue;
+                    completion = &io->u.io.completions[io->u.io.completion_count++];
+                    completion->iosb = iosb;
+                    completion->cvalue = value;
+
+                    tp_object_submit( io, FALSE );
                 }
-
-                completion = &io->u.io.completions[io->u.io.completion_count++];
-                completion->iosb = iosb;
-                completion->cvalue = value;
-
-                tp_object_submit( io, FALSE );
+                else ERR( "Failed to allocate memory.\n" );
             }
+            else if (io->u.io.skipped_count) --io->u.io.skipped_count;
+
+            /* After the last completion of a released object only its callbacks are left, they have
+             * references of their own. */
+            destroy = io->u.io.shutting_down && !io->shutdown && !io->u.io.pending_count && !io->u.io.skipped_count;
             RtlLeaveCriticalSection( &io->pool->cs );
+
+            if (destroy)
+            {
+                --ioqueue.objcount;
+                TRACE( "Releasing io %p.\n", io );
+                io->shutdown = TRUE;
+                tp_object_release( io );
+            }
         }
 
         if (!ioqueue.objcount)
@@ -1796,14 +1844,16 @@ static NTSTATUS tp_threadpool_alloc( struct threadpool **out )
  *
  * Prepares the shutdown of a threadpool object and notifies all worker
  * threads to terminate (after all remaining work items have been
- * processed).
+ * processed). Callbacks that are submitted later do not run.
  */
 static void tp_threadpool_shutdown( struct threadpool *pool )
 {
     assert( pool != default_threadpool );
 
+    RtlEnterCriticalSection( &pool->cs );
     pool->shutdown = TRUE;
     RtlWakeAllConditionVariable( &pool->update_event );
+    RtlLeaveCriticalSection( &pool->cs );
 }
 
 /***********************************************************************
@@ -2037,9 +2087,6 @@ static void tp_object_initialize( struct threadpool_object *object, struct threa
             FIXME( "persistent threads not supported yet\n" );
     }
 
-    if (object->race_dll)
-        LdrAddRefDll( 0, object->race_dll );
-
     TRACE( "allocated object %p of type %u\n", object, object->type );
 
     /* For simple callbacks we have to run tp_object_submit before adding this object
@@ -2082,9 +2129,17 @@ static void tp_object_submit( struct threadpool_object *object, BOOL signaled )
     NTSTATUS status = STATUS_UNSUCCESSFUL;
 
     assert( !object->shutdown );
-    assert( !pool->shutdown );
 
     RtlEnterCriticalSection( &pool->cs );
+
+    /* The workers of a closed pool terminate when its queue is empty. */
+    if (pool->shutdown)
+    {
+        WARN( "pool %p is closed, dropping a callback of %p\n", pool, object );
+        tp_object_drop_callback( object );
+        RtlLeaveCriticalSection( &pool->cs );
+        return;
+    }
 
     /* Start new worker threads if required. */
     if (pool->num_busy_workers >= pool->num_workers &&
@@ -2110,6 +2165,33 @@ static void tp_object_submit( struct threadpool_object *object, BOOL signaled )
     RtlLeaveCriticalSection( &pool->cs );
 }
 
+static BOOL object_is_finished( struct threadpool_object *object, BOOL group )
+{
+    if (object->num_pending_callbacks)
+        return FALSE;
+    if (object->type == TP_OBJECT_TYPE_IO && object->u.io.pending_count)
+        return FALSE;
+
+    if (group)
+        return !object->num_running_callbacks;
+    else
+        return !object->num_associated_callbacks;
+}
+
+/***********************************************************************
+ *           tp_object_wake_waiters    (internal)
+ *
+ * Wakes the threads that wait for the callbacks of an object, if none is
+ * left. object->pool->cs has to be held.
+ */
+static void tp_object_wake_waiters( struct threadpool_object *object )
+{
+    if (object_is_finished( object, TRUE ))
+        RtlWakeAllConditionVariable( &object->group_finished_event );
+    if (object_is_finished( object, FALSE ))
+        RtlWakeAllConditionVariable( &object->finished_event );
+}
+
 /***********************************************************************
  *           tp_object_cancel    (internal)
  *
@@ -2126,6 +2208,8 @@ static void tp_object_cancel( struct threadpool_object *object )
         pending_callbacks = object->num_pending_callbacks;
         object->num_pending_callbacks = 0;
         list_remove( &object->pool_entry );
+        assert( pool->num_busy_workers );
+        pool->num_busy_workers--;
 
         if (object->type == TP_OBJECT_TYPE_WAIT)
             object->u.wait.signaled = 0;
@@ -2135,23 +2219,30 @@ static void tp_object_cancel( struct threadpool_object *object )
         object->u.io.skipped_count += object->u.io.pending_count;
         object->u.io.pending_count = 0;
     }
+    tp_object_wake_waiters( object );
     RtlLeaveCriticalSection( &pool->cs );
 
     while (pending_callbacks--)
         tp_object_release( object );
 }
 
-static BOOL object_is_finished( struct threadpool_object *object, BOOL group )
+/***********************************************************************
+ *           tp_object_drop_callback    (internal)
+ *
+ * Drops a callback that is not among the pending ones and will not run,
+ * object->pool->cs has to be held.
+ */
+static void tp_object_drop_callback( struct threadpool_object *object )
 {
-    if (object->num_pending_callbacks)
-        return FALSE;
-    if (object->type == TP_OBJECT_TYPE_IO && object->u.io.pending_count)
-        return FALSE;
+    if (object->type == TP_OBJECT_TYPE_IO)
+    {
+        assert( object->u.io.completion_count );
+        object->u.io.completion_count--;
+    }
+    /* Simple callbacks have no other chance to be shut down. */
+    else if (object->type == TP_OBJECT_TYPE_SIMPLE) object->shutdown = TRUE;
 
-    if (group)
-        return !object->num_running_callbacks;
-    else
-        return !object->num_associated_callbacks;
+    tp_object_wake_waiters( object );
 }
 
 /***********************************************************************
@@ -2218,10 +2309,10 @@ static void tp_wait_close_duped_handle( struct threadpool_object *wait )
  *
  * Releases a reference to a threadpool object.
  */
-static BOOL tp_object_release( struct threadpool_object *object )
+static void tp_object_release( struct threadpool_object *object )
 {
     if (InterlockedDecrement( &object->refcount ))
-        return FALSE;
+        return;
 
     TRACE( "destroying object %p of type %u\n", object, object->type );
 
@@ -2248,17 +2339,15 @@ static BOOL tp_object_release( struct threadpool_object *object )
 
     if (object->type == TP_OBJECT_TYPE_WAIT)
         tp_wait_close_duped_handle( object );
+    else if (object->type == TP_OBJECT_TYPE_IO)
+        RtlFreeHeap( GetProcessHeap(), 0, object->u.io.completions );
 
     tp_threadpool_unlock( object->pool );
-
-    if (object->race_dll)
-        LdrUnloadDll( object->race_dll );
 
     if (object->completed_event && object->completed_event != INVALID_HANDLE_VALUE)
         NtSetEvent( object->completed_event, NULL );
 
     RtlFreeHeap( GetProcessHeap(), 0, object );
-    return TRUE;
 }
 
 static struct list *threadpool_get_next_item( const struct threadpool *pool )
@@ -2452,6 +2541,8 @@ static void CALLBACK threadpool_worker_proc( void *param )
         while ((ptr = threadpool_get_next_item( pool )))
         {
             struct threadpool_object *object = LIST_ENTRY( ptr, struct threadpool_object, pool_entry );
+            HMODULE library = object->race_dll;
+
             assert( object->num_pending_callbacks > 0 );
 
             /* If further pending callbacks are queued, move the work item to
@@ -2460,12 +2551,29 @@ static void CALLBACK threadpool_worker_proc( void *param )
             if (object->num_pending_callbacks > 1)
                 tp_object_prio_queue( object );
 
-            tp_object_execute( object, FALSE );
+            /* This does not wait for the loader lock: a DllMain that holds it can wait for the callback. */
+            if (library && !loader_addref_module( library ))
+            {
+                WARN( "library %p is not loaded, dropping a callback of %p\n", library, object );
+                library = NULL;
+                object->num_pending_callbacks--;
+                if (object->type == TP_OBJECT_TYPE_WAIT && object->u.wait.signaled) object->u.wait.signaled--;
+                tp_object_drop_callback( object );
+            }
+            else tp_object_execute( object, FALSE );
+            tp_object_release( object );
+
+            /* The callback has ended for the threads that wait for it. One of them can hold the loader lock,
+             * which this thread needs to unload the library. */
+            if (library)
+            {
+                RtlLeaveCriticalSection( &pool->cs );
+                loader_release_module( library );
+                RtlEnterCriticalSection( &pool->cs );
+            }
 
             assert(pool->num_busy_workers);
             pool->num_busy_workers--;
-
-            tp_object_release( object );
         }
 
         /* Shutdown worker thread if requested. */
@@ -2688,9 +2796,11 @@ void WINAPI TpCancelAsyncIoOperation( TP_IO *io )
 
     RtlEnterCriticalSection( &this->pool->cs );
 
-    TRACE("pending_count %u.\n", this->u.io.pending_count);
+    TRACE("pending_count %u, skipped_count %u.\n", this->u.io.pending_count, this->u.io.skipped_count);
 
-    this->u.io.pending_count--;
+    /* TpWaitForIoCompletion() may have cancelled the callback since the operation was started. */
+    if (this->u.io.pending_count) this->u.io.pending_count--;
+    else if (this->u.io.skipped_count) this->u.io.skipped_count--;
     if (object_is_finished( this, TRUE ))
         RtlWakeAllConditionVariable( &this->group_finished_event );
     if (object_is_finished( this, FALSE ))
@@ -2890,7 +3000,7 @@ VOID WINAPI TpReleaseCleanupGroupMembers( TP_CLEANUP_GROUP *group, BOOL cancel_p
 
     RtlEnterCriticalSection( &this->cs );
 
-    /* Unset group, increase references, and mark objects for shutdown */
+    /* Unset group and increase references */
     LIST_FOR_EACH_ENTRY_SAFE( object, next, &this->members, struct threadpool_object, group_entry )
     {
         assert( object->group == this );
@@ -2907,7 +3017,6 @@ VOID WINAPI TpReleaseCleanupGroupMembers( TP_CLEANUP_GROUP *group, BOOL cancel_p
         }
 
         object->is_group_member = FALSE;
-        tp_object_prepare_shutdown( object );
     }
 
     /* Move members to a new temporary list */
@@ -2915,6 +3024,13 @@ VOID WINAPI TpReleaseCleanupGroupMembers( TP_CLEANUP_GROUP *group, BOOL cancel_p
     list_move_tail( &members, &this->members );
 
     RtlLeaveCriticalSection( &this->cs );
+
+    /* This takes the locks of the queues, which come before the lock of the group. An I/O object stays
+     * in its queue until its last completion arrives. */
+    LIST_FOR_EACH_ENTRY( object, &members, struct threadpool_object, group_entry )
+    {
+        if (object->type != TP_OBJECT_TYPE_IO) tp_object_prepare_shutdown( object );
+    }
 
     /* Cancel pending callbacks if requested */
     if (cancel_pending)
@@ -2928,12 +3044,18 @@ VOID WINAPI TpReleaseCleanupGroupMembers( TP_CLEANUP_GROUP *group, BOOL cancel_p
     /* Wait for remaining callbacks to finish */
     LIST_FOR_EACH_ENTRY_SAFE( object, next, &members, struct threadpool_object, group_entry )
     {
+        BOOL released;
+
         tp_object_wait( object, TRUE );
 
-        if (!object->shutdown)
+        if (object->type == TP_OBJECT_TYPE_IO) released = object->u.io.shutting_down;
+        else released = object->shutdown;
+
+        if (!released)
         {
-            /* Execute group cancellation callback if defined, and if this was actually a group cancel. */
-            if (cancel_pending && object->group_cancel_callback)
+            /* The group cancellation callback runs for each object that is released here, also when no
+             * callback was cancelled. */
+            if (object->group_cancel_callback)
             {
                 TRACE( "executing group cancel callback %p(%p, %p)\n",
                        object->group_cancel_callback, object->userdata, userdata );
@@ -2941,11 +3063,14 @@ VOID WINAPI TpReleaseCleanupGroupMembers( TP_CLEANUP_GROUP *group, BOOL cancel_p
                 TRACE( "callback %p returned\n", object->group_cancel_callback );
             }
 
-            if (object->type != TP_OBJECT_TYPE_SIMPLE)
+            if (object->type == TP_OBJECT_TYPE_IO)
+                TpReleaseIoCompletion( (TP_IO *)object );
+            else if (object->type != TP_OBJECT_TYPE_SIMPLE)
                 tp_object_release( object );
         }
 
-        object->shutdown = TRUE;
+        /* An I/O object is shut down with its last completion, which may still be outstanding. */
+        if (object->type != TP_OBJECT_TYPE_IO) object->shutdown = TRUE;
         tp_object_release( object );
     }
 }
@@ -3439,6 +3564,7 @@ NTSTATUS WINAPI RtlRegisterWait( HANDLE *out, HANDLE handle, RTL_WAITORTIMERCALL
 
     object = impl_from_TP_WAIT(wait);
     object->u.wait.rtl_callback = callback;
+    object->u.wait.milliseconds = milliseconds;
 
     RtlEnterCriticalSection( &waitqueue.cs );
     TpSetWait( (TP_WAIT *)object, handle, get_nt_timeout( &timeout, milliseconds ) );

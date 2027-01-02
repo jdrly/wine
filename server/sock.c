@@ -45,6 +45,9 @@
 #ifdef HAVE_NETINET_TCP_FSM_H
 #include <netinet/tcp_fsm.h>
 #endif
+#ifdef __APPLE__
+# include <netinet/icmp6.h>
+#endif
 #include <poll.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -261,6 +264,7 @@ struct sock
     timeout_t           connect_time;/* time the socket was connected */
     struct sock        *deferred;    /* socket that waits for a deferred accept */
     struct async_queue  read_q;      /* queue for asynchronous reads */
+    struct async_queue  oob_q;       /* queue for asynchronous reads of urgent data */
     struct async_queue  write_q;     /* queue for asynchronous writes */
     struct async_queue  ifchange_q;  /* queue for interface change notifications */
     struct async_queue  accept_q;    /* queue for asynchronous accepts */
@@ -300,6 +304,7 @@ struct sock
     unsigned int        reset : 1;   /* did we get a TCP reset? */
     unsigned int        reuseaddr : 1; /* winsock SO_REUSEADDR option value */
     unsigned int        exclusiveaddruse : 1; /* winsock SO_EXCLUSIVEADDRUSE option value */
+    unsigned int        oob_taken : 1; /* was the urgent byte read before the data in front of it? */
 };
 
 static int is_tcp_socket( struct sock *sock )
@@ -1264,6 +1269,75 @@ static void async_poll_timeout( void *private )
     complete_async_poll( req, STATUS_TIMEOUT );
 }
 
+/* macOS keeps the urgent byte apart from the data, with a mark at its place. Until the data in front of the mark
+ * is read, a peek tells whether the byte is still there. At the mark a peek would make the host drop the byte,
+ * so whether it was read before has to be remembered. */
+static int has_urgent_byte( struct sock *sock )
+{
+#ifdef __APPLE__
+    int unix_fd = get_unix_fd( sock->fd );
+    char dummy;
+
+    if (!is_tcp_socket( sock )) return 0;
+    if (sockatmark( unix_fd ) == 1) return !sock->oob_taken;
+    if (recv( unix_fd, &dummy, 1, MSG_OOB | MSG_PEEK ) != 1) return 0;
+    /* a new byte, unless the client is just reading it */
+    if (!async_queued( &sock->oob_q )) sock->oob_taken = 0;
+#endif
+    return 1;
+}
+
+/* the client is about to read the urgent byte */
+static void take_urgent_byte( struct sock *sock )
+{
+#ifdef __APPLE__
+    if (has_urgent_byte( sock )) sock->oob_taken = sockatmark( get_unix_fd( sock->fd )) != 1;
+#endif
+}
+
+/* Reading data right behind the mark, or peeking at it, makes macOS drop an urgent byte that was not read.
+ * Asking for the size does not. */
+static int has_normal_data( struct sock *sock )
+{
+#ifdef __APPLE__
+    int size;
+
+    return !ioctl( get_unix_fd( sock->fd ), FIONREAD, &size ) && size > 0;
+#else
+    return 0;
+#endif
+}
+
+static int is_data_behind_mark( struct sock *sock )
+{
+#ifdef __APPLE__
+    return is_tcp_socket( sock ) && sockatmark( get_unix_fd( sock->fd )) == 1 && has_normal_data( sock );
+#else
+    return 0;
+#endif
+}
+
+/* the client is about to read normal data */
+static void take_normal_data( struct sock *sock )
+{
+    if (!sock->oob_taken) return;
+    has_urgent_byte( sock );  /* resets it if the client only peeked at the byte */
+    if (is_data_behind_mark( sock )) sock->oob_taken = 0;
+}
+
+/* macOS returns POLLHUP when either side has shut its end down. Was it only this side? */
+static int is_own_shutdown( struct sock *sock, int event )
+{
+#ifdef __APPLE__
+    struct pollfd pollfd = {.fd = get_unix_fd( sock->fd ), .events = POLLIN};
+
+    if (sock->type != WS_SOCK_STREAM || (event & (POLLERR | POLLHUP)) != POLLHUP) return 0;
+    return poll( &pollfd, 1, 0 ) >= 0 && !(pollfd.revents & (POLLERR | POLLHUP));
+#else
+    return 0;
+#endif
+}
+
 static int sock_dispatch_asyncs( struct sock *sock, int event, int error )
 {
     if (event & (POLLIN | POLLPRI))
@@ -1287,14 +1361,26 @@ static int sock_dispatch_asyncs( struct sock *sock, int event, int error )
     if ((event & POLLOUT) && sock->connect_req && sock->connect_req->iosb->status == STATUS_PENDING)
         complete_async_connect( sock );
 
-    if ((event & (POLLIN | POLLPRI)) && async_queued( &sock->read_q ))
+    if ((event & POLLIN) && async_queued( &sock->read_q ))
     {
         if (async_waiting( &sock->read_q ))
         {
+            take_normal_data( sock );
             if (debug_level) fprintf( stderr, "activating read queue for socket %p\n", sock );
             async_wake_up( &sock->read_q, STATUS_ALERTED );
         }
-        event &= ~(POLLIN | POLLPRI);
+        event &= ~POLLIN;
+    }
+
+    if ((event & POLLPRI) && async_queued( &sock->oob_q ))
+    {
+        if (async_waiting( &sock->oob_q ))
+        {
+            take_urgent_byte( sock );
+            if (debug_level) fprintf( stderr, "activating urgent read queue for socket %p\n", sock );
+            async_wake_up( &sock->oob_q, STATUS_ALERTED );
+        }
+        event &= ~POLLPRI;
     }
 
     if ((event & POLLOUT) && async_queue_has_waiting_asyncs( &sock->write_q ))
@@ -1313,6 +1399,7 @@ static int sock_dispatch_asyncs( struct sock *sock, int event, int error )
         struct accept_req *req, *next;
 
         async_wake_up( &sock->read_q, status );
+        async_wake_up( &sock->oob_q, status );
         async_wake_up( &sock->write_q, status );
 
         LIST_FOR_EACH_ENTRY_SAFE( req, next, &sock->accept_list, struct accept_req, entry )
@@ -1331,6 +1418,7 @@ static int sock_dispatch_asyncs( struct sock *sock, int event, int error )
     if (sock->reset)
     {
         async_wake_up( &sock->read_q, STATUS_CONNECTION_RESET );
+        async_wake_up( &sock->oob_q, STATUS_CONNECTION_RESET );
         async_wake_up( &sock->write_q, STATUS_CONNECTION_RESET );
 
         if (sock->accept_recv_req && sock->accept_recv_req->iosb->status == STATUS_PENDING)
@@ -1409,7 +1497,7 @@ static int has_peer( int unix_fd )
 static void sock_poll_event( struct fd *fd, int event )
 {
     struct sock *sock = get_fd_user( fd );
-    int hangup_seen = 0;
+    int hangup_seen = 0, early_hangup = 0;
     enum connection_state prevstate = sock->state;
     int error = 0;
 
@@ -1421,6 +1509,12 @@ static void sock_poll_event( struct fd *fd, int event )
 
     if (event & (POLLERR | POLLHUP))
         error = sock_error( sock, &event );
+
+    if (event & POLLPRI)
+    {
+        /* the client may have set SO_OOBINLINE while the socket was already polled for POLLPRI */
+        if (!has_urgent_byte( sock ) || (!async_queued( &sock->oob_q ) && is_oobinline( sock ))) event &= ~POLLPRI;
+    }
 
     switch (sock->state)
     {
@@ -1461,8 +1555,10 @@ static void sock_poll_event( struct fd *fd, int event )
     case SOCK_CONNECTIONLESS:
         if (sock->reset)
             event &= ~(POLLIN | POLLERR | POLLHUP);
+        else if (!error && is_own_shutdown( sock, event ))
+            event &= ~POLLHUP;
 
-        if (sock->type == WS_SOCK_STREAM && (event & POLLIN))
+        if (sock->type == WS_SOCK_STREAM && (event & POLLIN) && !has_normal_data( sock ))
         {
             char dummy;
             int nr;
@@ -1495,6 +1591,17 @@ static void sock_poll_event( struct fd *fd, int event )
             }
         }
 
+#ifdef __APPLE__
+        /* macOS returns POLLHUP before the data in front of it is read. FD_CLOSE has to come after the last FD_READ,
+         * and the hangup must not end a queued read that still gets data. */
+        if (sock->type == WS_SOCK_STREAM && !hangup_seen && !error && (event & (POLLERR | POLLHUP)) == POLLHUP &&
+            ((sock->mask & AFD_POLL_READ) || async_queued( &sock->read_q )) && has_normal_data( sock ))
+        {
+            event &= ~POLLHUP;
+            early_hangup = POLLHUP;
+        }
+#endif
+
         if (hangup_seen || (sock_shutdown_type == SOCK_SHUTDOWN_POLLHUP && (event & POLLHUP)))
         {
             sock->hangup = 1;
@@ -1514,7 +1621,7 @@ static void sock_poll_event( struct fd *fd, int event )
 
     event = sock_dispatch_asyncs( sock, event, error );
     sock_dispatch_events( sock, prevstate, event );
-    complete_async_polls( sock, event, error );
+    complete_async_polls( sock, event | early_hangup, error );
 
     sock_reselect( sock );
     if (prevstate == SOCK_CONNECTING && sock->state == SOCK_UNCONNECTED) renew_failed_socket( sock );
@@ -1620,31 +1727,42 @@ static int sock_get_poll_events( struct fd *fd )
         }
         else if (async_queued( &sock->read_q ))
         {
-            /* Clear POLLIN and POLLPRI if we have an alerted async, even if
-             * we're polling this socket for READ or OOB. We can't signal the
-             * poll if the pending async will read all of the data [cf. the
-             * matching logic in sock_dispatch_asyncs()], but we also don't
-             * want to spin polling for POLLIN if we're not going to use it. */
+            /* Clear POLLIN if we have an alerted async, even if we're polling
+             * this socket for READ. We can't signal the poll if the pending
+             * async will read all of the data [cf. the matching logic in
+             * sock_dispatch_asyncs()], but we also don't want to spin polling
+             * for POLLIN if we're not going to use it. */
             if (async_waiting( &sock->read_q ))
-                ev |= POLLIN | POLLPRI;
+                ev |= POLLIN;
             else
-                ev &= ~(POLLIN | POLLPRI);
+                ev &= ~POLLIN;
         }
         else
         {
             /* Don't ask for POLLIN if we got a hangup. We won't receive more
              * data anyway, but we will get POLLIN if SOCK_SHUTDOWN_EOF. */
-            if (!sock->hangup)
-            {
-                if (mask & AFD_POLL_READ)
-                    ev |= POLLIN;
-                if (mask & AFD_POLL_OOB)
-                    ev |= POLLPRI;
-            }
-
-            /* We use POLLIN with 0 bytes recv() as hangup indication for stream sockets. */
-            if (sock->state == SOCK_CONNECTED && (mask & AFD_POLL_HUP) && !(sock->reported_events & AFD_POLL_READ))
+            if (!sock->hangup && (mask & AFD_POLL_READ))
                 ev |= POLLIN;
+
+            /* We use POLLIN with 0 bytes recv() as hangup indication for stream sockets.
+             * A hangup also ends the reads of urgent data. */
+            if (sock->state == SOCK_CONNECTED && ((mask & AFD_POLL_HUP) || async_waiting( &sock->oob_q )) &&
+                !(sock->reported_events & AFD_POLL_READ))
+                ev |= POLLIN;
+        }
+
+        if (async_queued( &sock->oob_q ))
+        {
+            /* As with read asyncs above, clear POLLPRI if we have an alerted
+             * async. */
+            if (async_waiting( &sock->oob_q ))
+                ev |= POLLPRI;
+            else
+                ev &= ~POLLPRI;
+        }
+        else if (!sock->accept_recv_req && !sock->hangup && (mask & AFD_POLL_OOB) && !is_oobinline( sock ))
+        {
+            ev |= POLLPRI;
         }
 
         if (async_queued( &sock->write_q ))
@@ -1784,6 +1902,7 @@ static void sock_destroy( struct object *obj )
     async_wake_up( &sock->ifchange_q, STATUS_CANCELLED );
     sock_release_ifchange( sock );
     free_async_queue( &sock->read_q );
+    free_async_queue( &sock->oob_q );
     free_async_queue( &sock->write_q );
     free_async_queue( &sock->ifchange_q );
     free_async_queue( &sock->accept_q );
@@ -1831,6 +1950,7 @@ static struct sock *create_socket(void)
     sock->reset = 0;
     sock->reuseaddr = 0;
     sock->exclusiveaddruse = 0;
+    sock->oob_taken = 0;
     sock->rcvbuf = 0;
     sock->sndbuf = 0;
     sock->rcvtimeo = 0;
@@ -1839,6 +1959,7 @@ static struct sock *create_socket(void)
     sock->icmp_fixup_data_len = 0;
     sock->bound_addr[0] = sock->bound_addr[1] = NULL;
     init_async_queue( &sock->read_q );
+    init_async_queue( &sock->oob_q );
     init_async_queue( &sock->write_q );
     init_async_queue( &sock->ifchange_q );
     init_async_queue( &sock->accept_q );
@@ -1965,12 +2086,23 @@ static int init_socket( struct sock *sock, int family, int type, int protocol )
     }
 
     sockfd = socket( unix_family, unix_type, unix_protocol );
-#ifdef linux
+#if defined(linux) || defined(__APPLE__)
     if (sockfd == -1 && errno == EPERM && unix_type == SOCK_RAW
         && ((unix_family == AF_INET && unix_protocol == IPPROTO_ICMP)
             || (unix_family == AF_INET6 && unix_protocol == IPPROTO_ICMPV6)))
     {
         sockfd = socket( unix_family, SOCK_DGRAM, unix_protocol );
+#ifdef __APPLE__
+        if (sockfd != -1 && unix_family == AF_INET6)
+        {
+            /* the host also delivers the echo requests that arrive, unlike for IPv4 */
+            struct icmp6_filter filter;
+
+            ICMP6_FILTER_SETPASSALL( &filter );
+            ICMP6_FILTER_SETBLOCK( ICMP6_ECHO_REQUEST, &filter );
+            setsockopt( sockfd, IPPROTO_ICMPV6, ICMP6_FILTER, &filter, sizeof(filter) );
+        }
+#else
         if (sockfd != -1)
         {
             const int val = 1;
@@ -1988,6 +2120,7 @@ static int init_socket( struct sock *sock, int family, int type, int protocol )
                 setsockopt( sockfd, IPPROTO_IP, IP_PKTINFO, (const char *)&val, sizeof(val) );
             }
         }
+#endif
     }
 #endif
 
@@ -2640,6 +2773,31 @@ static struct accept_req *alloc_accept_req( struct sock *sock, struct sock *acce
     return req;
 }
 
+static int connect_host_socket( struct sock *sock, int unix_fd, const union unix_sockaddr *addr, socklen_t len )
+{
+#ifdef __APPLE__
+    /* connect() on macOS disconnects the socket for AF_UNSPEC as well, but returns an error.
+     * disconnectx() fails if the socket has no peer. */
+    if (addr->addr.sa_family == AF_UNSPEC && sock->state == SOCK_CONNECTIONLESS)
+    {
+        if (!disconnectx( unix_fd, SAE_ASSOCID_ANY, SAE_CONNID_ANY )) return 0;
+        errno = EAFNOSUPPORT;
+        return -1;
+    }
+    /* macOS refuses port 0, which Windows allows. Use the 'discard' service, like a send without a port does. */
+    if (sock->type == WS_SOCK_DGRAM &&
+        ((addr->addr.sa_family == AF_INET && !addr->in.sin_port) || (addr->addr.sa_family == AF_INET6 && !addr->in6.sin6_port)))
+    {
+        union unix_sockaddr discard = *addr;
+
+        if (addr->addr.sa_family == AF_INET) discard.in.sin_port = htons( 9 );
+        else discard.in6.sin6_port = htons( 9 );
+        return connect( unix_fd, &discard.addr, len );
+    }
+#endif
+    return connect( unix_fd, &addr->addr, len );
+}
+
 static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
 {
     struct sock *sock = get_fd_user( fd );
@@ -2868,7 +3026,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
         }
 
         memcpy( &peer_addr, &unix_addr, sizeof(unix_addr) );
-        ret = connect( unix_fd, &unix_addr.addr, unix_len );
+        ret = connect_host_socket( sock, unix_fd, &unix_addr, unix_len );
         if (ret < 0 && errno == ECONNABORTED)
         {
             /* On Linux with nonblocking socket if the previous connect() failed for any reason (including
@@ -3816,20 +3974,6 @@ static void handle_exclusive_poll(struct poll_req *req)
     }
 }
 
-/* poll() on macOS also returns POLLPRI when the peer has closed the connection, without any urgent data.
- * Peeking at an urgent byte that is the next one to read makes the host fail the read after it, so check
- * for the mark first. */
-static int ignore_false_pollpri( int unix_fd, int event )
-{
-#ifdef __APPLE__
-    char dummy;
-
-    if ((event & POLLPRI) && sockatmark( unix_fd ) != 1 && recv( unix_fd, &dummy, 1, MSG_OOB | MSG_PEEK ) != 1)
-        event &= ~POLLPRI;
-#endif
-    return event;
-}
-
 static void poll_socket( struct sock *poll_sock, struct async *async, int exclusive, timeout_t timeout,
                          unsigned int count, const struct afd_poll_socket_64 *sockets )
 {
@@ -3891,7 +4035,21 @@ static void poll_socket( struct sock *poll_sock, struct async *async, int exclus
         pollfd.fd = get_unix_fd( sock->fd );
         pollfd.events = poll_flags_from_afd( sock, mask );
         if (pollfd.events >= 0 && poll( &pollfd, 1, 0 ) >= 0)
-            sock_poll_event( sock->fd, ignore_false_pollpri( pollfd.fd, pollfd.revents ) );
+        {
+#ifdef __APPLE__
+            /* poll() returns POLLHUP instead of POLLOUT when one side has shut its end down */
+            if ((pollfd.revents & (POLLHUP | POLLOUT)) == POLLHUP && (pollfd.events & POLLOUT))
+            {
+                struct pollfd write_fd = {.fd = pollfd.fd, .events = POLLOUT};
+
+                if (sock->wr_shutdown || (poll( &write_fd, 1, 0 ) > 0 && (write_fd.revents & POLLOUT)))
+                    pollfd.revents |= POLLOUT;
+            }
+            /* poll() does not report urgent data, sock_poll_event() looks for it */
+            pollfd.revents |= pollfd.events & POLLPRI;
+#endif
+            sock_poll_event( sock->fd, pollfd.revents );
+        }
 
         /* FIXME: do other error conditions deserve a similar treatment? */
         if (sock->state != SOCK_CONNECTING && sock->errors[AFD_POLL_BIT_CONNECT_ERR] && (mask & AFD_POLL_CONNECT_ERR))
@@ -4176,16 +4334,44 @@ struct object *create_socket_device( struct object *root, struct unicode_str nam
     return create_named_object( &params );
 }
 
+/* A stream socket cannot send or receive before it is connected. The host may have finished a connect that
+ * the server has not seen the event for yet. The program can know of the connection already, for example
+ * because it has accepted the other end, so ask the host first. */
+static int is_unconnected( struct sock *sock )
+{
+    int event;
+
+    if (sock->state == SOCK_CONNECTING && (event = check_fd_events( sock->fd, POLLOUT )))
+        sock_poll_event( sock->fd, event );
+
+    return sock->state == SOCK_UNCONNECTED || sock->state == SOCK_CONNECTING;
+}
+
+static int check_recv_events( struct sock *sock, int urgent )
+{
+    int event = check_fd_events( sock->fd, urgent ? POLLPRI : POLLIN );
+
+#ifdef __APPLE__
+    /* poll() does not report urgent data, but returns POLLPRI for a closed connection */
+    if (urgent) event = (event & ~POLLPRI) | (has_urgent_byte( sock ) ? POLLPRI : 0);
+#endif
+    return event;
+}
+
 DECL_HANDLER(recv_socket)
 {
     struct sock *sock = (struct sock *)get_handle_obj( current->process, req->async.handle, 0, &sock_ops );
     unsigned int status = STATUS_PENDING;
     timeout_t timeout = 0;
+    struct async_queue *queue;
     struct async *async;
     struct fd *fd;
+    int urgent;
 
     if (!sock) return;
     fd = sock->fd;
+    urgent = req->oob && is_tcp_socket( sock ) && !is_oobinline( sock );
+    queue = urgent ? &sock->oob_q : &sock->read_q;
 
     if (!req->force_async && !sock->nonblocking && is_fd_overlapped( fd ))
         timeout = (timeout_t)sock->rcvtimeo * -10000;
@@ -4194,14 +4380,15 @@ DECL_HANDLER(recv_socket)
         status = STATUS_PIPE_DISCONNECTED;
     else if (sock->reset)
         status = STATUS_CONNECTION_RESET;
-    else if (!async_queued( &sock->read_q ))
+    else if (is_unconnected( sock ))
+        status = STATUS_INVALID_CONNECTION;
+    else if (!async_queued( queue ))
     {
-        /* If read_q is not empty, we cannot really tell if the already queued
+        /* If the queue is not empty, we cannot really tell if the already queued
          * asyncs will not consume all available data; if there's no data
          * available, the current request won't be immediately satiable.
          */
-        if ((!req->force_async && sock->nonblocking) || sock->state == SOCK_UNCONNECTED ||
-            check_fd_events( sock->fd, req->oob && !is_oobinline( sock ) ? POLLPRI : POLLIN ))
+        if ((!req->force_async && sock->nonblocking) || check_recv_events( sock, urgent ))
         {
             /* Give the client opportunity to complete synchronously.
              * If it turns out that the I/O request is not actually immediately satiable,
@@ -4212,11 +4399,10 @@ DECL_HANDLER(recv_socket)
              * because the application has probably seen POLLIN already from a
              * preceding select()/poll() call before it requested to receive
              * data.
-             *
-             * An unconnected socket makes the call fail, but not every host
-             * lets poll() return for it.
              */
             status = STATUS_ALERTED;
+            if (urgent) take_urgent_byte( sock );
+            else take_normal_data( sock );
         }
     }
 
@@ -4234,7 +4420,7 @@ DECL_HANDLER(recv_socket)
             async_set_timeout( async, timeout, STATUS_IO_TIMEOUT );
 
         if (status == STATUS_PENDING || status == STATUS_ALERTED)
-            queue_async( &sock->read_q, async );
+            queue_async( queue, async );
 
         /* always reselect; we changed reported_events above */
         sock_reselect( sock );
@@ -4303,14 +4489,14 @@ DECL_HANDLER(send_socket)
 
     if (bind_errno) status = sock_get_ntstatus( bind_errno );
     else if (sock->wr_shutdown) status = STATUS_PIPE_DISCONNECTED;
+    else if (is_unconnected( sock )) status = STATUS_INVALID_CONNECTION;
     else if (!async_queue_has_waiting_asyncs( &sock->write_q ))
     {
         /* If write_q is not empty, we cannot really tell if the already queued
          * asyncs will not consume all available space; if there's no space
          * available, the current request won't be immediately satiable.
          */
-        if ((!force_async && sock->nonblocking) || sock->state == SOCK_UNCONNECTED ||
-            check_fd_events( sock->fd, POLLOUT ))
+        if ((!force_async && sock->nonblocking) || check_fd_events( sock->fd, POLLOUT ))
         {
             /* Give the client opportunity to complete synchronously.
              * If it turns out that the I/O request is not actually immediately satiable,

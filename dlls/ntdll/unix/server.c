@@ -29,6 +29,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #ifdef HAVE_LWP_H
 #include <lwp.h>
 #endif
@@ -103,6 +104,7 @@ unsigned int supported_machines_count = 0;
 USHORT supported_machines[8] = { 0 };
 USHORT native_machine = 0;
 BOOL process_exiting = FALSE;
+int process_exit_code = 0;  /* set once a thread has ended the process */
 
 timeout_t server_start_time = 0;  /* time of server startup */
 
@@ -470,6 +472,23 @@ void server_leave_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigse
 
 
 /***********************************************************************
+ *           server_get_exit_code
+ *
+ * Get the exit code that the server left for the current thread when it killed
+ * it, or 0. Nothing else reads the wait pipe of the thread any more.
+ */
+int server_get_exit_code( struct thread_data *data )
+{
+    struct pollfd pfd = { .fd = data->wait_fd[0], .events = POLLIN };
+    struct wake_up_reply reply;
+
+    while (poll( &pfd, 1, 0 ) == 1 && read( pfd.fd, &reply, sizeof(reply) ) == sizeof(reply))
+        if (!reply.cookie) return reply.signaled;
+    return 0;
+}
+
+
+/***********************************************************************
  *              wait_select_reply
  *
  * Wait for a reply on the waiting pipe of the current thread.
@@ -522,7 +541,8 @@ static NTSTATUS invoke_user_apc( CONTEXT *context, const struct user_apc *apc, N
  */
 static void invoke_system_apc( const union apc_call *call, union apc_result *result, BOOL self )
 {
-    SIZE_T size, bits;
+    SIZE_T size, bits, code_size;
+    sigset_t sigset;
     void *addr;
 
     memset( result, 0, sizeof(*result) );
@@ -557,9 +577,13 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
         if ((ULONG_PTR)addr == call->virtual_alloc.addr && size == call->virtual_alloc.size &&
             bits == call->virtual_alloc.zero_bits)
         {
+            code_size = virtual_enter_foreign_call( addr, size, self, &sigset );
             result->virtual_alloc.status = NtAllocateVirtualMemory( NtCurrentProcess(), &addr, bits, &size,
                                                                     call->virtual_alloc.op_type,
                                                                     call->virtual_alloc.prot );
+            if (result->virtual_alloc.status) code_size = 0;
+            virtual_leave_foreign_call( code_size, CrossProcessPostVirtualAlloc, addr,
+                                        call->virtual_alloc.op_type, call->virtual_alloc.prot, &sigset );
             result->virtual_alloc.addr = wine_server_client_ptr( addr );
             result->virtual_alloc.size = size;
         }
@@ -606,10 +630,14 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
             ext[count].ULong64 = call->virtual_alloc_ex.attributes;
             count++;
         }
+        code_size = virtual_enter_foreign_call( addr, size, self, &sigset );
         result->virtual_alloc_ex.status = NtAllocateVirtualMemoryEx( NtCurrentProcess(), &addr, &size,
                                                                      call->virtual_alloc_ex.op_type,
                                                                      call->virtual_alloc_ex.prot,
                                                                      ext, count );
+        if (result->virtual_alloc_ex.status) code_size = 0;
+        virtual_leave_foreign_call( code_size, CrossProcessPostVirtualAlloc, addr,
+                                    call->virtual_alloc_ex.op_type, call->virtual_alloc_ex.prot, &sigset );
         result->virtual_alloc_ex.addr = wine_server_client_ptr( addr );
         result->virtual_alloc_ex.size = size;
         break;
@@ -620,8 +648,12 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
         size = call->virtual_free.size;
         if ((ULONG_PTR)addr == call->virtual_free.addr && size == call->virtual_free.size)
         {
+            code_size = virtual_enter_foreign_call( addr, size, self, &sigset );
             result->virtual_free.status = NtFreeVirtualMemory( NtCurrentProcess(), &addr, &size,
                                                                call->virtual_free.op_type );
+            if (result->virtual_free.status) code_size = 0;
+            virtual_leave_foreign_call( code_size, CrossProcessPostVirtualFree, addr,
+                                        call->virtual_free.op_type, 0, &sigset );
             result->virtual_free.addr = wine_server_client_ptr( addr );
             result->virtual_free.size = size;
         }
@@ -633,9 +665,7 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
         result->type = call->type;
         addr = wine_server_get_ptr( call->virtual_query.addr );
         if ((ULONG_PTR)addr == call->virtual_query.addr)
-            result->virtual_query.status = NtQueryVirtualMemory( NtCurrentProcess(),
-                                                                 addr, MemoryBasicInformation, &info,
-                                                                 sizeof(info), NULL );
+            result->virtual_query.status = virtual_query_foreign( addr, &info );
         else
             result->virtual_query.status = STATUS_WORKING_SET_LIMIT_RANGE;
 
@@ -657,9 +687,17 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
         size = call->virtual_protect.size;
         if ((ULONG_PTR)addr == call->virtual_protect.addr && size == call->virtual_protect.size)
         {
+            /* only WriteProcessMemory() passes both, and it queues its calls itself */
+            static const ULONG write_process_flags = PAGE_TARGETS_NO_UPDATE | PAGE_ENCLAVE_NO_CHANGE;
             ULONG prot;
+
+            code_size = virtual_enter_foreign_call( addr, size, self, &sigset );
             result->virtual_protect.status = NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size,
                                                                      call->virtual_protect.prot, &prot );
+            if (result->virtual_protect.status ||
+                (call->virtual_protect.prot & write_process_flags) == write_process_flags) code_size = 0;
+            virtual_leave_foreign_call( code_size, CrossProcessPostVirtualProtect, addr,
+                                        call->virtual_protect.prot, 0, &sigset );
             result->virtual_protect.addr = wine_server_client_ptr( addr );
             result->virtual_protect.size = size;
             result->virtual_protect.prot = prot;
@@ -702,6 +740,21 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
             result->virtual_unlock.size = size;
         }
         else result->virtual_unlock.status = STATUS_INVALID_PARAMETER;
+        break;
+    case APC_VIRTUAL_WRITE:
+        result->type = call->type;
+        addr = wine_server_get_ptr( call->virtual_write.addr );
+        size = call->virtual_write.size;
+        if ((ULONG_PTR)addr != call->virtual_write.addr || size != call->virtual_write.size)
+            result->virtual_write.status = STATUS_INVALID_PARAMETER;
+        else if (call->virtual_write.written)
+            virtual_finish_foreign_write( addr, size );
+        else
+        {
+            BOOL notify;
+            result->virtual_write.size = virtual_get_writable_size( addr, size, &notify );
+            result->virtual_write.notify = notify;
+        }
         break;
     case APC_MAP_VIEW:
         result->type = call->type;
@@ -774,7 +827,8 @@ static void invoke_system_apc( const union apc_call *call, union apc_result *res
         result->type = call->type;
         addr = wine_server_get_ptr( call->unmap_view.addr );
         if ((ULONG_PTR)addr == call->unmap_view.addr)
-            result->unmap_view.status = NtUnmapViewOfSectionEx( NtCurrentProcess(), addr, call->unmap_view.flags );
+            result->unmap_view.status = unmap_view_of_section( NtCurrentProcess(), addr,
+                                                               call->unmap_view.flags, !self );
         else
             result->unmap_view.status = STATUS_INVALID_PARAMETER;
         break;
@@ -2059,6 +2113,7 @@ void server_init_process( struct thread_data *data )
     SERVER_END_REQ;
 
     if (ret) server_protocol_error( "init_first_thread failed with status %x\n", ret );
+    data->has_server_pipes = TRUE;
 
 #ifdef __APPLE__
     /* Before msync_init(): it waits for a mach message from the server, and
@@ -2167,7 +2222,7 @@ void server_init_thread( struct thread_data *data )
         req->reply_fd  = reply_pipe;
         req->wait_fd   = data->wait_fd[1];
         if (data->teb) req->entry = wine_server_client_ptr( data->start );
-        wine_server_call( req );
+        data->has_server_pipes = !wine_server_call( req );
         data->suspend = reply->suspend;
     }
     SERVER_END_REQ;

@@ -171,7 +171,8 @@ static void check_poll_(int line, SOCKET s, HANDLE event, int mask, int expect, 
     ok_(__FILE__, line)(!ret || ret == STATUS_PENDING, "got %#lx\n", ret);
     if (ret == STATUS_PENDING)
     {
-        ret = WaitForSingleObject(event, 1000);
+        /* longer than the timeout of the poll */
+        ret = WaitForSingleObject(event, 2000);
         ok_(__FILE__, line)(!ret, "wait timed out\n");
     }
     ok_(__FILE__, line)(!io.Status, "got %#lx\n", io.Status);
@@ -181,6 +182,18 @@ static void check_poll_(int line, SOCKET s, HANDLE event, int mask, int expect, 
     ok_(__FILE__, line)(out_params.sockets[0].socket == s, "got socket %#Ix\n", out_params.sockets[0].socket);
     todo_wine_if (todo) ok_(__FILE__, line)(out_params.sockets[0].flags == expect, "got flags %#x\n", out_params.sockets[0].flags);
     ok_(__FILE__, line)(!out_params.sockets[0].status, "got status %#x\n", out_params.sockets[0].status);
+}
+
+/* On macOS there can be room again after the send that failed: the data moves to the peer after send() has
+ * returned, and more of it when the peer sends something. */
+static void fill_send_buffer(SOCKET s, const char *buffer, int size)
+{
+    WSAPOLLFD pollfd = {.fd = s, .events = POLLOUT};
+
+    do
+    {
+        while (send(s, buffer, size, 0) == size);
+    } while (WSAPoll(&pollfd, 1, 200) == 1);
 }
 
 static void test_poll(void)
@@ -370,6 +383,14 @@ static void test_poll(void)
             "got flags %#x\n", out_params->sockets[0].flags);
     ok(!out_params->sockets[0].status, "got status %#x\n", out_params->sockets[0].status);
 
+    /* macOS loses urgent data on about half of the connections on which nothing was received before. */
+
+    ret = send(client, "a", 1, 0);
+    ok(ret == 1, "got %d\n", ret);
+    check_poll_mask(server, event, AFD_POLL_READ, AFD_POLL_READ);
+    ret = recv(server, large_buffer, 1, 0);
+    ok(ret == 1, "got %d\n", ret);
+
     /* Test sending data. */
 
     ret = send(server, "data", 5, 0);
@@ -379,7 +400,7 @@ static void test_poll(void)
     check_poll(client, event, AFD_POLL_WRITE | AFD_POLL_CONNECT | AFD_POLL_READ);
     check_poll(server, event, AFD_POLL_WRITE | AFD_POLL_CONNECT);
 
-    while (send(server, large_buffer, large_buffer_size, 0) == large_buffer_size);
+    fill_send_buffer(server, large_buffer, large_buffer_size);
 
     check_poll(client, event, AFD_POLL_WRITE | AFD_POLL_CONNECT | AFD_POLL_READ);
     check_poll(server, event, AFD_POLL_CONNECT);
@@ -432,6 +453,7 @@ static void test_poll(void)
 
     ret = send(client, "a", 1, MSG_OOB);
     ok(ret == 1, "got %d\n", ret);
+    fill_send_buffer(server, large_buffer, large_buffer_size);
 
     check_poll(client, event, AFD_POLL_WRITE | AFD_POLL_CONNECT | AFD_POLL_READ);
     check_poll_mask(server, event, AFD_POLL_OOB, AFD_POLL_OOB);
@@ -449,6 +471,7 @@ static void test_poll(void)
 
     ret = send(client, "a", 1, MSG_OOB);
     ok(ret == 1, "got %d\n", ret);
+    fill_send_buffer(server, large_buffer, large_buffer_size);
 
     check_poll(client, event, AFD_POLL_WRITE | AFD_POLL_CONNECT | AFD_POLL_READ);
     check_poll_mask(server, event, AFD_POLL_READ, AFD_POLL_READ);
@@ -501,7 +524,24 @@ static void test_poll(void)
 
     check_poll(client, event, AFD_POLL_WRITE | AFD_POLL_CONNECT);
     check_poll_mask(server, event, AFD_POLL_READ, AFD_POLL_READ);
-    check_poll_todo(server, event, AFD_POLL_WRITE | AFD_POLL_CONNECT | AFD_POLL_READ | AFD_POLL_HUP);
+    check_poll(server, event, AFD_POLL_WRITE | AFD_POLL_CONNECT | AFD_POLL_READ | AFD_POLL_HUP);
+
+    /* The client can still receive. */
+
+    ResetEvent(overlapped.hEvent);
+    wsabuf.buf = large_buffer;
+    wsabuf.len = 1;
+    flags = 0;
+    ret = WSARecv(client, &wsabuf, 1, NULL, &flags, &overlapped, NULL);
+    ok(ret == -1, "got %d\n", ret);
+    ok(WSAGetLastError() == ERROR_IO_PENDING, "got error %u\n", WSAGetLastError());
+    ret = send(server, "a", 1, 0);
+    ok(ret == 1, "got %d\n", ret);
+    ret = WaitForSingleObject(overlapped.hEvent, 1000);
+    ok(!ret, "got %d\n", ret);
+    ret = GetOverlappedResult((HANDLE)client, &overlapped, &size, FALSE);
+    ok(ret, "got error %lu\n", GetLastError());
+    ok(size == 1, "got size %lu\n", size);
 
     /* Test closing a socket while polling on it. Note that AFD_POLL_CLOSE
      * is always returned, regardless of whether it's polled for. */
