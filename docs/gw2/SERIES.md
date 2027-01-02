@@ -47,6 +47,10 @@
 - In `macdrv-cursor-scale` I read the registry options `CursorScale` and `CursorScaleFilter` once per
   process, 1 and `xbr` by default. Above 1 the cursors a program draws itself get that much larger.
   SWTOR on Mac sets it (jdrly/swtor-on-mac#20, ADR 0044).
+- In `upstream-picks` I carry two Mach9 0.9.2-compatible `winemac.drv` fixes from athei/wine ahead
+  of the next engine move: `cb522920b4` (Stage Manager strip stays behind an active fullscreen
+  window) and `b9015e39cc` (keep a covering window's state while Cocoa repositions it for the menu
+  bar, and reassert child windows first). `abe9c7c788` and `3e88ef0012` are already in Mach9 0.9.2.
 - In `d3dx9-swtor` I have no switch of my own. The file is for SWTOR on Mac alone: its D3DX9 effect calls
   cost less, a parameter set to the value it holds isn't uploaded again, and a shader's constants are
   evaluated through a plan made on first use. A state manager in x64 code gets the calls that set a shader
@@ -185,7 +189,7 @@ How to read the columns:
 | `game-prio` | 2, after the table's head | Finds the active game thread (busiest unnamed non-`ABOVE_NORMAL` thread started in the exe) and keeps its Mach `THREAD_PRECEDENCE_POLICY` importance at least 9 (Wine's HIGHEST, above GW2's `ABOVE_NORMAL` job workers at 5) across in-process priority and boost changes, restoring the old target on handoff (jdrly/gw2-on-mac#453, #468) | `WINE_HEAT_GAME_PRIO` (off) | not in 0.2.1 | not yet | GW2 leaves its game thread at `NORMAL` (importance 0) while putting its job workers at `ABOVE_NORMAL` (importance 5) | **keep.** Opt-in switch |
 | `apflg` | 1, after the table's head | Adds Apple hardware AF (NZCV bit 27, `0x08000000`) to the ARM64 user CPSR mask alongside PF (bit 26) and clears it from the host mask so signals, exceptions and thread contexts preserve bit 27 (jdrly/gw2-on-mac#463) | `WINE_HEAT_APFLG` (off) | not in 0.2.1 | not yet | Needed for hardware AF preservation under FEX on Apple Silicon (#463) | **keep.** Opt-in switch |
 | `dlopen-fix` | 1, plus 1 after the table's head | ntdll's `dlopen`, `dlsym`, `dlclose` and `load_unixlib_by_name`'s allocations run with the server's signals blocked, so no thread is suspended inside dyld's or malloc's lock, and `virtual_mutex` isn't held across `load_builtin_unixlib`'s `dlopen` and fresh-load `dlsym` or `release_builtin_module`'s `dlclose` and `free` (#52, #367) | none | shipped, always on | no | It fixed Steam's web helper hanging at its first start (#304, 0.2.0's notes). #367 masks `load_unixlib_by_name`'s allocations, moves `release_builtin_module`'s `dlclose` and `free` and `load_builtin_unixlib`'s fresh-load `dlsym` outside `virtual_mutex`, and samples unexpected test timeouts on the runner; the 1-in-35 `dlsuspend` hang isn't confirmed from a captured stack yet | **keep.** Always on |
-| `upstream-picks` | 1, plus 1 after the table's head | Upstream changes ahead of athei's next base (#55, #488): in #55, athei's `5466044` turns AutoFill off for the input context, WineHQ's `dedead4` compiles the Rosetta workaround for x86_64 only, `53ba24d` yields with `swtch()`, and `48d67d3` makes a finite, nonzero sleep that isn't alertable a `nanosleep`, without the yield and `select()` before it, moving my yield timer into the `swtch()` branch (ADR 0022). In #488, athei's `aff368e` (`429b83995c9`) keeps an odd cursor position after a warp in retina mode (`mouse.c`) and `db6c3d1` (`b603f223093`) changes display modes without capturing the displays so Command-Tab still works (`cocoa_app.m`) | none | not in 0.2.1 | no | ADR 0021: the game thread yields 336 times a second at 0.31 µs, so `swtch()` can't save more than 0.1 ms a second. My trace of 2026-11-20 has a `com.apple.SafariPlatformSupport.Helper` next to the game, which AutoFill starts. `aff368e` and `db6c3d1` fix retina cursor warp readback and display-capture Command-Tab lockouts ahead of Mach9 0.6.0 | **keep.** Always on. A pick the new base has verbatim goes empty at the next move (like `aff368e`); `#488`'s `cocoa_app.m` hunk conflicts once in `applicationDidResignActive:` because its context was adapted for `501796b0ed1` (take the new base's version, which already carries `db6c3d1`), and the timer's move stays with my hook |
+| `upstream-picks` | 1, plus 2 after the table's head | Upstream changes ahead of athei's next base (#55, #488, and two Mach9 0.9.2 picks): #55 and #488 are in Mach9 0.9.2 already. On Mach9 0.9.2 this topic carries `cb522920b4` (keep Stage Manager's strip behind an active fullscreen window) and `b9015e39cc` (keep a covering window's state while Cocoa repositions it for the menu bar, and reassert child windows before their parent moves) | none | not in 0.2.1 | no | `cb522920b4` prevents Stage Manager's strip from covering active fullscreen games, and `b9015e39cc` stops nested Dock show/hide thrashing when Cocoa shifts a covering window for the menu bar | **keep.** Always on. A pick the next engine base carries verbatim goes empty at the next move |
 | `macdrv-surface` | 1 | Cocoa gets a copy of each GDI window frame and no frame equal to the last (#14) | `WINE_MACDRV_SURFACE` (off) | shipped, unset (the *Launcher frames* row, off) | Release row, off. Dev list: the row on | On 0.1.x the same fix ended the launcher's blank frames and took `Gw2-64.exe` from 117 to 36% of a core (`launcher-fix-2026-10-28.md`). On 0.2 the row waits until I've looked at the launcher on three starts (#105) | **decide.** Never a default on 0.2. The open case is #105 |
 | `macdrv-mouse-scale` | 1 | A factor on the GameController mouse's counts (#18) | `WINE_MACDRV_MOUSE_SCALE` (1) | set while *Mouse-look speed* isn't 1 and *Raw mouse-look* is on | Release | A player's setting | **keep.** A release row writes it |
 | `macdrv-restore` | 1 | A restored window becomes the foreground window before it is activated (#31) | none | shipped, always on | no | #160. WineHQ has it as `ede017e2b24`, so it goes empty on a base that has that commit | **keep.** Always on |
@@ -1040,6 +1044,7 @@ apflg
 avx-hide
 dlopen-fix
 mach-ports
+upstream-picks
 macdrv-options
 macdrv-surface
 macdrv-mouse-scale
@@ -1090,6 +1095,7 @@ docs Docs: AGENTS.md, the switch and hook lists, MOVING.md, SERIES.md and the AD
 avx-hide ntdll: Hide x86 AVX on the shared page at prefix boot when requested
 mach-ports ntdll: Serialize Mach port transfers to the wineserver
 dlopen-fix ntdll: Block suspension during by-name unixlib lookup and unload
+upstream-picks Upstream: Stage Manager fullscreen level and covering-window display-change fixes from athei/wine
 mmdevapi-sessions mmdevapi: Session notifications register and unregister instead of failing
 d3dx9-swtor D3DX9: Cheaper effect calls for SWTOR on Mac
 dwrite-fonts dwrite: Keep dot-named font families in custom collections

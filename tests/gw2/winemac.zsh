@@ -478,6 +478,8 @@ step frames frames
 # jdrly/gw2-on-mac#422: the native fullscreen decision, dlls/winemac.drv/nativefs.h, and seven broken
 # stubs of it that have to fail
 step nativefs "$native/nativefs.zsh" "$work/nativefs"
+# athei/wine picks: Stage Manager fullscreen level and covering-window display-change guards (plus Mach9 0.9.2 clip/minimize regression checks)
+step mouse_clip "$native/mouse_clip.zsh" "$work/mouse-clip"
 # jdrly/gw2-on-mac#559: set_app_icon() cut out of window.c, and the Cocoa side
 # (dlls/winemac.drv/app_icon_file.h) with AppKit. It leaves app_icon.icns for app_icon above
 step app_icon-native "$native/app_icon.zsh" "$work/app-icon"
