@@ -25,6 +25,10 @@ release or a set does. Like my other fixes to athei's msync, it has no switch (A
 - `tests/gw2/putback.c` shows it on the runner. Under the engine's own `ntdll.so` the test has to
   fail 3 of 3 on the lost wake, and it does ("the waiter slept on with the token put back", after
   about 500 ms). Under mine it passes in off, one, skip and one,skip.
+- Changed on 2027-01-02 for Mach9 0.9.2 (jdrly/gw2-on-mac#730): athei's `put_back_auto_event()` leaves an
+  event reset that was reset or pulsed while the wait-all had it. Its wake passes 0 too. Any other count
+  means a semaphore to `skip` and `one`, and a thread asleep on the event would miss its wake.
+  `putback.c` checks both. Its wait-all used to name one event twice, which 0.9.2 refuses as Windows does.
 - Each put-back costs one more wake call, on a path that only runs when a wait-all loses a race.
   Whether GW2 does a wait-all on a semaphore, mutex or auto event at all is unmeasured. My first
   session on the dev build that carries it is the check that nothing got worse.

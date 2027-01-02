@@ -8,7 +8,7 @@ My own files (`dlls/ntdll/unix/heat*`, `dlls/winemac.drv/gcmouse_scale.h`, `surf
 `nativefs*.h`, `app_icon*.h`, `app_identity.h`, `overlay_window.h`, `physical_keyboard.h`, `cursor_scale*.h`, `steam_overlay.[ch]`, `swtor_mouse*.h`, `dlls/mmdevapi/sessionnotify.h`, `dlls/d3dx9_36/swtor_d3dx9.h`, `dlls/d3dx9_36/swtor_eval.h`, `dlls/d3dx9_36/swtor_manager.h`, `dlls/d3dx9_36/swtor_batch*`, `dlls/gw2steamclient/`) aren't listed. Issue numbers are in jdrly/gw2-on-mac. To list the hunks:
 
 ```zsh
-git diff 5f1357d9069 HEAD -U0 -- dlls server include configure configure.ac | grep -E '^(diff --git|@@)'
+git diff c8d00efb0e1 HEAD -U0 -- dlls server include configure configure.ac | grep -E '^(diff --git|@@)'
 ```
 
 ## Hooks
@@ -40,7 +40,7 @@ without its `WINE_HEAT_`, `WINE_MACDRV_` or `WINE_MAC_` prefix.
 | `dlls/ntdll/unix/msync.c` | `msync_wait_single` | Times the sleep, and counts the sleepers on a semaphore | `COUNT`, `WAKE=skip` | #40, #99 |
 | `dlls/ntdll/unix/msync.c` | `msync_wait_multiple` | Times the sleep, and counts the contention bailout's unregister, which athei's msync makes since Mach9 0.4.0 | `COUNT` | #44, #99 |
 | `dlls/ntdll/unix/msync.c` | `signal_all` | Takes a semaphore release's count for `one` and `skip`, and times each wake call. Under `COUNT=detail` I sample remaining credits before each semaphore wake. `skip` decides by msync's reference count and this process's sleepers. With `eventcount` I first wake the private sleepers of a semaphore, after a put-back too | `WAKE`, `COUNT` | #40, #99, #249, #484, #532 |
-| `dlls/ntdll/unix/msync.c` | `msync_release_semaphore_obj`, `msync_set_event_obj`, `msync_pulse_event_obj`, `msync_release_mutex_obj`, `wake_for_release`, the put-back in `wait_objs` | Pass `signal_all` its count (0 for all but a semaphore's release), and count releases and sets. The count and the wakes, the private one of `eventcount` too, stay between athei's `defer_signals()` and `allow_signals()`, so a thread killed or suspended there still makes its wake. With `SEM_ONE_SPIN` I try wait-free direct atomic handoff for `count == 1` before touching `sem->count` or calling `__ulock_wake`. Under `COUNT=detail` I record credits, prior count, multiple waiters and references | `WAKE`, `COUNT`, `SEM_ONE_SPIN` | #40, #99, #484, #519, #532 |
+| `dlls/ntdll/unix/msync.c` | `msync_release_semaphore_obj`, `msync_set_event_obj`, `msync_pulse_event_obj`, `msync_release_mutex_obj`, `wake_for_release`, `put_back_auto_event`, the put-back in `wait_objs` | Pass `signal_all` its count (0 for all but a semaphore's release), and count releases and sets. The count and the wakes, the private one of `eventcount` too, stay between athei's `defer_signals()` and `allow_signals()`, so a thread killed or suspended there still makes its wake. With `SEM_ONE_SPIN` I try wait-free direct atomic handoff for `count == 1` before touching `sem->count` or calling `__ulock_wake`. Under `COUNT=detail` I record credits, prior count, multiple waiters and references | `WAKE`, `COUNT`, `SEM_ONE_SPIN` | #40, #99, #484, #519, #532 |
 | `dlls/ntdll/unix/msync.c` | after `struct semaphore`, `msync_abort_thread` | I include `heatsem.h` and `heatevc.h`, and drop claims held by a killed thread | `SEM_ONE_SPIN`, `WAKE=eventcount` | #519, #532 |
 | `dlls/ntdll/unix/msync.c` | `heat_spin_objs` (new) | I spin on events and on a semaphore with precomputed tick budgets under `SPIN_ISB`. On events I ask athei's `must_wait_for_event()`, which counts the spinner as a waiter, so a pulse leaves a release for it | `SPIN=event`, `SPIN=sem`, `SPIN_ISB` | #45, #527, #532 |
 | `dlls/ntdll/unix/msync.c` | `wait_objs` | Counts waits and wakeups, spins once before the first sleep, and with `one` a wait-all woken on a semaphore passes the wake on. With `SEM_ONE_SPIN`, I record each take of a semaphore for the warm test, a direct handoff returns `WAIT_0` immediately, and a spin that saw the count rise tries the count again before it sleeps. With `eventcount` a single, non-alertable wait with a timeout on a local semaphore sleeps in `heat_evc_wait()`. Its lazy deadline is in the second table | `COUNT`, `SPIN`, `WAKE=one`, `WAKE=eventcount`, `SEM_ONE_SPIN` | #40, #45, #99, #519, #532, #550 |
@@ -118,7 +118,7 @@ without its `WINE_HEAT_`, `WINE_MACDRV_` or `WINE_MAC_` prefix.
 ## Fixes without a switch
 
 Changes to athei's or Wine's behaviour that are always on. I checked the "Upstream has it" column
-against athei/wine `5f1357d9069`, the commit of Mach9 0.9.0, on 2026-12-27.
+against athei/wine `c8d00efb0e1`, the commit of Mach9 0.9.2, on 2027-01-02.
 I dropped my two fixes to the wait-all's rollback, #44's and #219's: his `4e275ab78e5` has both.
 I dropped the AutoFill, Rosetta, yield, sleep, cursor warp, display mode and window restore
 backports. I use the engine's builtin unixlib lifetime handling (`a5c9836`) and keep my signal

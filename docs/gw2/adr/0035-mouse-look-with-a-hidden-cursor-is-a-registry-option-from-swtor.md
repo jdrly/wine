@@ -96,6 +96,8 @@ there to find the cause. A quick turn straight to the side can log that line too
 - win32u keeps the GameController mouse's raw frames for each thread until that thread sends something else, or
   until there are 64. In relative mode the main thread sends clicks and scrolls but no moves, so a program with
   this option that reads raw input too gets its frames later. SWTOR reads none, and it is the option's only user.
+- Since Mach9 0.9.2 the driver tells win32u when a program posted a move, for which GameController has no
+  frame. A move in relative mode counts as the mouse's own, so its raw motion still comes from those frames.
 - With `UseConfinementCursorClipping=n` a clipped cursor stays out of relative mode, since that way
   of clipping keeps the mouse and the cursor apart itself.
 - Mission Control is no Space change and leaves the application active, so while the button is held
