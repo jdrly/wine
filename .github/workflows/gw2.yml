@@ -1,0 +1,1059 @@
+# gw2: my CI runs on Depot, from .depot/workflows/gw2.yml (docs/gw2/adr/0040). This is the same workflow
+# on GitHub's runners, for the day Depot can't run it. Like Depot's it starts by hand only:
+#
+#   gh workflow run gw2.yml --repo jdrly/wine --ref <branch> [-f scope=<scope>] [-f publish=true]
+#
+# A run from here has the engine's own runner, and gets the strict gate once XCODE_VERSION is the
+# engine's too. The header of
+# .depot/workflows/gw2.yml says what the inputs do and what the two gates are. From name: on the two
+# files are the same but for the runners' names, and Lint fails when they aren't, so I edit both.
+name: GW2
+
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: What to build and test
+        type: choice
+        options: [auto, full, winemac, mmdevapi, d3dx9, dwrite, kernel32, steamclient, winemac+steamclient, ntdll]
+        default: full
+      publish:
+        description: Add the archives to arm64-builds, from gw2-on-mac only
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  COMMIT: ${{ github.sha }}
+  # the build's scripts, from the same commit
+  GW2: ${{ github.workspace }}/gw2-ci/.github/gw2
+  # athei/wine's commit Mach9 0.9.0 was built from (wine-12.0-rc3-185-g5f1357d9069), where gw2-on-mac starts
+  BASE_COMMIT: 5f1357d9069026ab2105964809f4192898f62753
+  # The runner and Xcode my build and tests use. The job's runs-on is an alias of RUNNER's anchor,
+  # since runs-on can't read env. With the engine's two below, my build of the engine's commit gets
+  # the strict gate; with any other, the structural one. Depot's depot-macos-27 and GitHub's xcode-27
+  # both have Xcode 27.2, and neither selects it by itself. It is the one my app and my DXMT fork
+  # build with. Mach9 0.9.0 was built with Xcode 27.3's release candidate, so both get the structural
+  # gate until I move XCODE_VERSION.
+  RUNNER: &runner xcode-27
+  XCODE_VERSION: "27.2"
+  # I matched Mach9 v0.9.0's release run 51960224495 (xcode-27-arm64 20261216.0451.1,
+  # Xcode 27.3 Release Candidate, clang-2100.5.3.3), pins/redist.env and bin/lib/profile.sh.
+  ENGINE_RUNNER: xcode-27
+  ENGINE_XCODE_VERSION: "27.3"
+  LLVM_MINGW_VERSION: "20261117"
+  LLVM_MINGW_SHA256: 98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa
+  MACH9_VERSION: v0.9.0
+  MACH9_SHA256: 043b890206cb43547be4cb31effba7e85bbf3e89f88212583fb3eb6e37724ae9
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  changes:
+    name: What this run owes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      scope: ${{ steps.scope.outputs.scope }}
+      libs: ${{ steps.scope.outputs.libs }}
+      steamclient: ${{ steps.scope.outputs.steamclient }}
+      engine_bugs: ${{ steps.scope.outputs.engine_bugs }}
+      selftest: ${{ steps.scope.outputs.selftest }}
+      lanes: ${{ steps.scope.outputs.lanes }}
+      kinds: ${{ steps.scope.outputs.kinds }}
+      publish: ${{ steps.scope.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/gw2
+          persist-credentials: false
+      # The inputs reach every other job through this step's outputs. It fails on a run that asks to
+      # publish what it can't, and then nothing else starts.
+      - name: What the scope reaches
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SCOPE: ${{ inputs.scope }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          rc=0
+          python3 -I .github/gw2/scope.py run >"$RUNNER_TEMP/plan" 2>"$RUNNER_TEMP/why" || rc=$?
+          tee -a "$GITHUB_STEP_SUMMARY" <"$RUNNER_TEMP/why"
+          tee -a "$GITHUB_OUTPUT" <"$RUNNER_TEMP/plan"
+          exit "$rc"
+
+  tested:
+    name: Tested tree
+    needs: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+    outputs:
+      green: ${{ steps.check.outputs.green || '0' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: scripts
+        if: needs.changes.outputs.publish == '1'
+        continue-on-error: true
+        timeout-minutes: 1
+        with:
+          ref: ${{ env.COMMIT }}
+          sparse-checkout: .github/gw2
+          persist-credentials: false
+      - name: Whether a full run tested this tree
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PUBLISH: ${{ needs.changes.outputs.publish }}
+          CHECKOUT: ${{ steps.scripts.outcome }}
+        run: |
+          result=green=0
+          if [[ $CHECKOUT == success ]]; then
+            result=$(timeout 180 python3 -I .github/gw2/tested.py 2>>"$GITHUB_STEP_SUMMARY") || result=green=0
+          fi
+          echo "$result" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ntdll.so, winemac.so, mmdevapi.dll, d3dx9_43.dll, dwrite.dll, kernel32.dll and gw2steamclient
+    needs: [changes, tested]
+    if: needs.changes.outputs.scope != 'docs'
+    runs-on: *runner
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      # what publish asks for when tested found no green run of this tree
+      full: ${{ steps.window.outcome == 'success' && steps.core.outcome == 'success' && steps.heat.outcome == 'success' }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "27.0"
+      SCOPE: ${{ needs.changes.outputs.scope }}
+      PUBLISH: ${{ needs.changes.outputs.publish }}
+      # some of ntdll, winemac, mmdevapi, d3dx9, dwrite and kernel32. Not LIBS: configure links its
+      # tests with what that names
+      GW2_LIBS: ${{ needs.changes.outputs.libs }}
+      # 1 to build gw2steamclient.dll and .so too (docs/gw2/adr/0037). They are in no loop over
+      # GW2_LIBS, since the engine and its commit have nothing to compare them with
+      STEAMCLIENT: ${{ needs.changes.outputs.steamclient }}
+      ENGINE_BUGS: ${{ needs.changes.outputs.engine_bugs }}
+      SRC: /Users/runner/work/mach9/mach9/src
+      BUILD: /Users/runner/work/mach9/mach9/build/wine
+      MINGW_DIR: ${{ github.workspace }}/toolchains/llvm-mingw
+      CCACHE_MAXSIZE: 1G
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    steps:
+      # first, so a missing Xcode stops the job within a minute
+      - name: Select Xcode
+        run: |
+          # GitHub names its image in these two. Depot sets neither, so there it is the runner and macOS
+          IMAGE="${ImageOS:-$RUNNER} ${ImageVersion:-$(sw_vers -productVersion)-$(sw_vers -buildVersion)}"
+          echo "IMAGE=$IMAGE" >>"$GITHUB_ENV"
+          {
+            echo "### Runner"
+            echo '```'
+            echo "image $IMAGE, macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
+            ls -d /Applications/Xcode_*.app
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          app=/Applications/Xcode_$XCODE_VERSION.app
+          if [[ ! -d $app ]]; then
+            echo "::error::Xcode $XCODE_VERSION isn't on this runner's image ($IMAGE). Pick one it has in XCODE_VERSION, or the engine's $ENGINE_XCODE_VERSION on $ENGINE_RUNNER."
+            exit 1
+          fi
+          sudo xcode-select -s "$app"
+          # the gate for my build of the engine's commit: strict only with the engine's runner and Xcode
+          gate=structural
+          [[ $RUNNER == "$ENGINE_RUNNER" && $XCODE_VERSION == "$ENGINE_XCODE_VERSION" ]] && gate=strict
+          echo "GATE=$gate" >>"$GITHUB_ENV"
+          echo "runner $RUNNER, Xcode $XCODE_VERSION (the engine's: $ENGINE_RUNNER, Xcode $ENGINE_XCODE_VERSION): the $gate gate" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Toolchain"
+            echo '```'
+            xcodebuild -version | sed -n 1p
+            echo "macOS SDK $(xcrun -sdk macosx --show-sdk-version)"
+            clang --version | sed -n 1p
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      # (no checkout of the whole tree at the workspace's root: the source is the one in src below)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: gw2-ci
+          # tests/gw2 for run.zsh, which trees.zsh boots the prefixes with
+          sparse-checkout: |
+            .github/gw2
+            tests/gw2
+          persist-credentials: false
+      - name: The scripts are this workflow's
+        run: |
+          [[ $(git -C gw2-ci rev-parse HEAD) == "$GITHUB_SHA" && -f $GW2/wine.zsh && -f $GW2/compare.py ]] ||
+            { echo "::error::the scripts of $GITHUB_SHA, the commit this workflow file is from, aren't there"; exit 1; }
+          echo "scripts from $GITHUB_SHA, source from $COMMIT"
+      # The source to build, with every commit for git describe, and each folder and file only once
+      # something needs it. With the folders of the whole history the fetch alone took 23 s.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          path: src
+          fetch-depth: 0
+          filter: tree:0
+          persist-credentials: false
+      - name: zsh syntax
+        run: for f in src/.github/gw2/*.zsh src/tests/gw2/*.zsh src/tests/gw2/native/*.zsh; do zsh -n "$f"; echo "ok $f"; done
+      - name: Restore Mach9
+        id: mach9
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: mach9-tarball-${{ env.MACH9_VERSION }}
+          path: toolchains/mach9.tar.xz
+      - name: Download Mach9
+        if: steps.mach9.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p toolchains
+          curl -fsSL --retry 3 -o toolchains/mach9.tar.xz \
+            "https://github.com/athei/mach9/releases/download/$MACH9_VERSION/wine-$MACH9_VERSION-macos-arm64.tar.xz"
+      # trees.zsh checks the tarball's sha256, so only a checked one is saved
+      - name: Unpack the engine
+        run: |
+          "$GW2/trees.zsh" unpack toolchains/mach9.tar.xz "$RUNNER_TEMP"
+          echo "ENGINE=$RUNNER_TEMP/engine/wine/lib/wine" >>"$GITHUB_ENV"
+      - name: Save Mach9
+        if: steps.mach9.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: mach9-tarball-${{ env.MACH9_VERSION }}
+          path: toolchains/mach9.tar.xz
+
+      # the tarball and not the unpacked folder, so every run checks it: Depot doesn't promise that a run
+      # on gw2-on-mac can't get a cache another branch's wrote (docs/gw2/adr/0040)
+      - name: Restore llvm-mingw
+        id: mingw
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: llvm-mingw-tarball-${{ env.LLVM_MINGW_VERSION }}
+          path: toolchains/llvm-mingw.tar.xz
+      - name: Download llvm-mingw
+        if: steps.mingw.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --retry 3 -o toolchains/llvm-mingw.tar.xz \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/llvm-mingw-$LLVM_MINGW_VERSION-ucrt-macos-universal.tar.xz"
+      - name: Unpack llvm-mingw
+        run: |
+          echo "$LLVM_MINGW_SHA256  toolchains/llvm-mingw.tar.xz" | shasum -a 256 -c
+          mkdir "$MINGW_DIR"
+          tar -xf toolchains/llvm-mingw.tar.xz -C "$MINGW_DIR" --strip-components 1
+      - name: Save llvm-mingw
+        if: steps.mingw.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: llvm-mingw-tarball-${{ env.LLVM_MINGW_VERSION }}
+          path: toolchains/llvm-mingw.tar.xz
+
+      # Mach9's pins/brew-formulae, as far as Wine's configure looks for them, plus ccache (#501)
+      - name: Install Homebrew's bison, freetype, gnutls, SDL and ccache
+        run: |
+          brew install bison freetype gnutls sdl2-compat pkgconf ccache
+          # win32u.so's freetype.c is compiled against these headers; Mach9's v0.9.0 release run had 2.15.0
+          FREETYPE_VERSION=$(brew list --versions freetype | cut -d' ' -f2)
+          echo "FREETYPE_VERSION=$FREETYPE_VERSION" >>"$GITHUB_ENV"
+          echo "Homebrew's FreeType: $FREETYPE_VERSION, $(ccache --version | sed -n 1p)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # jdrly/gw2-on-mac#253: configure's answers (config.cache, autoconf's own file for them),
+      # kept under a key that names everything they depend on: the image, Xcode and its SDK,
+      # Homebrew's packages, llvm-mingw, the deployment target, the engine's commit and wine.zsh.
+      # A run that doesn't publish starts its configure from them and skips the compile checks. A
+      # publishing run never does: its configure asks everything again, and its answers have to be the
+      # kept ones. Only such a run fills the cache, since another branch's run could read what a branch's
+      # run left there (docs/gw2/adr/0040).
+      - name: The key of configure's answers
+        run: |
+          # each input on its own line at the top level, so a probe that fails stops the step
+          # instead of leaving its line out of the key
+          inputs=$RUNNER_TEMP/configure-key.txt
+          macos=$(sw_vers -buildVersion)
+          {
+            echo "$IMAGE $macos"
+            xcodebuild -version
+            xcrun -sdk macosx --show-sdk-version
+            clang --version
+            brew list --versions bison freetype gnutls sdl2-compat pkgconf
+            echo "$LLVM_MINGW_VERSION $MACOSX_DEPLOYMENT_TARGET $BASE_COMMIT"
+            shasum -a 256 <"$GW2/wine.zsh"
+          } >"$inputs"
+          cat "$inputs"
+          key=$(shasum -a 256 <"$inputs" | cut -d' ' -f1)
+          echo "CONFIG_KEY=wine-configure-answers-$key" >>"$GITHUB_ENV"
+      - name: Restore configure's answers
+        id: answers
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ env.CONFIG_KEY }}
+          path: ${{ runner.temp }}/config.cache
+      # jdrly/gw2-on-mac#569: my build of the engine's commit, its objects and what the compares read
+      # of it, as a full publishing run left it. The key names what it depends on: the macOS build, Xcode
+      # and its SDK, the compilers, Homebrew's packages, the deployment target, the engine and its
+      # commit, the gate and the scripts. The commit at its end only lets each such run leave a fresh one,
+      # since a cache is never replaced. A run that doesn't publish reads it and never writes one. It
+      # builds the engine's commit itself without one, and when it owes the broken builds, which start
+      # from that build's tree.
+      - name: The key of the base build
+        id: basekey
+        run: |
+          inputs=$RUNNER_TEMP/baseline-key.txt
+          macos=$(sw_vers -buildVersion)
+          {
+            echo "$macos $GATE"
+            xcodebuild -version
+            xcrun -sdk macosx --show-sdk-version
+            clang --version
+            "$MINGW_DIR/bin/clang" --version
+            brew list --versions bison freetype gnutls sdl2-compat pkgconf
+            echo "$LLVM_MINGW_VERSION $LLVM_MINGW_SHA256 $MACOSX_DEPLOYMENT_TARGET $BASE_COMMIT $MACH9_SHA256"
+            for f in wine.zsh compare.py pe.zsh; do shasum -a 256 <"$GW2/$f"; done
+          } >"$inputs"
+          cat "$inputs"
+          echo "prefix=wine-baseline-$(shasum -a 256 <"$inputs" | cut -d' ' -f1)-" >>"$GITHUB_OUTPUT"
+      - name: Restore the base build
+        id: basecache
+        if: env.PUBLISH != '1' && needs.changes.outputs.selftest != '1'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.basekey.outputs.prefix }}${{ env.COMMIT }}
+          restore-keys: ${{ steps.basekey.outputs.prefix }}
+          path: ${{ runner.temp }}/baseline
+      # hit=1 when it is all there. Anything less is a miss, and is built again from nothing
+      - name: Whether the base build is a kept one
+        id: kept
+        env:
+          FROM: ${{ steps.basecache.outputs.cache-matched-key }}
+        run: |
+          b=$RUNNER_TEMP/baseline hit=1
+          for f in ntdll.so winemac.so mmdevapi.dll d3dx9_43.dll dwrite.dll kernel32.dll build.log Makefile headers.txt \
+            objects/ntdll objects/winemac objects/{mmdevapi,d3dx9,dwrite,kernel32}/{aarch64,arm64ec}-windows; do
+            [[ -s $b/$f ]] || hit=0
+          done
+          [[ -n $FROM ]] || hit=0
+          (( hit )) || rm -rf "$b"
+          if [[ -z $GW2_LIBS ]]; then hit=1 why="not needed, no file of the engine's is built"
+          elif (( hit )); then why="kept as $FROM"
+          else why="built in this run"; fi
+          echo "hit=$hit" >>"$GITHUB_OUTPUT"
+          echo "The build of the engine's commit: $why" | tee -a "$GITHUB_STEP_SUMMARY"
+      # at the engine's commit when this run builds it, otherwise at this commit right away
+      - name: Configure
+        env:
+          KEPT: ${{ steps.kept.outputs.hit }}
+        run: |
+          mkdir -p "${SRC%/*}"
+          mv src "$SRC"
+          from=$BASE_COMMIT
+          if [[ $KEPT == 1 ]]; then from=$COMMIT; fi
+          "$GW2/wine.zsh" prepare "$from"
+          kept=$RUNNER_TEMP/config.cache
+          if [[ $PUBLISH != 1 && -f $kept ]]; then
+            mkdir -p "$BUILD"
+            cp "$kept" "$BUILD/config.cache"
+            echo "configure starts from the answers kept under $CONFIG_KEY" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          "$GW2/wine.zsh" configure
+          if [[ $PUBLISH == 1 && -f $kept ]]; then
+            diff "$kept" "$BUILD/config.cache" ||
+              { echo "::error::configure's answers aren't the ones kept under $CONFIG_KEY: something the key doesn't name changed them"; exit 1; }
+            echo "configure's answers are the ones kept under $CONFIG_KEY" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          [[ -f $kept ]] || cp "$BUILD/config.cache" "$kept"
+      - name: Save configure's answers
+        if: env.PUBLISH == '1' && steps.answers.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ env.CONFIG_KEY }}
+          path: ${{ runner.temp }}/config.cache
+
+      # jdrly/gw2-on-mac#501: compiler cache for wine.zsh build. A run that doesn't publish reads the
+      # newest cache of its toolchain. A publishing run never reads one and compiles through an empty
+      # cache, so what Publish uploads is always built fresh in its own run. A full one saves its own
+      # under its commit.
+      - name: The key of the compiler cache
+        id: ccache
+        run: |
+          inputs=$RUNNER_TEMP/ccache-key.txt
+          {
+            xcodebuild -version
+            xcrun -sdk macosx --show-sdk-version
+            /usr/bin/clang --version | sed -n 1p
+            echo "floor $MACOSX_DEPLOYMENT_TARGET"
+            echo "llvm-mingw $LLVM_MINGW_VERSION"
+            "$MINGW_DIR/bin/clang" --version | sed -n 1p
+            echo "base $BASE_COMMIT"
+          } >"$inputs"
+          cat "$inputs"
+          id=$(shasum -a 256 <"$inputs" | cut -c1-16)
+          {
+            echo "prefix=wine-ccache-$id-"
+            echo "key=wine-ccache-$id-$COMMIT"
+          } >>"$GITHUB_OUTPUT"
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >>"$GITHUB_ENV"
+          echo "compiler cache key: wine-ccache-$id-$COMMIT"
+      - name: Restore the compiler cache
+        if: env.PUBLISH != '1'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.ccache.outputs.key }}
+          restore-keys: ${{ steps.ccache.outputs.prefix }}
+          path: ${{ runner.temp }}/ccache
+      - name: The compiler cache counts this run only
+        run: |
+          mkdir -p "$CCACHE_DIR"
+          ccache --zero-stats
+
+      # ccache reads nothing it has kept here, whatever the run
+      - name: Build the engine's commit
+        id: base
+        if: steps.kept.outputs.hit != '1'
+        run: |
+          b=$RUNNER_TEMP/baseline
+          mkdir -p "$b/objects"
+          # shellcheck disable=SC2086 # GW2_LIBS is a list of names
+          CCACHE_RECACHE=1 "$GW2/wine.zsh" build $GW2_LIBS | tee "$b/build.log"
+          for lib in $GW2_LIBS; do
+            # what the patched build's objects are compared with, with the times its link saw. A PE
+            # object of the Mac driver is in a subdirectory of its own (aarch64-windows/), so the
+            # globs take the unix ones only.
+            case $lib in
+              ntdll)
+                cp -p "$BUILD/dlls/ntdll/ntdll.so" "$b/"
+                mkdir "$b/objects/ntdll"
+                cp -p "$BUILD"/dlls/ntdll/unix/*.o "$b/objects/ntdll/" ;;
+              winemac)
+                cp -p "$BUILD/dlls/winemac.drv/winemac.so" "$b/"
+                mkdir "$b/objects/winemac"
+                cp -p "$BUILD"/dlls/winemac.drv/*.o "$b/objects/winemac/" ;;
+              mmdevapi | d3dx9 | dwrite | kernel32)
+                # the PE file as the engine ships it, stripped (jdrly/gw2-on-mac#387), and the build's
+                # directory for each half of the ARM64X file, whose PE objects and compiled resources
+                # pe.zsh compares, those in a subdirectory (dwrite's shapers/) too
+                if [[ $lib == d3dx9 ]]; then module=d3dx9_43; else module=$lib; fi
+                "$GW2/pe.zsh" stage "$BUILD/dlls/$module/aarch64-windows/$module.dll" "$b/$module.dll"
+                mkdir -p "$b/objects/$lib"
+                cp -Rp "$BUILD/dlls/$module"/{aarch64,arm64ec}-windows "$b/objects/$lib/" ;;
+            esac
+          done
+          # makedep's rules: each object's inputs, which decide whether a commit touched it
+          cp "$BUILD/Makefile" "$b/Makefile"
+          # config.h and the generated headers, which reach an object besides its source
+          (cd "$BUILD" && find include -type f -print0 | sort -z | xargs -0 shasum -a 256) >"$b/headers.txt"
+          # what the broken builds below are held to with the strict gate: the engine's files, or with
+          # the structural gate my base build of them in a copy of the engine's unix directory (the
+          # compare reads the engine's other modules there)
+          reference=$ENGINE/aarch64-unix
+          if [[ $GATE != strict && $SCOPE == full ]]; then
+            reference=$RUNNER_TEMP/reference
+            cp -R "$ENGINE/aarch64-unix" "$reference"
+            cp "$b/ntdll.so" "$b/winemac.so" "$reference/"
+          fi
+          echo "REFERENCE=$reference" >>"$GITHUB_ENV"
+      # a kept base build too: whatever the cache held, it is the engine's file or the job stops
+      - name: Baseline compare
+        id: baseline
+        run: |
+          status=0
+          for lib in $GW2_LIBS; do
+            case $lib in
+              # jdrly/gw2-on-mac#387: the same machine, sections, exports and imports as the
+              # engine's, and its bytes a report
+              mmdevapi | d3dx9 | dwrite | kernel32)
+                if [[ $lib == d3dx9 ]]; then dll=d3dx9_43.dll; else dll=$lib.dll; fi
+                "$GW2/pe.zsh" compare "$RUNNER_TEMP/baseline/$dll" "$ENGINE/aarch64-windows/$dll" \
+                  >"$RUNNER_TEMP/baseline-$lib.md" || status=1 ;;
+              *)
+                python3 -I "$GW2/compare.py" baseline "$lib.so" "$RUNNER_TEMP/baseline/$lib.so" "$ENGINE/aarch64-unix" \
+                  "$GATE" >"$RUNNER_TEMP/baseline-$lib.md" || status=1 ;;
+            esac
+            tee -a "$GITHUB_STEP_SUMMARY" <"$RUNNER_TEMP/baseline-$lib.md"
+          done
+          exit "$status"
+      # what differs, for the first functions the compare's listing names (the listing is not the gate)
+      - name: Disassemble what differs
+        if: failure() && steps.baseline.outcome == 'failure'
+        run: |
+          for lib in $GW2_LIBS; do
+            # the two Mach-O files
+            case $lib in ntdll | winemac) ;; *) continue ;; esac
+            engine=$ENGINE/aarch64-unix/$lib.so
+            # shellcheck disable=SC2016 # the backticks are the report's
+            sed -n 's/^  - `[A-Za-z0-9_/]*\.[cm]: \(.*\)`$/\1/p' "$RUNNER_TEMP/baseline-$lib.md" | sed -n 1,5p | while IFS= read -r f; do
+              f=${f% (only in one)}
+              # a C function's symbol has an underscore before its name, an Objective-C method's doesn't
+              case $f in [-+]\[*) sym=$f ;; *) sym=_$f ;; esac
+              echo "== $lib.so: $f (< the engine's, > mine)"
+              diff <(xcrun objdump -d --no-show-raw-insn --no-leading-addr --disassemble-symbols="$sym" "$engine" | tail -n +5) \
+                <(xcrun objdump -d --no-show-raw-insn --no-leading-addr --disassemble-symbols="$sym" "$RUNNER_TEMP/baseline/$lib.so" | tail -n +5) || true
+            done
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure() && steps.baseline.outcome == 'failure'
+        with:
+          name: baseline-${{ env.COMMIT }}
+          path: |
+            ${{ runner.temp }}/baseline/ntdll.so
+            ${{ runner.temp }}/baseline/winemac.so
+            ${{ runner.temp }}/baseline/mmdevapi.dll
+            ${{ runner.temp }}/baseline/d3dx9_43.dll
+            ${{ runner.temp }}/baseline/dwrite.dll
+            ${{ runner.temp }}/baseline/kernel32.dll
+          retention-days: 7
+
+      # One line of NtYieldExecution changed: a second swtch call, which also moves every
+      # function the linker puts after it. The byte gate against $REFERENCE (the engine's file, or
+      # with another toolchain my base build) has to fail, and its listing has to name
+      # NtYieldExecution and nothing outside sync.c, where NtDelayExecution may have it inlined.
+      - name: The baseline compare fails on a broken build
+        if: ${{ !cancelled() && steps.base.outcome == 'success' && needs.changes.outputs.selftest == '1' }}
+        run: |
+          f=dlls/ntdll/unix/sync.c
+          sed -i '' '/^NTSTATUS WINAPI NtYieldExecution/,/^}/s/^    return swtch()/    swtch(); return swtch()/' "$SRC/$f"
+          # with "|| exit": macOS's bash 3.2 doesn't stop at a failed [[ ]] under -e
+          [[ $(git -C "$SRC" diff --numstat) == $'1\t1\t'"$f" ]] || { echo "::error::the line to change isn't in $f"; exit 1; }
+          CCACHE_RECACHE=1 "$GW2/wine.zsh" build
+          status=0
+          python3 -I "$GW2/compare.py" baseline ntdll.so "$BUILD/dlls/ntdll/ntdll.so" "$REFERENCE" strict \
+            >"$RUNNER_TEMP/broken.md" || status=$?
+          git -C "$SRC" checkout -- "$f"
+          cat "$RUNNER_TEMP/broken.md"
+          # shellcheck disable=SC2016 # the backticks are the report's
+          [[ $status == 1 ]] && grep -qF '`sync.c: NtYieldExecution`' "$RUNNER_TEMP/broken.md" &&
+            ! grep '^  - `' "$RUNNER_TEMP/broken.md" | grep -v '^  - `sync\.c: '
+      # One line of an Objective-C method changed: -[WineContentView setIOSurface:] retains the
+      # surface twice. No selector or string is added, so only __text changes, and every function
+      # after it moves. The byte gate against $REFERENCE has to fail on winemac.so, and its listing
+      # has to name the method and nothing outside cocoa_window.m.
+      - name: The baseline compare fails on a broken Objective-C method
+        if: ${{ !cancelled() && steps.base.outcome == 'success' && needs.changes.outputs.selftest == '1' }}
+        run: |
+          f=dlls/winemac.drv/cocoa_window.m
+          sed -i '' '/^    - (void) setIOSurface:(IOSurface[*])surface$/,/^    }$/s/^        \[surface retain\];$/        [surface retain]; [surface retain];/' "$SRC/$f"
+          [[ $(git -C "$SRC" diff --numstat) == $'1\t1\t'"$f" ]] || { echo "::error::the line to change isn't in $f"; exit 1; }
+          CCACHE_RECACHE=1 "$GW2/wine.zsh" build
+          status=0
+          python3 -I "$GW2/compare.py" baseline winemac.so "$BUILD/dlls/winemac.drv/winemac.so" "$REFERENCE" strict \
+            >"$RUNNER_TEMP/broken-winemac.md" || status=$?
+          git -C "$SRC" checkout -- "$f"
+          cat "$RUNNER_TEMP/broken-winemac.md"
+          # shellcheck disable=SC2016 # the backticks are the report's
+          [[ $status == 1 ]] && grep -qF '`cocoa_window.m: -[WineContentView setIOSurface:]`' "$RUNNER_TEMP/broken-winemac.md" &&
+            ! grep '^  - `' "$RUNNER_TEMP/broken-winemac.md" | grep -v '^  - `cocoa_window\.m: '
+
+      # A run that doesn't publish takes what ccache has of the objects, so only what the change touches
+      # is compiled. A publishing run compiles every object.
+      - name: Build this commit
+        id: head
+        if: ${{ !cancelled() && (steps.base.outcome == 'success' || steps.kept.outputs.hit == '1') }}
+        run: |
+          "$GW2/wine.zsh" checkout "$COMMIT"
+          # every object made again, so none compared is one the base build left behind
+          date +%s >"$RUNNER_TEMP/checkout-time"
+          rm -f "$BUILD"/dlls/ntdll/unix/*.o "$BUILD"/dlls/winemac.drv/*.o "$BUILD"/dlls/{mmdevapi,d3dx9_43,dwrite,kernel32}/{aarch64,arm64ec}-windows/{,shapers/}*.{o,res}
+          # unset and not 0, which ccache refuses
+          if [[ $PUBLISH == 1 ]]; then export CCACHE_RECACHE=1; fi
+          steam=
+          if [[ $STEAMCLIENT == 1 ]]; then steam=steamclient; fi
+          # shellcheck disable=SC2086 # GW2_LIBS is a list of names, and steam is one or nothing
+          "$GW2/wine.zsh" build $GW2_LIBS $steam | tee "$RUNNER_TEMP/head-build.log"
+          [[ -n $GW2_LIBS ]] || exit 0
+          # one file's build makes fewer generated headers than all six's, so I look for one that
+          # the base build doesn't have or has otherwise
+          (cd "$BUILD" && find include -type f -print0 | sort -z | xargs -0 shasum -a 256) >"$RUNNER_TEMP/head-headers.txt"
+          [[ -s $RUNNER_TEMP/head-headers.txt ]] || { echo "::error::the build has no generated headers"; exit 1; }
+          if grep -vxFf "$RUNNER_TEMP/baseline/headers.txt" "$RUNNER_TEMP/head-headers.txt"; then
+            echo "::error::config.h or a generated header isn't the base build's"
+            exit 1
+          fi
+      - name: Compiler cache statistics
+        if: ${{ !cancelled() && steps.head.outcome != 'skipped' }}
+        run: |
+          {
+            echo "### Compiler cache"
+            echo '```'
+            ccache --show-stats
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Compare
+        id: compare
+        if: ${{ !cancelled() && steps.head.outcome == 'success' }}
+        run: |
+          b=$RUNNER_TEMP/baseline
+          touched=()
+          while IFS= read -r f; do touched+=("$f"); done < <(git -C "$SRC" diff --name-only "$BASE_COMMIT" "$COMMIT")
+          status=0
+          for lib in $GW2_LIBS; do
+            case $lib in
+              ntdll) file=$BUILD/dlls/ntdll/ntdll.so ;;
+              winemac) file=$BUILD/dlls/winemac.drv/winemac.so ;;
+              mmdevapi | d3dx9 | dwrite | kernel32)
+                # jdrly/gw2-on-mac#387: stripped as the engine's: the baseline's machine, sections,
+                # exports and imports, and of its PE objects and compiled resources only those
+                # touched.sh names for the files this commit changes against the engine's may differ
+                # from my base build's. Anything else that differs, a resource of a changed .idl for
+                # one, fails the gate for me to look at. d3dx9_43.dll's sources are d3dx9_36's
+                # (PARENTSRC in its Makefile.in).
+                if [[ $lib == d3dx9 ]]; then module=d3dx9_43 from=dlls/d3dx9_36; else module=$lib from=dlls/$lib; fi
+                "$GW2/pe.zsh" stage "$BUILD/dlls/$module/aarch64-windows/$module.dll" "$RUNNER_TEMP/$module.dll"
+                mine=()
+                while IFS= read -r o; do mine+=("$o"); done < <("$GW2/touched.sh" "$SRC" "$from" "${touched[@]}")
+                {
+                  "$GW2/pe.zsh" compare "$RUNNER_TEMP/$module.dll" "$b/$module.dll" || status=1
+                  "$GW2/pe.zsh" objects "$b/objects/$lib" "$BUILD/dlls/$module" "${mine[@]}" || status=1
+                } >"$RUNNER_TEMP/compare-$lib.md"
+                tee -a "$GITHUB_STEP_SUMMARY" <"$RUNNER_TEMP/compare-$lib.md"
+                continue ;;
+            esac
+            python3 -I "$GW2/compare.py" patched "$lib.so" "$file" "$ENGINE/aarch64-unix" \
+              "$SRC" "$BUILD" "$b/$lib.so" "$b/objects/$lib" \
+              "$b/build.log" "$RUNNER_TEMP/head-build.log" "$b/Makefile" "$BUILD/Makefile" \
+              "$(cat "$RUNNER_TEMP/checkout-time")" \
+              "${touched[@]}" >"$RUNNER_TEMP/compare-$lib.md" || status=1
+            tee -a "$GITHUB_STEP_SUMMARY" <"$RUNNER_TEMP/compare-$lib.md"
+          done
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure() && steps.compare.outcome == 'failure'
+        with:
+          name: compared-${{ env.COMMIT }}
+          path: |
+            ${{ env.BUILD }}/dlls/ntdll/ntdll.so
+            ${{ env.BUILD }}/dlls/winemac.drv/winemac.so
+            ${{ runner.temp }}/mmdevapi.dll
+            ${{ runner.temp }}/d3dx9_43.dll
+            ${{ runner.temp }}/dwrite.dll
+            ${{ runner.temp }}/kernel32.dll
+          retention-days: 7
+      # from a full run alone: a restore takes the newest, which a narrower scope's would then be
+      - name: Save the compiler cache
+        if: env.PUBLISH == '1' && env.SCOPE == 'full'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.ccache.outputs.key }}
+          path: ${{ runner.temp }}/ccache
+
+      # after the compares, so a base build that fails its gate is never kept
+      - name: Save the base build
+        if: env.PUBLISH == '1' && env.SCOPE == 'full'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.basekey.outputs.prefix }}${{ env.COMMIT }}
+          path: ${{ runner.temp }}/baseline
+
+      # built once for every lane of the run, from this commit's tree, which "Build this commit" left
+      # in $SRC
+      - name: Build the test programs
+        run: |
+          [[ $(git -C "$SRC" rev-parse HEAD) == "$COMMIT" ]] || { echo "::error::$SRC isn't at $COMMIT"; exit 1; }
+          "$GW2/programs.zsh" "$SRC" "$RUNNER_TEMP/tests"
+
+      # dist/ntdll, dist/macdrv, dist/mmdevapi, dist/d3dx9, dist/dwrite and dist/kernel32: each file the
+      # run built with its VERSION and the licences. mmdevapi.dll (jdrly/gw2-on-mac#387), d3dx9_43.dll
+      # (docs/gw2/adr/0036), dwrite.dll (docs/gw2/adr/0043) and kernel32.dll (docs/gw2/adr/0045) are
+      # ARM64X files for lib/wine/aarch64-windows, stripped as the engine's, and read no switch.
+      - name: Stage
+        run: |
+          version=$(git -C "$SRC" describe HEAD)
+          [[ $version =~ ^wine-[0-9]+\.[0-9]+(-rc[0-9]+)?-[0-9]+-g[0-9a-f]+$ ]] || { echo "::error::git describe says $version"; exit 1; }
+          for lib in $GW2_LIBS; do
+            case $lib in
+              # "switches: …": the variables of the file's prefix that this commit's sources read,
+              # which have to be the file's strings with it (the app reads ntdll.so's line,
+              # jdrly/gw2-on-mac#80)
+              ntdll) kind=ntdll name=ntdll.so file=$BUILD/dlls/ntdll/ntdll.so prefix=WINE_HEAT; sources=("$SRC"/dlls/ntdll/unix/*.[ch]) ;;
+              winemac) kind=macdrv name=winemac.so file=$BUILD/dlls/winemac.drv/winemac.so prefix='WINE_MAC(DRV)?'; sources=("$SRC"/dlls/winemac.drv/*.[chm]) ;;
+              mmdevapi) kind=mmdevapi name=mmdevapi.dll file=$RUNNER_TEMP/mmdevapi.dll ;;
+              d3dx9) kind=d3dx9 name=d3dx9_43.dll file=$RUNNER_TEMP/d3dx9_43.dll ;;
+              dwrite) kind=dwrite name=dwrite.dll file=$RUNNER_TEMP/dwrite.dll ;;
+              kernel32) kind=kernel32 name=kernel32.dll file=$RUNNER_TEMP/kernel32.dll ;;
+            esac
+            dir=dist/$kind
+            mkdir -p "$dir"
+            cp "$file" "$SRC/COPYING.LIB" "$SRC/LICENSE" "$dir/"
+            {
+              echo "$version"
+              echo "commit: $COMMIT"
+              if [[ $name == *.dll ]]; then
+                echo "file: lib/wine/aarch64-windows/$name (ARM64X), the engine's own replaced"
+              else
+                "$GW2/switches.zsh" "$prefix" "$dir/$name" "${sources[@]}"
+                grep '^baseline: ' "$RUNNER_TEMP/baseline-$lib.md"
+              fi
+              echo "base: $BASE_COMMIT ($(git -C "$SRC" describe "$BASE_COMMIT"))"
+              echo "engine: Mach9 $MACH9_VERSION (wine-$MACH9_VERSION-macos-arm64.tar.xz, sha256 $MACH9_SHA256)"
+              if [[ $name == *.dll ]]; then
+                echo "toolchain: llvm-mingw $LLVM_MINGW_VERSION, stripped with its llvm-strip --strip-all as Mach9 strips the engine's PE files"
+              else
+                echo "toolchain: $RUNNER ($IMAGE), Xcode $(xcodebuild -version | sed -n 's/^Xcode //p') (macOS SDK $(xcrun -sdk macosx --show-sdk-version)), $(clang --version | sed -n 1p), llvm-mingw $LLVM_MINGW_VERSION, macOS $MACOSX_DEPLOYMENT_TARGET, Homebrew's FreeType $FREETYPE_VERSION"
+              fi
+              echo "$name: sha256 $(shasum -a 256 "$dir/$name" | cut -d' ' -f1)"
+              echo
+              cat "$RUNNER_TEMP/baseline-$lib.md"
+              echo
+              cat "$RUNNER_TEMP/compare-$lib.md"
+            } >"$dir/VERSION"
+            cat "$dir/VERSION"
+            ls -l "$dir"
+          done
+      # docs/gw2/adr/0037: dist/steamclient. No engine file to hold it to, so what I check is its
+      # shape: an ARM64X PE file with the spec's exports, and an arm64 unix one that links macOS's own
+      # libraries and Wine's ntdll.so.
+      - name: Stage gw2steamclient
+        if: env.STEAMCLIENT == '1'
+        run: |
+          dir=dist/steamclient built=$BUILD/dlls/gw2steamclient
+          mkdir -p "$dir"
+          "$GW2/pe.zsh" stage "$built/aarch64-windows/gw2steamclient.dll" "$dir/gw2steamclient.dll"
+          cp "$built/gw2steamclient.so" "$SRC/COPYING.LIB" "$SRC/LICENSE" "$dir/"
+          "$GW2/pe.zsh" shape "$dir/gw2steamclient.dll" | tee "$RUNNER_TEMP/steamclient-shape.txt"
+          grep '^Machine: .*ARM64X' "$RUNNER_TEMP/steamclient-shape.txt" >/dev/null
+          diff <(sed -nE 's/^@ cdecl ([A-Za-z_]+)\(.*/\1/p' "$SRC/dlls/gw2steamclient/gw2steamclient.spec" | sort) \
+            <(sed -nE 's/^export [0-9]+ //p' "$RUNNER_TEMP/steamclient-shape.txt" | sort -u)
+          so=$dir/gw2steamclient.so
+          [[ $(lipo -archs "$so") == arm64 ]] || { echo "::error::$so isn't arm64 alone"; exit 1; }
+          codesign --verify --strict "$so"
+          otool -L "$so" | tee "$RUNNER_TEMP/steamclient-libs.txt"
+          if tail -n +2 "$RUNNER_TEMP/steamclient-libs.txt" | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/Frameworks/|@rpath/(ntdll|gw2steamclient)\.so )'; then
+            echo "::error::$so links something else"; exit 1
+          fi
+          {
+            git -C "$SRC" describe HEAD
+            echo "commit: $COMMIT"
+            echo "files: lib/wine/aarch64-windows/gw2steamclient.dll (ARM64X) and lib/wine/aarch64-unix/gw2steamclient.so (arm64), which the engine doesn't have"
+            echo "engine: Mach9 $MACH9_VERSION (wine-$MACH9_VERSION-macos-arm64.tar.xz, sha256 $MACH9_SHA256)"
+            echo "toolchain: $RUNNER ($IMAGE), Xcode $XCODE_VERSION, llvm-mingw $LLVM_MINGW_VERSION, macOS $MACOSX_DEPLOYMENT_TARGET"
+            (cd "$dir" && shasum -a 256 gw2steamclient.dll gw2steamclient.so)
+          } >"$dir/VERSION"
+          tee -a "$GITHUB_STEP_SUMMARY" <"$dir/VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.STEAMCLIENT == '1'
+        with:
+          name: gw2steamclient-arm64-${{ env.COMMIT }}
+          path: dist/steamclient
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: contains(env.GW2_LIBS, 'ntdll')
+        with:
+          name: ntdll-arm64-${{ env.COMMIT }}
+          path: dist/ntdll
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: contains(env.GW2_LIBS, 'winemac')
+        with:
+          name: macdrv-arm64-${{ env.COMMIT }}
+          path: dist/macdrv
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: contains(env.GW2_LIBS, 'mmdevapi')
+        with:
+          name: mmdevapi-arm64-${{ env.COMMIT }}
+          path: dist/mmdevapi
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: contains(env.GW2_LIBS, 'd3dx9')
+        with:
+          name: d3dx9-arm64-${{ env.COMMIT }}
+          path: dist/d3dx9
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: contains(env.GW2_LIBS, 'dwrite')
+        with:
+          name: dwrite-arm64-${{ env.COMMIT }}
+          path: dist/dwrite
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: contains(env.GW2_LIBS, 'kernel32')
+        with:
+          name: kernel32-arm64-${{ env.COMMIT }}
+          path: dist/kernel32
+          retention-days: 7
+          if-no-files-found: error
+
+      # jdrly/gw2-on-mac#569: a scope of one file is tested here with its script alone, and
+      # winemac+steamclient with both of its two
+      - name: Test my winemac.so
+        if: env.SCOPE == 'winemac' || env.SCOPE == 'winemac+steamclient'
+        run: |
+          "$GW2/trees.zsh" unpack toolchains/mach9.tar.xz "$RUNNER_TEMP" macdrv=dist/macdrv/winemac.so
+          "$GW2/trees.zsh" boot "$RUNNER_TEMP" "$RUNNER_TEMP/tests/smoke.exe" macdrv
+          "$SRC/tests/gw2/winemac.zsh" "$RUNNER_TEMP"
+      - name: Test my mmdevapi.dll
+        if: env.SCOPE == 'mmdevapi'
+        run: |
+          "$GW2/trees.zsh" unpack toolchains/mach9.tar.xz "$RUNNER_TEMP" mmdevapi=dist/mmdevapi/mmdevapi.dll
+          "$SRC/tests/gw2/mmdevapi.zsh" "$RUNNER_TEMP"
+      - name: Test my d3dx9_43.dll
+        if: env.SCOPE == 'd3dx9'
+        run: |
+          "$GW2/trees.zsh" unpack toolchains/mach9.tar.xz "$RUNNER_TEMP" d3dx9=dist/d3dx9/d3dx9_43.dll
+          "$SRC/tests/gw2/d3dx9.zsh" "$RUNNER_TEMP"
+      - name: Test my dwrite.dll
+        if: env.SCOPE == 'dwrite'
+        run: |
+          "$GW2/trees.zsh" unpack toolchains/mach9.tar.xz "$RUNNER_TEMP" dwrite=dist/dwrite/dwrite.dll
+          "$SRC/tests/gw2/dwrite.zsh" "$RUNNER_TEMP"
+      - name: Test my kernel32.dll
+        if: env.SCOPE == 'kernel32'
+        run: |
+          "$GW2/trees.zsh" unpack toolchains/mach9.tar.xz "$RUNNER_TEMP" kernel32=dist/kernel32/kernel32.dll
+          "$SRC/tests/gw2/kernel32.zsh" "$RUNNER_TEMP"
+      - name: Test my gw2steamclient
+        if: env.SCOPE == 'steamclient' || env.SCOPE == 'winemac+steamclient'
+        run: |
+          "$GW2/trees.zsh" unpack toolchains/mach9.tar.xz "$RUNNER_TEMP" steamclient=dist/steamclient/gw2steamclient.dll \
+            steamclient=dist/steamclient/gw2steamclient.so
+          "$SRC/tests/gw2/steamclient.zsh" "$RUNNER_TEMP"
+
+      # docs/gw2/adr/0039: the lanes. This step runs only when every step above passed and tested didn't
+      # find this tree green, and no lane runs without it.
+      - name: The engine tests are owed
+        id: owed
+        if: needs.tested.outputs.green != '1' && needs.changes.outputs.lanes != '[]'
+        env:
+          LANES: ${{ needs.changes.outputs.lanes }}
+        run: |
+          {
+            echo "### Engine tests"
+            echo "$LANES on $(sysctl -n hw.ncpu) CPUs with $(( $(sysctl -n hw.memsize) / 1073741824 )) GB of memory"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          df -h "$RUNNER_TEMP"
+      # One step a lane, all with the first one's script. What a lane runs is in the scripts it calls.
+      # tested.py's self-test holds the names to these lines.
+      - name: Tests on the engine (full-window)
+        id: window
+        if: ${{ !cancelled() && steps.owed.outcome == 'success' && contains(fromJSON(needs.changes.outputs.lanes), 'full-window') }}
+        timeout-minutes: 20
+        env:
+          LANE: full-window
+        run: &lane |
+          # the lane before leaves nothing: no tree, prefix, log or program
+          rm -rf "$RUNNER_TEMP"/lane-*
+          work=$RUNNER_TEMP/lane-$LANE
+          mkdir "$work"
+          cp -Rc "$RUNNER_TEMP/tests" "$work/tests"
+          case $LANE in
+            full-window)
+              trees=(macdrv=dist/macdrv/winemac.so mmdevapi=dist/mmdevapi/mmdevapi.dll d3dx9=dist/d3dx9/d3dx9_43.dll
+                dwrite=dist/dwrite/dwrite.dll kernel32=dist/kernel32/kernel32.dll
+                steamclient=dist/steamclient/gw2steamclient.dll steamclient=dist/steamclient/gw2steamclient.so)
+              boot=(macdrv) ;;
+            *) trees=(mine=dist/ntdll/ntdll.so) boot=(engine mine) ;;
+          esac
+          "$GW2/trees.zsh" unpack toolchains/mach9.tar.xz "$work" "${trees[@]}"
+          "$GW2/trees.zsh" boot "$work" "$work/tests/smoke.exe" "${boot[@]}"
+          status=0
+          case $LANE in
+            full-window)
+              for f in winemac mmdevapi d3dx9 dwrite kernel32 steamclient; do "$SRC/tests/gw2/$f.zsh" "$work" || status=1; done ;;
+            full-core | full-heat) GW2_FULL=1 "$SRC/tests/gw2/ntdll.zsh" "${LANE#full-}" "$work" || status=1 ;;
+            ntdll-core | ntdll-heat) GW2_FULL=0 "$SRC/tests/gw2/ntdll.zsh" "${LANE#ntdll-}" "$work" || status=1 ;;
+            *) echo "::error::nothing runs the lane $LANE"; exit 1 ;;
+          esac
+          exit "$status"
+      - name: Tests on the engine (full-core)
+        id: core
+        if: ${{ !cancelled() && steps.owed.outcome == 'success' && contains(fromJSON(needs.changes.outputs.lanes), 'full-core') }}
+        timeout-minutes: 20
+        env:
+          LANE: full-core
+        run: *lane
+      - name: Tests on the engine (full-heat)
+        id: heat
+        if: ${{ !cancelled() && steps.owed.outcome == 'success' && contains(fromJSON(needs.changes.outputs.lanes), 'full-heat') }}
+        timeout-minutes: 20
+        env:
+          LANE: full-heat
+        run: *lane
+      - name: Tests on the engine (ntdll-core)
+        if: ${{ !cancelled() && steps.owed.outcome == 'success' && contains(fromJSON(needs.changes.outputs.lanes), 'ntdll-core') }}
+        timeout-minutes: 20
+        env:
+          LANE: ntdll-core
+        run: *lane
+      - name: Tests on the engine (ntdll-heat)
+        if: ${{ !cancelled() && steps.owed.outcome == 'success' && contains(fromJSON(needs.changes.outputs.lanes), 'ntdll-heat') }}
+        timeout-minutes: 20
+        env:
+          LANE: ntdll-heat
+        run: *lane
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # every commit, for SERIES.md's check, and each folder only once something needs it
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          fetch-depth: 0
+          filter: tree:0
+          sparse-checkout: |
+            .depot
+            .github
+            docs/gw2
+            include
+            dlls/ntdll/unix
+            dlls/winemac.drv
+            dlls/d3dx9_36
+            dlls/gw2steamclient
+            dlls/kernel32
+            tests/gw2
+          persist-credentials: false
+      - name: Install zsh
+        run: sudo apt-get update -q && sudo apt-get install -qy zsh
+      - name: Every check that needs no Mac
+        run: .github/gw2/lint.sh "$RUNNER_TEMP"
+
+  # tested.py looks for this job's success on a commit, by its name. A run that skipped or lost a lane
+  # must never have it, nor one that "depot ci run" started from a patched checkout, whose event is api.
+  every-case:
+    name: Every engine case ran and passed
+    needs: [changes, build, lint]
+    if: github.event_name == 'workflow_dispatch' && needs.changes.outputs.scope == 'full' && needs.build.outputs.full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: echo "a publishing run of this tree may skip the engine tests" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish
+    needs: [changes, tested, build, lint]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/gw2-on-mac' &&
+      needs.changes.outputs.publish == '1' && needs.changes.result == 'success' &&
+      needs.tested.result == 'success' && needs.build.result == 'success' && needs.lint.result == 'success' &&
+      (needs.changes.outputs.scope != 'full' || needs.tested.outputs.green == '1' || needs.build.outputs.full == 'true') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    # two runs never upload at once
+    concurrency:
+      group: gw2-publish
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE: arm64-builds
+      # the archives of the run's scope
+      KINDS: ${{ needs.changes.outputs.kinds }}
+    steps:
+      # prune.py and the pins
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          sparse-checkout: .github/gw2
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: contains(env.KINDS, 'ntdll')
+        with:
+          name: ntdll-arm64-${{ env.COMMIT }}
+          path: dist/ntdll
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: contains(env.KINDS, 'macdrv')
+        with:
+          name: macdrv-arm64-${{ env.COMMIT }}
+          path: dist/macdrv
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: contains(env.KINDS, 'mmdevapi')
+        with:
+          name: mmdevapi-arm64-${{ env.COMMIT }}
+          path: dist/mmdevapi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: contains(env.KINDS, 'd3dx9')
+        with:
+          name: d3dx9-arm64-${{ env.COMMIT }}
+          path: dist/d3dx9
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: contains(env.KINDS, 'dwrite')
+        with:
+          name: dwrite-arm64-${{ env.COMMIT }}
+          path: dist/dwrite
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: contains(env.KINDS, 'kernel32')
+        with:
+          name: kernel32-arm64-${{ env.COMMIT }}
+          path: dist/kernel32
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: contains(env.KINDS, 'gw2steamclient')
+        with:
+          name: gw2steamclient-arm64-${{ env.COMMIT }}
+          path: dist/gw2steamclient
+      - name: Pack
+        run: |
+          [[ -n $KINDS ]]
+          for kind in $KINDS; do
+            case $kind in
+              ntdll) files=(ntdll.so) mode=755 ;;
+              macdrv) files=(winemac.so) mode=755 ;;
+              # PE files, 644 as the engine has them
+              mmdevapi) files=(mmdevapi.dll) mode=644 ;;
+              d3dx9) files=(d3dx9_43.dll) mode=644 ;;
+              dwrite) files=(dwrite.dll) mode=644 ;;
+              kernel32) files=(kernel32.dll) mode=644 ;;
+              gw2steamclient) files=(gw2steamclient.dll gw2steamclient.so) mode=644 ;;
+            esac
+            name="$kind-arm64-$COMMIT.tar.xz"
+            (cd "dist/$kind" && chmod "$mode" "${files[@]}")
+            # a unix file is 755 there
+            if [[ $kind == gw2steamclient ]]; then chmod 755 "dist/$kind/gw2steamclient.so"; fi
+            chmod 644 "dist/$kind/VERSION" "dist/$kind/COPYING.LIB" "dist/$kind/LICENSE"
+            tar --sort=name --owner=0 --group=0 --numeric-owner -C "dist/$kind" -cJf "$name" "${files[@]}" VERSION COPYING.LIB LICENSE
+            tar -tvJf "$name"
+            sha256sum "$name" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Upload to the pre-release ${{ env.RELEASE }}
+        run: |
+          if ! gh release view "$RELEASE" >/dev/null 2>&1; then
+            gh release create "$RELEASE" --prerelease --latest=false --target "$COMMIT" --title "arm64 builds of my ntdll.so, winemac.so, mmdevapi.dll, d3dx9_43.dll, dwrite.dll, kernel32.dll and gw2steamclient" \
+              --notes "CI output for GW2 on Mac's arm64 line, not a release of Wine: my ntdll.so, winemac.so, mmdevapi.dll, d3dx9_43.dll, dwrite.dll, kernel32.dll and gw2steamclient for Mach9 $MACH9_VERSION's engine, built and checked by .depot/workflows/gw2.yml when I start it to publish. One asset of each kind it built per commit, ntdll-arm64-<full sha>.tar.xz, macdrv-arm64-<full sha>.tar.xz, mmdevapi-arm64-<full sha>.tar.xz, d3dx9-arm64-<full sha>.tar.xz, dwrite-arm64-<full sha>.tar.xz, kernel32-arm64-<full sha>.tar.xz and gw2steamclient-arm64-<full sha>.tar.xz; the 30 newest of each kind stay, and those of the commits in .github/gw2/protected-pins.txt."
+          fi
+          id=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE" -q .id)
+          # assets <jq filter>: every page, since the release itself lists no more than 100
+          assets() { gh api --paginate "repos/$GH_REPO/releases/$id/assets?per_page=100" -q "$1"; }
+          for kind in $KINDS; do
+            name="$kind-arm64-$COMMIT.tar.xz"
+            uploaded=0
+            # grep without -q, which would end the pipe early and fail it under pipefail
+            if assets '.[].name' | grep -xF "$name" >/dev/null; then
+              echo "$name is there already, and a published file is never replaced"
+            else
+              gh release upload "$RELEASE" "$name"
+              uploaded=1
+            fi
+            # the 30 newest assets of this kind stay, and every pinned one. The list first and whole:
+            # when prune.py fails, nothing is deleted
+            assets '.[] | [.created_at, .id, .name] | @tsv' |
+              python3 -I .github/gw2/prune.py "$kind" >"$RUNNER_TEMP/doomed"
+            while IFS=$'\t' read -r asset old; do
+              echo "deleting $old"
+              gh api -X DELETE "repos/$GH_REPO/releases/assets/$asset"
+            done <"$RUNNER_TEMP/doomed"
+            digest=$(assets ".[] | select(.name == \"$name\") | .digest")
+            echo "$RELEASE has $name, $digest" | tee -a "$GITHUB_STEP_SUMMARY"
+            [[ $digest == sha256:* ]]
+            (( !uploaded )) || [[ $digest == "sha256:$(sha256sum "$name" | cut -d' ' -f1)" ]]
+          done
+          latest=$(gh api "repos/$GH_REPO/releases/latest" -q .tag_name 2>/dev/null || true)
+          echo "releases/latest: ${latest:-none}"
+          [[ $latest != "$RELEASE" ]]
