@@ -917,6 +917,8 @@ static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, struct ms
     {
         if (check_shm_contention( objs_shm, alert_obj_shm, count, tid ))
         {
+            /* WINE_HEAT_MSYNC_UNREG=1: count the bailout's unregister (athei's msync makes it now) */
+            if (heat_mode & HEAT_MSYNC_UNREG) heat_count( HC_UNREG );
             server_remove_wait( data, &wait );
             return STATUS_PENDING;
         }
