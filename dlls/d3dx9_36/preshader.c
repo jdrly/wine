@@ -18,6 +18,7 @@
 
 
 #include "d3dx9_private.h"
+#include "swtor_d3dx9.h" /* gw2, docs/gw2/adr/0036 */
 
 #include <float.h>
 #include <math.h>
@@ -308,6 +309,9 @@ static HRESULT regstore_alloc_table(struct d3dx_regstore *rs, unsigned int table
     size = get_offset_reg(table, rs->table_sizes[table]) * table_info[table].component_size;
     if (size)
     {
+        /* gw2: where a plan's operations put what goes to a temporary (swtor_eval.h) */
+        if (table == PRES_REGTAB_OCONST)
+            size += sizeof(float);
         rs->tables[table] = calloc(1, size);
         if (!rs->tables[table])
             return E_OUTOFMEMORY;
@@ -325,7 +329,7 @@ static void regstore_free_tables(struct d3dx_regstore *rs)
     }
 }
 
-static void regstore_set_values(struct d3dx_regstore *rs, unsigned int table, const void *data,
+static FORCEINLINE void regstore_set_values(struct d3dx_regstore *rs, unsigned int table, const void *data,
         unsigned int start_offset, unsigned int count)
 {
     BYTE *dst = rs->tables[table];
@@ -335,7 +339,7 @@ static void regstore_set_values(struct d3dx_regstore *rs, unsigned int table, co
     dst += start_offset * table_info[table].component_size;
     size = count * table_info[table].component_size;
     assert((src < dst && size <= dst - src) || (src > dst && size <= src - dst));
-    memcpy(dst, src, size);
+    d3dx_copy(dst, src, size);
 }
 
 static double regstore_get_double(struct d3dx_regstore *rs, unsigned int table, unsigned int offset)
@@ -545,7 +549,7 @@ static HRESULT get_ctab_constant_desc(ID3DXConstantTable *ctab, D3DXHANDLE hc, D
     return D3D_OK;
 }
 
-static void get_const_upload_info(struct d3dx_const_param_eval_output *const_set,
+static void get_const_upload_info(const struct d3dx_const_param_eval_output *const_set,
         struct const_upload_info *info)
 {
     struct d3dx_parameter *param = const_set->param;
@@ -832,9 +836,6 @@ static HRESULT init_set_constants_param(struct d3dx_const_tab *const_tab, ID3DXC
             && !info.transpose && info.minor == info.major_stride
             && info.count == get_offset_reg(const_set.table, const_set.register_count)
             && info.count * sizeof(unsigned int) <= param->bytes;
-    if (info.minor_remainder && !const_set.direct_copy && !info.transpose)
-        FIXME("Incomplete last row for not transposed matrix which cannot be directly copied, parameter %s.\n",
-                debugstr_a(param->name));
 
     if (info.major_count > info.major
             || (info.major_count == info.major && info.minor_remainder))
@@ -1224,13 +1225,14 @@ static HRESULT parse_preshader(struct d3dx_preshader *pres, unsigned int *ptr, u
     }
     if (FAILED(regstore_alloc_table(&pres->regs, PRES_REGTAB_IMMED)))
         return E_OUTOFMEMORY;
-    regstore_set_values(&pres->regs, PRES_REGTAB_IMMED, dconst, 0, const_count);
+    if (const_count)
+        regstore_set_values(&pres->regs, PRES_REGTAB_IMMED, dconst, 0, const_count);
 
     return D3D_OK;
 }
 
 HRESULT d3dx_create_param_eval(struct d3dx_parameters_store *parameters, void *byte_code, unsigned int byte_code_size,
-        D3DXPARAMETER_TYPE type, struct d3dx_param_eval **peval_out, ULONG64 *version_counter,
+        D3DXPARAMETER_TYPE type, struct d3dx_param_eval **peval_out, struct d3dx_versions *versions,
         const char **skip_constants, unsigned int skip_constants_count)
 {
     struct d3dx_param_eval *peval;
@@ -1256,7 +1258,7 @@ HRESULT d3dx_create_param_eval(struct d3dx_parameters_store *parameters, void *b
         ret = E_OUTOFMEMORY;
         goto err_out;
     }
-    peval->version_counter = version_counter;
+    peval->versions = versions;
 
     peval->param_type = type;
     switch (type)
@@ -1363,6 +1365,8 @@ void d3dx_free_param_eval(struct d3dx_param_eval *peval)
 
     d3dx_free_preshader(&peval->pres);
     d3dx_free_const_tab(&peval->shader_inputs);
+    free(peval->plan);
+    free(peval->sampler_calls);
     free(peval);
 }
 
@@ -1479,6 +1483,79 @@ static HRESULT set_constants_device(ID3DXEffectStateManager *manager, struct IDi
     }
 }
 
+/* a parameter's value to the registers of its constant */
+static void stage_const_set(struct d3dx_regstore *rs, const struct d3dx_const_param_eval_output *const_set)
+{
+    enum pres_reg_tables table = const_set->table;
+    struct d3dx_parameter *param = const_set->param;
+    unsigned int element, i, j, start_offset;
+    struct const_upload_info info;
+    unsigned int *data;
+    enum pres_value_type param_type;
+
+    data = param->data;
+    start_offset = get_offset_reg(table, const_set->register_index);
+    if (const_set->direct_copy)
+    {
+        regstore_set_values(rs, table, data, start_offset,
+                get_offset_reg(table, const_set->register_count));
+        return;
+    }
+    param_type = table_type_from_param_type(param->type);
+    if (const_set->constant_class == D3DXPC_SCALAR || const_set->constant_class == D3DXPC_VECTOR)
+    {
+        unsigned int size = max(param->rows, param->columns);
+        /* The constant can have fewer boolean registers than the parameter has components. */
+        unsigned int count = min(size, get_offset_reg(table, const_set->register_count));
+
+        if (count == size && count >= get_reg_components(table))
+        {
+            regstore_set_data(rs, table, start_offset, data,
+                    count * const_set->element_count, param_type);
+        }
+        else
+        {
+            for (element = 0; element < const_set->element_count; ++element)
+                regstore_set_data(rs, table, start_offset
+                        + get_offset_reg(table, element * const_set->register_count),
+                        &data[element * size], count, param_type);
+        }
+        return;
+    }
+    get_const_upload_info(const_set, &info);
+    for (element = 0; element < const_set->element_count; ++element)
+    {
+        unsigned int *out = (unsigned int *)rs->tables[table] + start_offset;
+
+        /* Store reshaped but (possibly) not converted yet data temporarily in the same constants buffer.
+         * All the supported types of parameters and table values have the same size. */
+        if (info.transpose)
+        {
+            for (i = 0; i < info.major_count; ++i)
+                for (j = 0; j < info.minor; ++j)
+                    out[i * info.major_stride + j] = data[i + j * info.major];
+
+            for (j = 0; j < info.minor_remainder; ++j)
+                out[i * info.major_stride + j] = data[i + j * info.major];
+        }
+        else
+        {
+            for (i = 0; i < info.major_count; ++i)
+                for (j = 0; j < info.minor; ++j)
+                    out[i * info.major_stride + j] = data[i * info.minor + j];
+
+            for (j = 0; j < info.minor_remainder; ++j)
+                out[i * info.major_stride + j] = data[i * info.minor + j];
+        }
+        start_offset += get_offset_reg(table, const_set->register_count);
+        data += param->rows * param->columns;
+    }
+    start_offset = get_offset_reg(table, const_set->register_index);
+    if (table_info[table].type != param_type)
+        regstore_set_data(rs, table, start_offset, (unsigned int *)rs->tables[table] + start_offset,
+                get_offset_reg(table, const_set->register_count) * const_set->element_count, param_type);
+}
+
 static HRESULT set_constants(struct d3dx_regstore *rs, struct d3dx_const_tab *const_tab,
         ULONG64 new_update_version, ID3DXEffectStateManager *manager, struct IDirect3DDevice9 *device,
         D3DXPARAMETER_TYPE type, BOOL device_update_all, BOOL pres_dirty)
@@ -1493,71 +1570,9 @@ static HRESULT set_constants(struct d3dx_regstore *rs, struct d3dx_const_tab *co
     for (const_idx = 0; const_idx < const_tab->const_set_count; ++const_idx)
     {
         struct d3dx_const_param_eval_output *const_set = &const_tab->const_set[const_idx];
-        enum pres_reg_tables table = const_set->table;
-        struct d3dx_parameter *param = const_set->param;
-        unsigned int element, i, j, start_offset;
-        struct const_upload_info info;
-        unsigned int *data;
-        enum pres_value_type param_type;
 
-        if (!(param && is_param_dirty(param, update_version)))
-            continue;
-
-        data = param->data;
-        start_offset = get_offset_reg(table, const_set->register_index);
-        if (const_set->direct_copy)
-        {
-            regstore_set_values(rs, table, data, start_offset,
-                    get_offset_reg(table, const_set->register_count));
-            continue;
-        }
-        param_type = table_type_from_param_type(param->type);
-        if (const_set->constant_class == D3DXPC_SCALAR || const_set->constant_class == D3DXPC_VECTOR)
-        {
-            unsigned int count = max(param->rows, param->columns);
-
-            if (count >= get_reg_components(table))
-            {
-                regstore_set_data(rs, table, start_offset, data,
-                        count * const_set->element_count, param_type);
-            }
-            else
-            {
-                for (element = 0; element < const_set->element_count; ++element)
-                    regstore_set_data(rs, table, start_offset + get_offset_reg(table, element),
-                            &data[element * count], count, param_type);
-            }
-            continue;
-        }
-        get_const_upload_info(const_set, &info);
-        for (element = 0; element < const_set->element_count; ++element)
-        {
-            unsigned int *out = (unsigned int *)rs->tables[table] + start_offset;
-
-            /* Store reshaped but (possibly) not converted yet data temporarily in the same constants buffer.
-             * All the supported types of parameters and table values have the same size. */
-            if (info.transpose)
-            {
-                for (i = 0; i < info.major_count; ++i)
-                    for (j = 0; j < info.minor; ++j)
-                        out[i * info.major_stride + j] = data[i + j * info.major];
-
-                for (j = 0; j < info.minor_remainder; ++j)
-                    out[i * info.major_stride + j] = data[i + j * info.major];
-            }
-            else
-            {
-                for (i = 0; i < info.major_count; ++i)
-                    for (j = 0; j < info.minor; ++j)
-                        out[i * info.major_stride + j] = data[i * info.minor + j];
-            }
-            start_offset += get_offset_reg(table, const_set->register_count);
-            data += param->rows * param->columns;
-        }
-        start_offset = get_offset_reg(table, const_set->register_index);
-        if (table_info[table].type != param_type)
-            regstore_set_data(rs, table, start_offset, (unsigned int *)rs->tables[table] + start_offset,
-                    get_offset_reg(table, const_set->register_count) * const_set->element_count, param_type);
+        if (const_set->param && is_param_dirty(const_set->param, update_version))
+            stage_const_set(rs, const_set);
     }
     const_tab->update_version = new_update_version;
     if (!update_device)
@@ -1698,6 +1713,8 @@ static HRESULT execute_preshader(struct d3dx_preshader *pres)
     return D3D_OK;
 }
 
+#include "swtor_eval.h" /* gw2, docs/gw2/adr/0036 */
+
 static BOOL is_const_tab_input_dirty(struct d3dx_const_tab *ctab, ULONG64 update_version)
 {
     unsigned int i;
@@ -1733,7 +1750,7 @@ HRESULT d3dx_evaluate_parameter(struct d3dx_param_eval *peval, const struct d3dx
     if ((is_dirty = is_const_tab_input_dirty(&peval->pres.inputs, ULONG64_MAX)))
     {
         set_constants(&peval->pres.regs, &peval->pres.inputs,
-                next_update_version(peval->version_counter), NULL, NULL,
+                next_update_version(peval->versions), NULL, NULL,
                 peval->param_type, FALSE, FALSE);
     }
 
@@ -1758,10 +1775,29 @@ HRESULT d3dx_param_eval_set_shader_constants(ID3DXEffectStateManager *manager, s
     HRESULT hr;
     struct d3dx_preshader *pres = &peval->pres;
     struct d3dx_regstore *rs = &pres->regs;
-    ULONG64 new_update_version = next_update_version(peval->version_counter);
+    ULONG64 new_update_version = next_update_version(peval->versions);
     BOOL pres_dirty = FALSE;
+    struct eval_plan *plan;
+    UINT64 dirty;
 
     TRACE("device %p, peval %p, param_type %u.\n", device, peval, peval->param_type);
+
+    if (!peval->plan_tried)
+        plan_create(peval);
+    if ((plan = peval->plan))
+    {
+        if (plan->generation != peval->versions->generation)
+            plan_bind(plan, peval);
+        if ((dirty = plan_dirty(plan->pres_versions, plan->pres_count, pres->inputs.update_version)))
+        {
+            hr = plan_preshader(plan, pres, dirty);
+            pres->inputs.update_version = new_update_version;
+            if (FAILED(hr))
+                return hr;
+            pres_dirty = TRUE;
+        }
+        return plan_constants(plan, peval, new_update_version, manager, device, update_all, pres_dirty);
+    }
 
     if (is_const_tab_input_dirty(&pres->inputs, ULONG64_MAX))
     {
@@ -1770,6 +1806,14 @@ HRESULT d3dx_param_eval_set_shader_constants(ID3DXEffectStateManager *manager, s
         if (FAILED(hr = execute_preshader(pres)))
             return hr;
         pres_dirty = TRUE;
+    }
+
+    /* gw2 (docs/gw2/adr/0036): each constant comes from one of these inputs or the preshader, so
+     * with none of them newer set_constants() would upload nothing and only record the version. */
+    if (!update_all && !pres_dirty && !is_const_tab_input_dirty(&peval->shader_inputs, ULONG64_MAX))
+    {
+        peval->shader_inputs.update_version = new_update_version;
+        return D3D_OK;
     }
 
     return set_constants(rs, &peval->shader_inputs, new_update_version,

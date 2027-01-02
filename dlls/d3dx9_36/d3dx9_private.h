@@ -234,6 +234,16 @@ struct d3dx_preshader
     struct d3dx_const_tab inputs;
 };
 
+/* The versions of an effect's parameters, or of a pool's: each change of a parameter takes the next one. */
+struct d3dx_versions
+{
+    ULONG64 counter;
+    ULONG64 object_version; /* the last change of a texture or another object */
+    ULONG64 generation;     /* counts how often the pool moved its shared data */
+};
+
+struct eval_plan;
+
 struct d3dx_param_eval
 {
     D3DXPARAMETER_TYPE param_type;
@@ -241,7 +251,14 @@ struct d3dx_param_eval
     struct d3dx_preshader pres;
     struct d3dx_const_tab shader_inputs;
 
-    ULONG64 *version_counter;
+    struct d3dx_versions *versions;
+
+    struct eval_plan *plan; /* swtor_eval.h */
+    BOOL plan_tried;
+    enum { SAMPLERS_UNKNOWN, SAMPLERS_SIMPLE, SAMPLERS_OTHER } samplers;
+    struct sampler_call *sampler_calls; /* swtor_manager.h */
+    unsigned int sampler_call_count;
+    BOOL uploading; /* the state manager is getting the registers */
 };
 
 struct param_rb_entry
@@ -284,7 +301,7 @@ struct d3dx_top_level_parameter
     unsigned int annotation_count;
     struct d3dx_parameter *annotations;
     ULONG64 update_version;
-    ULONG64 *version_counter;
+    struct d3dx_versions *versions;
     struct d3dx_shared_data *shared_data;
 };
 
@@ -309,9 +326,16 @@ static inline struct d3dx_top_level_parameter
     return CONTAINING_RECORD(param, struct d3dx_top_level_parameter, param);
 }
 
-static inline ULONG64 next_update_version(ULONG64 *version_counter)
+static inline ULONG64 next_update_version(struct d3dx_versions *versions)
 {
-    return ++*version_counter;
+    return ++versions->counter;
+}
+
+static inline const ULONG64 *param_update_version(const struct d3dx_parameter *param)
+{
+    const struct d3dx_top_level_parameter *top_param = param->top_level_param;
+
+    return top_param->shared_data ? &top_param->shared_data->update_version : &top_param->update_version;
 }
 
 static inline BOOL is_top_level_param_dirty(struct d3dx_top_level_parameter *param, ULONG64 update_version)
@@ -352,7 +376,7 @@ struct d3dx_parameter *get_parameter_by_name(struct d3dx_parameters_store *store
 
 HRESULT d3dx_create_param_eval(struct d3dx_parameters_store *parameters, void *byte_code,
         unsigned int byte_code_size, D3DXPARAMETER_TYPE type,
-        struct d3dx_param_eval **peval, ULONG64 *version_counter,
+        struct d3dx_param_eval **peval, struct d3dx_versions *versions,
         const char **skip_constants, unsigned int skip_constants_count);
 void d3dx_free_param_eval(struct d3dx_param_eval *peval);
 HRESULT d3dx_evaluate_parameter(struct d3dx_param_eval *peval,

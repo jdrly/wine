@@ -22,6 +22,7 @@
 #include <assert.h>
 
 #include "d3dx9_private.h"
+#include "swtor_d3dx9.h" /* gw2, docs/gw2/adr/0036 */
 #include "d3dcompiler.h"
 #include "winternl.h"
 #include "wine/list.h"
@@ -186,7 +187,7 @@ struct d3dx_effect
     struct d3dx_pass *active_pass;
     BOOL started;
     DWORD begin_flags;
-    ULONG64 version_counter;
+    struct d3dx_versions versions;
 
     D3DLIGHT9 current_light[8];
     unsigned int light_updated;
@@ -199,6 +200,9 @@ struct d3dx_effect
     char *source;
     SIZE_T source_size;
     char *skip_constants_string;
+
+    struct d3dx_scene scene; /* gw2, docs/gw2/adr/0036 */
+    BOOL manager_x64; /* gw2, swtor_manager.h */
 };
 
 #define INITIAL_SHARED_DATA_SIZE 4
@@ -211,7 +215,7 @@ struct d3dx_effect_pool
     struct d3dx_shared_data *shared_data;
     unsigned int size;
 
-    ULONG64 version_counter;
+    struct d3dx_versions versions;
 };
 
 struct ID3DXEffectCompilerImpl
@@ -502,13 +506,18 @@ static struct d3dx_pass *get_valid_pass(struct d3dx_effect *effect, D3DXHANDLE p
     return NULL;
 }
 
-static struct d3dx_parameter *get_valid_parameter(struct d3dx_effect *effect, D3DXHANDLE parameter)
+/* gw2 (docs/gw2/adr/0036): !strncmp(handle, parameter_magic_string, 4), which was a call into ucrtbase in
+ * every setter. A handle can be a shorter name too, so this reads no further than it matches. */
+static FORCEINLINE BOOL is_parameter_handle(D3DXHANDLE handle)
 {
-    struct d3dx_parameter *handle_param = (struct d3dx_parameter *)parameter;
+    return handle[0] == parameter_magic_string[0] && handle[1] == parameter_magic_string[1]
+            && handle[2] == parameter_magic_string[2] && handle[3] == parameter_magic_string[3];
+}
 
-    if (handle_param && !strncmp(handle_param->magic_string, parameter_magic_string,
-            sizeof(parameter_magic_string)))
-        return handle_param;
+static FORCEINLINE struct d3dx_parameter *get_valid_parameter(struct d3dx_effect *effect, D3DXHANDLE parameter)
+{
+    if (parameter && is_parameter_handle(parameter))
+        return (struct d3dx_parameter *)parameter;
 
     return effect->flags & D3DXFX_LARGEADDRESSAWARE ? NULL : get_parameter_by_name(&effect->params, NULL, parameter);
 }
@@ -713,7 +722,8 @@ static void free_technique(struct d3dx_technique *technique)
 
 static unsigned int get_recorded_parameter_size(const struct d3dx_recorded_parameter *record)
 {
-    return sizeof(*record) + record->bytes;
+    /* The next record and its value can hold pointers. */
+    return (sizeof(*record) + record->bytes + sizeof(void *) - 1) & ~(sizeof(void *) - 1);
 }
 
 static void free_parameter_block(struct d3dx_parameter_block *block)
@@ -810,6 +820,8 @@ static void d3dx_effect_cleanup(struct d3dx_effect *effect)
         IUnknown_Release(effect->manager);
 
     IDirect3DDevice9_Release(effect->device);
+    free(effect->source);
+    free(effect->skip_constants_string);
     free(effect);
 }
 
@@ -860,12 +872,12 @@ static void set_matrix(struct d3dx_parameter *param, const D3DXMATRIX *matrix, v
     {
         if (param->columns == 4)
         {
-            memcpy(dst_data, matrix->m, param->rows * 4 * sizeof(float));
+            d3dx_copy(dst_data, matrix->m, param->rows * 4 * sizeof(float));
         }
         else
         {
             for (i = 0; i < param->rows; ++i)
-                memcpy((float *)dst_data + i * param->columns, matrix->m + i, param->columns * sizeof(float));
+                d3dx_copy((float *)dst_data + i * param->columns, matrix->m + i, param->columns * sizeof(float));
         }
         return;
     }
@@ -938,7 +950,7 @@ static HRESULT set_value(struct d3dx_parameter *param, const void *data, unsigne
         case D3DXPT_INT:
         case D3DXPT_FLOAT:
             TRACE("Copy %u bytes.\n", bytes);
-            memcpy(dst_data, data, bytes);
+            d3dx_copy(dst_data, data, bytes);
             break;
 
         case D3DXPT_STRING:
@@ -1286,14 +1298,14 @@ static BOOL walk_parameter_tree(struct d3dx_parameter *param, walk_parameter_dep
     return FALSE;
 }
 
-static ULONG64 *get_version_counter_ptr(struct d3dx_effect *effect)
+static struct d3dx_versions *get_versions(struct d3dx_effect *effect)
 {
-    return effect->pool ? &effect->pool->version_counter : &effect->version_counter;
+    return effect->pool ? &effect->pool->versions : &effect->versions;
 }
 
 static ULONG64 next_effect_update_version(struct d3dx_effect *effect)
 {
-    return next_update_version(get_version_counter_ptr(effect));
+    return next_update_version(get_versions(effect));
 }
 
 static void *record_parameter(struct d3dx_effect *effect, struct d3dx_parameter *param, unsigned int bytes)
@@ -1339,7 +1351,9 @@ static void set_dirty(struct d3dx_parameter *param)
     if (!top_param)
         return;
 
-    new_update_version = next_update_version(top_param->version_counter);
+    new_update_version = next_update_version(top_param->versions);
+    if (top_param->param.class == D3DXPC_OBJECT)
+        top_param->versions->object_version = new_update_version;
     if ((shared_data = top_param->shared_data))
         shared_data->update_version = new_update_version;
     else
@@ -1355,6 +1369,23 @@ static void *param_get_data_and_dirtify(struct d3dx_effect *effect, struct d3dx_
         set_dirty(param);
 
     return effect->current_parameter_block ? record_parameter(effect, param, bytes) : param->data;
+}
+
+/* gw2 (docs/gw2/adr/0036): a setter's new value, copied over the first bytes of the parameter's.
+ * Bytes equal to those held leave the parameter clean, as SetFloat() and SetInt() do for a scalar,
+ * so the next commit doesn't upload them again. A parameter block records them either way.
+ * With D9MT_SCENE_SCALE three parameters get the scene's values, but not in a parameter block. */
+static void param_set_data(struct d3dx_effect *effect, struct d3dx_parameter *param,
+        const void *data, unsigned int bytes)
+{
+    D3DXVECTOR4 value;
+
+    if (effect->scene.scale && bytes == sizeof(value) && !effect->current_parameter_block)
+        data = d3dx_scene_value(&effect->scene, effect->device, param, data, &value);
+    if (!effect->current_parameter_block && bytes <= D3DX_EQUAL_MAX_BYTES
+            && d3dx_equal(param->data, data, bytes))
+        return;
+    d3dx_copy(param_get_data_and_dirtify(effect, param, bytes, TRUE), data, bytes);
 }
 
 static void d3dx9_set_light_parameter(enum LIGHT_TYPE op, D3DLIGHT9 *light, void *value)
@@ -1489,7 +1520,7 @@ static HRESULT d3dx_set_shader_const_state(struct d3dx_effect *effect, enum SHAD
     BOOL is_heap_buffer = FALSE;
     unsigned int element_count;
     void *buffer = value_ptr;
-    D3DXVECTOR4 value;
+    D3DXVECTOR4 value = {0};
     HRESULT ret;
 
     assert(op < ARRAY_SIZE(const_tbl));
@@ -1563,6 +1594,42 @@ static HRESULT d3dx_set_shader_const_state(struct d3dx_effect *effect, enum SHAD
 static HRESULT d3dx9_apply_state(struct d3dx_effect *effect, struct d3dx_pass *pass,
         struct d3dx_state *state, unsigned int parent_index, BOOL update_all);
 
+/* gw2 (docs/gw2/adr/0036): whether the states of a shader's samplers are constants or come from textures
+ * and other objects: then a commit has none to set until an object changes. */
+static BOOL has_simple_samplers(struct d3dx_param_eval *peval)
+{
+    unsigned int i, j, k;
+
+    if (peval->samplers == SAMPLERS_UNKNOWN)
+    {
+        peval->samplers = SAMPLERS_SIMPLE;
+        for (i = 0; i < peval->shader_inputs.input_count; ++i)
+        {
+            struct d3dx_parameter *param = peval->shader_inputs.inputs_param[i];
+
+            if (!param || param->class != D3DXPC_OBJECT || !is_param_type_sampler(param->type))
+                continue;
+            for (j = 0; j < peval->shader_inputs.inputs[i].RegisterCount; ++j)
+            {
+                struct d3dx_sampler *sampler = param->element_count ? param->members[j].data : param->data;
+
+                for (k = 0; k < sampler->state_count; ++k)
+                {
+                    const struct d3dx_state *state = &sampler->states[k];
+
+                    if ((state_table[state->operation].class != SC_TEXTURE
+                            && state_table[state->operation].class != SC_SAMPLERSTATE)
+                            || (state->type != ST_CONSTANT && (state->type != ST_PARAMETER
+                            || !state->referenced_param->top_level_param
+                            || state->referenced_param->top_level_param->param.class != D3DXPC_OBJECT)))
+                        peval->samplers = SAMPLERS_OTHER;
+                }
+            }
+        }
+    }
+    return peval->samplers == SAMPLERS_SIMPLE;
+}
+
 static HRESULT d3dx_set_shader_constants(struct d3dx_effect *effect, struct d3dx_pass *pass,
         struct d3dx_parameter *param, BOOL vs, BOOL update_all)
 {
@@ -1580,6 +1647,9 @@ static HRESULT d3dx_set_shader_constants(struct d3dx_effect *effect, struct d3dx
     if (FAILED(hr = d3dx_param_eval_set_shader_constants(effect->manager, effect->device,
             param->param_eval, update_all)))
         return hr;
+    if (!update_all && pass->update_version >= get_versions(effect)->object_version
+            && has_simple_samplers(param->param_eval))
+        return D3D_OK;
     params = param->param_eval->shader_inputs.inputs_param;
     cdesc = param->param_eval->shader_inputs.inputs;
     parameters_count = param->param_eval->shader_inputs.input_count;
@@ -1608,6 +1678,8 @@ static HRESULT d3dx_set_shader_constants(struct d3dx_effect *effect, struct d3dx
     }
     return ret;
 }
+
+#include "swtor_manager.h" /* gw2, docs/gw2/adr/0036 */
 
 static HRESULT d3dx9_apply_state(struct d3dx_effect *effect, struct d3dx_pass *pass,
         struct d3dx_state *state, unsigned int parent_index, BOOL update_all)
@@ -1689,6 +1761,10 @@ static HRESULT d3dx9_apply_state(struct d3dx_effect *effect, struct d3dx_pass *p
         }
         case SC_VERTEXSHADER:
             TRACE("%s, shader %p.\n", state_table[state->operation].name, *(IDirect3DVertexShader9 **)param_value);
+            /* gw2 (docs/gw2/adr/0036) */
+            if ((update_all || param_dirty)
+                    && set_shader_batched(effect, pass, param, *(void **)param_value, TRUE, &hr))
+                return hr;
             if ((update_all || param_dirty)
                     && FAILED(hr = SET_D3D_STATE(effect, SetVertexShader,
                     *(IDirect3DVertexShader9 **)param_value)))
@@ -1698,6 +1774,10 @@ static HRESULT d3dx9_apply_state(struct d3dx_effect *effect, struct d3dx_pass *p
             return hr;
         case SC_PIXELSHADER:
             TRACE("%s, shader %p.\n", state_table[state->operation].name, *(IDirect3DPixelShader9 **)param_value);
+            /* gw2 (docs/gw2/adr/0036) */
+            if ((update_all || param_dirty)
+                    && set_shader_batched(effect, pass, param, *(void **)param_value, FALSE, &hr))
+                return hr;
             if ((update_all || param_dirty)
                     && FAILED(hr = SET_D3D_STATE(effect, SetPixelShader,
                     *(IDirect3DPixelShader9 **)param_value)))
@@ -1874,6 +1954,7 @@ static HRESULT d3dx_pool_sync_shared_parameter(struct d3dx_effect_pool *pool, st
                     for (j = 0; j < pool->size; ++j)
                         for (k = 0; k < new_alloc[j].count; ++k)
                             new_alloc[j].parameters[k]->shared_data = &new_alloc[j];
+                    ++pool->versions.generation;
                 }
             }
             pool->shared_data = new_alloc;
@@ -2446,7 +2527,15 @@ static HRESULT WINAPI d3dx_effect_SetValue(ID3DXEffect *iface, D3DXHANDLE parame
     }
 
     if (data && param->bytes <= bytes)
+    {
+        if (param->class != D3DXPC_OBJECT && param->class != D3DXPC_STRUCT && (param->type == D3DXPT_FLOAT
+                || param->type == D3DXPT_INT || param->type == D3DXPT_BOOL))
+        {
+            param_set_data(effect, param, data, param->bytes);
+            return D3D_OK;
+        }
         return set_value(param, data, bytes, param_get_data_and_dirtify(effect, param, param->bytes, TRUE));
+    }
 
     WARN("Invalid argument specified.\n");
 
@@ -2534,8 +2623,10 @@ static HRESULT WINAPI d3dx_effect_SetBool(ID3DXEffect *iface, D3DXHANDLE paramet
 
     if (param && !param->element_count && param->rows == 1 && param->columns == 1)
     {
-        set_number(param_get_data_and_dirtify(effect, param, sizeof(int), TRUE),
-                param->type, &b, D3DXPT_BOOL);
+        DWORD value;
+
+        set_number(&value, param->type, &b, D3DXPT_BOOL);
+        param_set_data(effect, param, &value, sizeof(value));
         return D3D_OK;
     }
 
@@ -2839,6 +2930,11 @@ static HRESULT WINAPI d3dx_effect_SetFloatArray(ID3DXEffect *iface, D3DXHANDLE p
             case D3DXPC_SCALAR:
             case D3DXPC_VECTOR:
             case D3DXPC_MATRIX_ROWS:
+                if (param->type == D3DXPT_FLOAT)
+                {
+                    param_set_data(effect, param, f, size * sizeof(float));
+                    return D3D_OK;
+                }
                 data = param_get_data_and_dirtify(effect, param, size * sizeof(float), TRUE);
                 for (i = 0; i < size; ++i)
                     set_number(data + i, param->type, &f[i], D3DXPT_FLOAT);
@@ -2913,8 +3009,7 @@ static HRESULT WINAPI d3dx_effect_SetVector(ID3DXEffect *iface, D3DXHANDLE param
                 }
                 if (param->type == D3DXPT_FLOAT)
                 {
-                    memcpy(param_get_data_and_dirtify(effect, param, param->columns * sizeof(float), TRUE),
-                            vector, param->columns * sizeof(float));
+                    param_set_data(effect, param, vector, param->columns * sizeof(float));
                     return D3D_OK;
                 }
 
@@ -2998,20 +3093,19 @@ static HRESULT WINAPI d3dx_effect_SetVectorArray(ID3DXEffect *iface, D3DXHANDLE 
         switch (param->class)
         {
             case D3DXPC_VECTOR:
+                if (param->type == D3DXPT_FLOAT && param->columns == 4)
+                {
+                    param_set_data(effect, param, vector, count * 4 * sizeof(float));
+                    return D3D_OK;
+                }
+
                 data = param_get_data_and_dirtify(effect, param, count * param->columns * sizeof(float), TRUE);
 
                 if (param->type == D3DXPT_FLOAT)
                 {
-                    if (param->columns == 4)
-                    {
-                        memcpy(data, vector, count * 4 * sizeof(float));
-                    }
-                    else
-                    {
-                        for (i = 0; i < count; ++i)
-                            memcpy((float *)data + param->columns * i, vector + i,
-                                    param->columns * sizeof(float));
-                    }
+                    for (i = 0; i < count; ++i)
+                        d3dx_copy((float *)data + param->columns * i, vector + i,
+                                param->columns * sizeof(float));
                     return D3D_OK;
                 }
 
@@ -3092,6 +3186,11 @@ static HRESULT WINAPI d3dx_effect_SetMatrix(ID3DXEffect *iface, D3DXHANDLE param
         switch (param->class)
         {
             case D3DXPC_MATRIX_ROWS:
+                if (param->type == D3DXPT_FLOAT && param->columns == 4)
+                {
+                    param_set_data(effect, param, matrix->m, param->rows * 4 * sizeof(float));
+                    return D3D_OK;
+                }
                 set_matrix(param, matrix, param_get_data_and_dirtify(effect, param,
                         param->rows * param->columns * sizeof(float), TRUE));
                 return D3D_OK;
@@ -4181,6 +4280,7 @@ static HRESULT WINAPI d3dx_effect_OnLostDevice(ID3DXEffect *iface)
 
     TRACE("iface %p.\n", iface);
 
+    InterlockedIncrement(d3dx_scene_generation()); /* gw2, docs/gw2/adr/0036 */
     for (i = 0; i < effect->params.count; ++i)
         walk_parameter_tree(&effect->params.parameters[i].param, param_on_lost_device, NULL);
 
@@ -4191,6 +4291,7 @@ static HRESULT WINAPI d3dx_effect_OnResetDevice(ID3DXEffect *iface)
 {
     struct d3dx_effect *This = impl_from_ID3DXEffect(iface);
 
+    InterlockedIncrement(d3dx_scene_generation()); /* gw2, docs/gw2/adr/0036 */
     FIXME("(%p)->(): stub\n", This);
 
     return E_NOTIMPL;
@@ -4206,6 +4307,7 @@ static HRESULT WINAPI d3dx_effect_SetStateManager(ID3DXEffect *iface, ID3DXEffec
     if (This->manager) IUnknown_Release(This->manager);
 
     This->manager = manager;
+    state_manager_changed(This); /* gw2, docs/gw2/adr/0036 */
 
     return D3D_OK;
 }
@@ -4400,7 +4502,7 @@ static HRESULT WINAPI d3dx_effect_CloneEffect(ID3DXEffect *iface, IDirect3DDevic
         return E_OUTOFMEMORY;
 
     if (FAILED(hr = d3dx9_effect_init_from_binary(dst, device, src->source, src->source_size,
-            src->flags, &src->pool->ID3DXEffectPool_iface, src->skip_constants_string)))
+            src->flags, src->pool ? &src->pool->ID3DXEffectPool_iface : NULL, src->skip_constants_string)))
     {
         free(dst);
         return hr;
@@ -6144,7 +6246,7 @@ static HRESULT d3dx_parse_array_selector(struct d3dx_effect *effect, struct d3dx
         FIXME("Unaligned string_size %u.\n", string_size);
     if (FAILED(ret = d3dx_create_param_eval(&effect->params, (uint32_t *)(ptr + string_size) + 1,
             object->size - (string_size + sizeof(uint32_t)), D3DXPT_INT, &param->param_eval,
-            get_version_counter_ptr(effect), NULL, 0)))
+            get_versions(effect), NULL, 0)))
         return ret;
     ret = D3D_OK;
     param = state->referenced_param;
@@ -6164,7 +6266,7 @@ static HRESULT d3dx_parse_array_selector(struct d3dx_effect *effect, struct d3dx
                 TRACE("Creating preshader for object %u.\n", param->members[i].object_id);
                 object = &effect->objects[param->members[i].object_id];
                 if (FAILED(ret = d3dx_create_param_eval(&effect->params, object->data, object->size, param->type,
-                        &param->members[i].param_eval, get_version_counter_ptr(effect),
+                        &param->members[i].param_eval, get_versions(effect),
                         skip_constants, skip_constants_count)))
                     break;
             }
@@ -6282,7 +6384,7 @@ static HRESULT d3dx_parse_resource(struct d3dx_effect *effect, const char *data,
                         if (FAILED(hr = d3dx9_create_object(effect, object)))
                             return hr;
                         if (FAILED(hr = d3dx_create_param_eval(&effect->params, object->data, object->size, param->type,
-                                &param->param_eval, get_version_counter_ptr(effect),
+                                &param->param_eval, get_versions(effect),
                                 skip_constants, skip_constants_count)))
                             return hr;
                     }
@@ -6296,7 +6398,7 @@ static HRESULT d3dx_parse_resource(struct d3dx_effect *effect, const char *data,
                     if (FAILED(hr = d3dx9_copy_data(effect, param->object_id, ptr)))
                         return hr;
                     if (FAILED(hr = d3dx_create_param_eval(&effect->params, object->data, object->size, param->type,
-                            &param->param_eval, get_version_counter_ptr(effect), NULL, 0)))
+                            &param->param_eval, get_versions(effect), NULL, 0)))
                         return hr;
                     break;
 
@@ -6325,7 +6427,7 @@ static HRESULT d3dx_parse_resource(struct d3dx_effect *effect, const char *data,
                     if (!refpar->param_eval)
                     {
                         if (FAILED(hr = d3dx_create_param_eval(&effect->params, refobj->data, refobj->size,
-                                refpar->type, &refpar->param_eval, get_version_counter_ptr(effect),
+                                refpar->type, &refpar->param_eval, get_versions(effect),
                                 skip_constants, skip_constants_count)))
                             return hr;
                     }
@@ -6469,7 +6571,7 @@ static HRESULT d3dx_parse_effect(struct d3dx_effect *effect, const char *data, U
     {
         if (FAILED(hr = d3dx_pool_sync_shared_parameter(effect->pool, &effect->params.parameters[i])))
             goto err_out;
-        effect->params.parameters[i].version_counter = get_version_counter_ptr(effect);
+        effect->params.parameters[i].versions = get_versions(effect);
         set_dirty(&effect->params.parameters[i].param);
     }
     return D3D_OK;
@@ -6662,6 +6764,7 @@ static HRESULT d3dx9_effect_init_from_binary(struct d3dx_effect *effect,
         effect->active_pass = NULL;
     }
 
+    d3dx_scene_init(&effect->scene, &effect->params); /* gw2, docs/gw2/adr/0036 */
     return D3D_OK;
 
 fail:
